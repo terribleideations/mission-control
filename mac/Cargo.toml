@@ -1,0 +1,39 @@
+[package]
+name = "mc-window"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Mission Control's Mac window (a trial): the hub's page in a Tauri window, over the hub's Unix socket"
+
+# Standalone: not in a workspace with `mc`, its own lockfile and target dir. `rm -rf mac/`
+# removes the trial.
+[workspace]
+
+[[bin]]
+name = "mc-window"
+path = "src/main.rs"
+
+[features]
+# Tauri's production mode, as its CLI turns on for a release: without it `tauri::is_dev()` is
+# true, and the notification plugin posts as Terminal instead of as this app.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true

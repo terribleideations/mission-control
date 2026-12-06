@@ -1,0 +1,44 @@
+#!/bin/bash
+# Opens the agent: attaches to its tmux session if it is running, otherwise starts it there with
+# Telegram and the Mission Control channel, resuming its newest Claude session. Accept the
+# development-channel dialog once; nothing can accept it unattended, so after a reboot or a
+# crash the agent has the channel only once you run this.
+#
+# A template (see docs/install.md): replace every __PLACEHOLDER__, save it on your PATH (e.g.
+# ~/bin/__SESSION__) and make it executable.
+#   __SESSION__     the agent's session name, the settings file's `session` (and the tmux name)
+#   __WORKDIR__     the folder the agent works in
+#   __SKILL__       the agent's skill (~/.claude/skills/__SKILL__/SKILL.md)
+#   __AGENT_DIR__   where mcp.json and session-settings.json from these templates are
+set -u
+
+if tmux has-session -t __SESSION__ 2>/dev/null; then
+  exec tmux attach -t __SESSION__
+fi
+
+# Two processes on one session lose messages: refuse while another one (an old --bg job) is
+# alive.
+live=$(claude agents --json 2>/dev/null | jq -r '[.[] | select((.name // "") == "__SESSION__") | select(.pid != null)] | .[0].id // empty')
+if [ -n "$live" ]; then
+  echo "__SESSION__ ($live) is still running outside tmux. Stop it first: claude stop $live" >&2
+  exit 1
+fi
+
+sid=${1:-$(claude agents --json --all 2>/dev/null | jq -r '[.[] | select((.name // "") == "__SESSION__")] | sort_by(-(.startedAt // 0)) | .[0].sessionId // empty')}
+if [ -n "$sid" ]; then
+  resume="--resume $sid"
+  prompt="You were relaunched in tmux session __SESSION__ with Telegram and the Mission Control channel. Re-read ~/.claude/skills/__SKILL__/SKILL.md, run mc status and mc snapshot, settle any started events, and close the ping when it arrives."
+else
+  resume=""
+  prompt="/__SKILL__"
+fi
+
+# Code Mode off, to keep Remote Control.
+exec tmux new-session -s __SESSION__ -c "__WORKDIR__" \
+  "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0 claude $resume \
+  --channels plugin:telegram@claude-plugins-official \
+  --mcp-config __AGENT_DIR__/mcp.json \
+  --dangerously-load-development-channels server:mission-control \
+  --remote-control __SESSION__ \
+  --settings __AGENT_DIR__/session-settings.json -n __SESSION__ \
+  '$prompt'"

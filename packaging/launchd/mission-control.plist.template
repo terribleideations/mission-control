@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Mission Control hub as a launchd user agent. A template: replace every __PLACEHOLDER__
+  (see packaging/launchd/README.md), save as ~/Library/LaunchAgents/local.missioncontrol.hub.plist,
+  and load it with launchctl. Nothing installs or loads it for you.
+
+  It sets nothing the settings file holds (the store's folder, the ports, the phone): `mc serve`
+  reads ~/.config/mission-control/config.toml, the one place they are set.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.missioncontrol.hub</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__MC_BIN__</string>
+        <string>serve</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- The status poller runs `claude agents --json`: claude must resolve on this PATH. -->
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__HOME__</string>
+    </dict>
+
+    <!-- Start at login, and again whenever it exits, whatever the reason. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- A hub that fails at once (port taken, damaged store) is retried every 10 s, not in a loop. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>WorkingDirectory</key>
+    <string>__STATE_DIR__</string>
+    <key>StandardOutPath</key>
+    <string>__STATE_DIR__/logs/hub.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__STATE_DIR__/logs/hub.err.log</string>
+
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>

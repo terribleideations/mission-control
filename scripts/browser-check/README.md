@@ -1,0 +1,211 @@
+# Browser check
+
+`check.mjs` drives the real page in headless Chrome over the DevTools protocol. It covers what the Rust tests cannot see: what the page shows and sends. It uses Node only, with no npm packages.
+
+## Run
+
+```sh
+cargo build
+node scripts/browser-check/check.mjs                              # Node 22+
+node --experimental-websocket scripts/browser-check/check.mjs     # Node 20
+```
+
+It prints `PASS` or `FAIL` for each check, then `ALL PASSED 434` or `FAILED n of 434`.
+
+Exit codes:
+- 0: every check passed.
+- 1: a check failed, or the run broke (including the 3-minute limit).
+- 2: a prerequisite is missing.
+
+## What it needs
+
+- `target/debug/mc`, or `MC_BIN=<path>`.
+- Google Chrome. The default is the macOS app; set `CHROME=<path>` to use another binary.
+- The `sqlite3` command-line tool. The check uses it to read the presence setting and to write the bad-row fixture.
+- `MC_CHECK_TMP=<dir>` (optional) sets where the temp folder goes. The default is the OS temp folder. Keep the path short: the hub's Unix socket path must fit in 104 bytes.
+- `MC_CHECK_ACCENT=#rrggbb` (optional) runs the page with that accent in the settings file instead of the default #3ee08f. Every check runs; the ones about the accent (the theme check in V, the green ring, every contrast check) then test that theme. `MC_CHECK_ACCENT=#b79bff` is the second accent the second copy was checked with.
+- `MC_CHECK_SHOTS=<dir>` (optional) also saves a few screenshots there (a card, the status detail, General, the scrolled list, 380 px, a doc, the alert banner `alert-banner` and the phone strip `alert-strip-phone`, and the pictures: `pic-wide-thread`, `pic-wide-full`, `pic-wide-general`, `pic-wide-expired`, `pic-phone-thread`, `pic-phone-full`; the user's: `links-wide`, `attach-wide-box`, `attach-wide-thread`, `decision-pic-wide`, `attach-phone-box`, `attach-phone-thread`; slice 7's levels: `levels-mac`, `level-menu`, `level-set-by-you`, `phone-levels`, `phone-level-menu`), to look at the page.
+
+## What it starts, and cleans up
+
+1. A temp folder `mc-browser-check-*`.
+2. A scratch store in that folder (`mc init`, then five items: Q-1, D-2, D-3, R-4 at `today`, Q-5 at `whenever`).
+
+Since slice 7 an item added without a position goes to the top of its level. Most blocks were written when it went to the end, so the check's `run` sends an add that has no position with one past the end (the bottom of its level); block LV uses `runRaw`, which sends the body as it is.
+3. A settings file in the temp folder, passed as `MC_CONFIG`, like a copy's own: `agent_name = "Ada"`, `session = "ada"`, and a face (284 px), icon (600 px) and maskable icon (512 px) the check draws in the temp folder, so neither is the built-in mark's 512 px. The check never reads `~/.config/mission-control/config.toml`.
+   `mc serve` on a free port, with `MC_AGENT_STATUS_CMD` reading a file in the temp folder for the agent's status, so the check never runs `claude agents` (it starts no claude process). Block V rewrites that file.
+4. Headless Chrome (`--headless=new`) with its own profile in the temp folder, on a DevTools port that Chrome picks itself.
+
+When the run ends, passed or failed, or on Ctrl-C, it stops Chrome and the hub, then deletes the temp folder. It never touches the live store or any other Chrome profile.
+
+## What it checks
+
+The numbers are Codex review 3 findings.
+
+- **14, notifications:**
+  - An alert that arrives before the notification permission is answered shows its banner at once.
+  - It is marked shown (`alerted:<id>`) only after the permission is answered.
+  - Its notification follows once the user allows it.
+  - The banner names the item and says "Marked now:" (no "ranked above"); the notification body is "Marked now.".
+  - An item added at `today` at position 1, above the open card, raises no banner and no notification.
+- **1, a decision binds to what the user saw:**
+  - When the question's wording changes, the card says "The question changed, review before deciding", and the draft stays in the box.
+  - Deciding before reviewing gets a 409 (`changed`), and nothing is saved.
+  - After "I have reviewed it", the decision is saved.
+  - Done carries the `contentRev` the card showed (`seenVersion`).
+  - A question's draft keeps the revision it was written against (`rev:<id>`). After a reload and a change of wording, the card says the question changed, and a decision from that draft is refused.
+- **10, drafts and retries:**
+  - The decision text is saved exactly as typed, trailing whitespace included.
+  - A send whose request fails is kept in localStorage (`pending:<id>`).
+  - While it waits, its box is read-only and shows "Sending…".
+  - After a reload, the page sends it again with the same id. It is saved once, and only the sent text leaves the draft.
+- **4, terminal refusals:**
+  - A decided question in Waiting shows its blocker (`mc item add --answers`), and is not in Recently closed.
+  - "Open <id>" switches the filter from Questions to All and opens the blocker's card.
+- **9, remote close:** when `mc` closes the card on screen, the card stays open, closed, with Reopen (only this page's own action moves on). It stays pinned after a new item is ranked first.
+- **17, page details:**
+  - A closed item's row in Recently closed shows its unread badge. The receipt shows on its card.
+  - A link whose host has capital letters is still a link.
+  - At 380 px wide, no row id wraps, the list fits the window in one column, and titles stay on one line.
+- **8, presence:** every presence report is `{activeAt}` alone (no open card, no `sentAt`), and the store holds no `current_item` or `current_item_at` setting.
+- **3, unknown outcomes:**
+  - A closed item's unknown outcome shows in Recently closed, with its note and an Open link.
+  - The header shows a count and a link per outcome; the link opens the card.
+  - An unknown outcome on a general-thread message shows on the message, and the header counts it with a General link.
+  - Once the agent answers a later Reply, the first message shows "answered", not "Outcome unknown", and the header count drops.
+  - An item aged out of Recently closed (its times moved back 10 days): its header link still opens a card with the warning.
+- **K, the reply box's keys** (slice 6, as in Slack):
+  - Enter sends the Reply with the words as typed, and the box has the focus again, empty. Shift+Enter is a new line and sends nothing.
+  - Enter in an empty box does nothing, not even a new line. Enter while an input method composes (`isComposing`, or key code 229) sends nothing.
+  - Reply shows ↩ and Done shows ⌘↩, on the buttons and in their titles.
+  - D outside a text field is Done; the next card's box has the focus.
+  - Ctrl+Shift+Enter does nothing. Ctrl+Enter in the box is Done, and the words in the box go first as a Reply (as for the Done button).
+- **PF** adds: on the phone layout Enter is a new line and sends nothing, and no button shows a key.
+- **F, ⌘↩ is the card's final action** (a question with options, a do item, General):
+  - D outside a text field on the question sends nothing.
+  - Ctrl+Enter with an empty box sends nothing and shows "Type your decision, or pick an option".
+  - The Decide button shows ⌘↩ and its tooltip names it; the hint reads "Reply ↩ keeps discussing. Decide ⌘↩ closes it with your words."
+  - With text it sends exactly one decide event, with the text as typed (trailing spaces kept); the question is decided and the card moves on.
+  - On a do card, outside a text field, it is Done.
+  - On General, Ctrl+Enter (outside the box and in it) and D do nothing, not even to the card hidden behind General, and the words stay. Enter in General's box sends it; Shift+Enter there is a new line.
+- **U, unread badges and the G, C and N keys** (the check overrides `document.hasFocus` so it can take focus away and give it back):
+  - A message from the agent in general while a card is open: the General row's badge shows 1, the title starts with `(1) `, and the row previews the message. G opens General in the card's place, which clears both. N opens the first item in Up next; C opens General too.
+  - A message from the agent in a thread whose card is not open: that item's row shows 1 (and its label says so), the title counts it, General's badge does not. Opening the card clears it.
+  - A message in the open card's thread adds nothing.
+  - With the window unfocused, a message in the shown thread counts. A user message never counts; the General row then previews "You: …". Focus back clears the count.
+  - N, C and G typed in a reply box only type. The General row's and Up next's tooltips name the keys.
+- **P, chat panes and paged history** (120 general messages, seeded with `sqlite3`, then a reload):
+  - With General open, the page is no taller than the window.
+  - The general pane opens at the newest message with one page (50) loaded.
+  - Scrolling to the top loads the older pages, and the first message in view keeps its place. It reaches the oldest message, says "Start of the thread", and loads nothing more.
+  - A new message while scrolled up does not move the pane and shows "New messages ↓"; the button scrolls down and hides. A new message at the bottom keeps the pane there.
+  - A card with an 80-message thread: its pane is capped and opens at the newest message, and the card and its Done button stay on screen.
+- **H, the card never scrolls** (a closed review with a long why, a receipt and 45 messages; an open question with every field at its longest and 45 messages; at 1100×900 and 1100×700):
+  - `card.scrollTop` is 0. The head, the title, the reply box and the actions row are inside the window, and the thread pane is the one that scrolls (its content taller than it, at least 150px tall). A card that needs more than the space below the header (a short window) is checked once the page has scrolled the rest of the way; the check names how far.
+  - After `card.scrollBy` and the wheel in the thread and the details, the card is still at 0 and everything is still on screen. The wheel over the head or the buttons may scroll the page, but the card stays at 0 with the head at its top.
+  - General at both sizes: its thread pane scrolls, the General pane does not, its head and reply box are on screen, and the page is no taller than the window.
+- **R, Recently closed and Reopen** (12 items closed by `mc item close`):
+  - Recently closed is in the list column, under Up next and Later; the bottom section is gone. It lists the newest 5, newest first, with "Show all N" (N closed this week). Show all lists every one, and the button then reads "Show the latest 5".
+  - Clicking a closed row opens its card with the receipt. The card offers Reopen, not as the primary button.
+  - Reopen saves the item open at the top of its level (rank: the now and today items + 1). It is first under the Whenever header, gone from Recently closed, the card stays on it, and the reopen event waits in the inbox.
+- **W, unread on closed items** (the bug where the old total stuck at 2):
+  - An item closes, then the agent posts in its thread: its Recently closed row shows 1 and the title counts it; General's badge does not. Opening the closed card clears both.
+  - Q-1's shape: an item closes, five more close after it, and the agent posts twice in its thread. It has no row and holds no count: a post in a shown closed row then makes the title exactly 1, and reading that row makes it 0.
+  - Show all puts its row on screen with 2, and the title counts it; back to the latest 5, the title is 0.
+  - First load after the change (`seen:rows` and its `seen:<id>` removed, then a reload): the item past the shown 5 is marked seen, so Show all brings back no count, while a shown closed row keeps its 1.
+- **T, text left in the box:**
+  - Done with text in the box saves the text as a Reply on the item before the done event, clears the draft, and the item is done. The same holds for Later.
+  - While the Reply cannot be sent (requests to /events fail), no done is sent, the item stays open, and the text stays in the box and in `draft:`. Once requests go through, the Reply is saved and the Done follows.
+- **L, list rows** (a question, a review and a to-do with a long title):
+  - In a Next row the title is the first text, and bold. The id is there, smaller, and selectable.
+  - No row in any list has a kind pill. Each row has its `kind-bar-<kind>` class and a 3–4 px left bar, in three different colours.
+  - The row's `aria-label` and tooltip start with the kind. A long title stays on one line, cut, and is whole in the tooltip.
+  - There's no legend line. Each kind filter chip has a left bar in its kind's colour, matching the rows' bars; All has none. A selected kind chip is filled with a tint, and its text is at 4.5:1 or more; so is the selected All chip's.
+  - The Up next column is 380–460 px wide at 1100 px.
+  - Recently closed rows: the title comes first, bold, with the kind bar and the kind in the label. Chat's own thread list, the screens nav and the Chat screen are gone.
+- **M, the user's own order** (three `eventually` items, each put first, so the Eventually group is A, B, C at ranks r, r+1, r+2; A's card open):
+  - Dragging C with the mouse to above A shows one drop line, above A, while C is held. On drop the order is C, A, B at once; the hub saves a rank event with A's place (from r+2, to r, below A) and no level (the same group), and ranks C, A, B in a row. The card stays on A.
+  - Alt+↓ in A's reply box, with a draft there, moves A down one at once and saves position r+2. The draft stays and is not sent; the card stays on A.
+  - With /events answered 409 by the check, Alt+↑ sends one move (position r+1), the order goes back, the flash says "Not saved", and the card stays. Then Alt+↑ again moves A up one.
+  - A plain click on a row still opens it.
+- **V, the redesign:**
+  - Images: each of `/img/avatar`, `/img/empty`, `/img/icon-192.png`, `/img/icon-512.png` and `/img/icon-maskable-512.png` answers 200 and decodes (`naturalWidth` > 0). The favicon is `/img/avatar`. The avatar is the configured face (284 px wide) and the empty picture the configured icon (600 px). On a card from the agent, the bar's face, General's avatar and the card's mark are all `/img/avatar`, loaded. The empty-queue state has `/img/empty` (240–280 px) and "Nothing waiting on you.".
+  - Dark: `color-scheme` is dark, the page is #08161a and the card #0f2328.
+  - Theme: `--accent` and `--focus` are the configured accent (default #3ee08f), and `--accent-tint` is the accent at 17% over #08161a, each channel rounded (#11382e for the default).
+  - Contrast, computed in the page on a card, with the status detail shown, and on General with a kind filter selected: every visible text at 4.5:1 against what is behind it (3:1 if large), placeholders too; the rows' and chips' kind bars, the control borders (buttons, chips, inputs) and the focus, accent, amber, red and control colours at 3:1 on the page, card and sub-surface.
+  - General: the list's first row, sticky, with the avatar. Selecting it replaces the card with the General thread. Every message from the agent there has its avatar; the user's have none. A row click puts the card back.
+  - Status: one element, no pills. With Ada working and no adapter it reads "Adapter not connected · app channel off" in red, the face's ring red, and the detail lists all four parts with their tones ("App channel: off — start the agent's session"). With an adapter whose ping is answered (written to `channel_state` with `sqlite3`) it reads "Ada working · all connected", the ring the accent; then "Ada idle · all connected". When the adapter drops it names it, in red again. Focus shows the detail; blur hides it.
+  - The list pane: with 40 rows at 1100×800 it scrolls and the page fits the window (the check names the notices above it). Scrolled to the bottom, General stays pinned at its top and the page has not moved. Every open item is listed: Up next is not capped.
+- **Q, Pair phone** (the hub runs with `MC_PHONE_HOST` and `MC_TAILSCALE_LOGIN` set; the phone host is never reached):
+  - The Mac page's top bar has Pair phone. Clicking it shows the QR as an image (a `data:image/svg+xml` URL that decodes), with "works once; N s left", and the store has one more phone pairing code.
+  - New code makes another code and shows its QR. Escape closes the panel and drops the image; Close closes it too.
+- **P, the phone layout** at 390×844 (mobile emulation; then back to 1100 px):
+  - The list is the home screen: no card beside it, a slim bar without the name, the + button, Add closed; the chips in one row that scrolls sideways; rows at least 44 px tall; contrast holds on the list and on the card.
+  - Opening a row far down the list pushes its card over the whole screen (a history entry), with ←, the kind, the id and the title clamped to two lines. A draft typed there survives the browser's back, which returns to the list at the same scroll position; the ← button does too.
+  - Done opens the next item in rank order on the card screen. With `visualViewport.height` made 420 (the keyboard), the card is 420 px tall and its header, reply box, Reply and Done are all on screen.
+  - ⋯ Move up moves the item one place with a `rank` event, the card staying. An item added at `now` shows as a strip on the card ("Marked now:"), which does not move. General opens as its own screen.
+  - The face opens the status as a bottom sheet; a tap elsewhere closes it. + opens Add, focused.
+  - After Back, D, Ctrl+Enter and Alt+↑ send nothing. A Done answered late (the request held 1.5 s) after Back and another card opened leaves that card on screen. A 503 on Done shows "Not saved" on the card screen. At a 260 px viewport the reply box and Done can be scrolled to inside the card. Back, widen, Forward, narrow: the card shows and one Back reaches the list. A title typed while Add was on its way stays, and Add stays open. Done pressed on the card scrolled to its bottom at 260 px, answered 503: "Not saved" is in view and the focus has not moved. Across the breakpoint, the list comes back at the place it was left.
+- **LA, late answers on the Mac** (each /events request held 1.5 s): re-clicking the filter already chosen during Done still opens the next item; typing in Add during a late Done keeps the cursor there; re-clicking the same Later row during Put back leaves the card in the queue, so Alt+↑/↓ move it; a To do opened from its alert under the Questions filter (pinned), Done answered 1.5 s late (the answer held at the response stage) so the stream lands first, moves on to the next question; Ctrl+Shift+Enter typed in Add sends nothing and leaves the caret and the text in Add.
+  - With the stream answering 403 ("token not for this address", then "not the user's tailnet identity") and 401, each reload shows the full-screen message for it; the 403s keep the token. With the token put back the page is live again and the message gone.
+- **DV, shared docs** (two docs shared with `mc doc share`: a plan with a PNG, an SVG, a remote and a `..` image, raw HTML and a link to the notes; an item linking the plan; a thread and General naming the docs):
+  - The share copies one image and skips three. A card's link opens the plan in the right-hand pane, over the card (hidden), the list still there, with no new tab. The PNG shows as a `data:image/png` URL that decodes; the SVG, the remote and the `..` image show their alt text only; the raw HTML is text and runs nothing; an allowed outside link has `target=_blank` and noopener.
+  - D, N, G and Ctrl+Enter send nothing and leave the doc and the card. The plan's link to the notes opens them; Esc goes back to the plan, Esc again to the card with the same id, draft and thread scroll. The thread's link and the browser's Back do the same. General's link opens the doc over General, and ← returns to General.
+  - The Docs button lists both, newest first, with title, file name and when; a doc from the list, Esc back to the list, Back out to General.
+  - The page's own allowlist, on HTML the hub would never send (`/docs/evil.md` answered by the check): event handlers, `id`, `class`, `style`, `script`, `iframe`, `svg` and `div` are gone (their text stays), nothing runs; `javascript:`, a host off the list and a `..` doc link are text, the plan link is the only link; another doc's image, an SVG name, a `data:` and a remote image show their alt; a list keeps `start="3"` and drops `start="1;x"`.
+  - Enter on the card's link (the details unfolded first) and Esc: the focus is on that link again, though the card was redrawn. A doc whose fetch fails says "Could not reach" and shows once the fetch is answered (the 5 s retry). A doc kept on the page past its `expiresAt`, reopened while its fetch fails: "no longer shared", not the old text.
+  - At 390×844: the doc is a full screen over the card, with a 44 px ←; Back returns to the card with its draft, then to the list. Docs list, a doc, ←, Back: the home list.
+- **WT, Waiting** (three waiting items added with `mc item add`: a to-do past its `checkAt` with a two-line note, a review checked next week, a question; then one sent by `mc item wait`, and one question decided in the page):
+  - The section sits between Later and Recently closed, folded, with its count. Waiting items are not in Up next and change neither the title nor the urgent count.
+  - Unfolded, one list: the check due first, then the longest in its state (a decided question by its decision time), against the order computed from `mc export`. A row says the id, title, who it waits on and how long; past its check it says "check due" in amber. The kind filters cover it; search opens it on a match and hides it on none.
+  - The waiting card has Reply, Done, Bring to queue and Not mine (no Later or Decide), says who it waits on and since when, and shows the agent's note with its line breaks. On the phone it fits at 390 px, Not mine and Reply share the second line (Not mine on the left, Reply at the right edge), and "not checked live" keeps the card's right padding.
+  - Reply, Done (with the version shown), Bring to queue (the top of its level, under any `now` items; the card stays open) and Not mine each reach the inbox as events. `mc item wait` moves a row from Up next to Waiting live.
+  - An urgent item alerted once, sent to wait and promoted at the top, banners and notifies again. Bring to queue on it: rank 1, no banner, no notification.
+  - A waiting item added with no why and no urgency: its row and card show, the card without a why line. Brought back, it is still without one.
+  - A decided question shows in Waiting with "on Ada" and "decided N min ago", not in Recently closed; its card has the decision, Reply and Reopen. Closed with a receipt, it moves to Recently closed.
+  - With `MC_CHECK_SHOTS`, it saves `waiting-wide-card`, `waiting-wide-section`, `waiting-phone-section`, `waiting-phone-card` and `waiting-no-why-card`.
+- **JK, ⌘J/⌘K across the sections** (two waiting items and one in Later added for it):
+  - From the last Up next row ⌘J opens the first Later row, and ⌘K goes back. ⌘K from the first Waiting row opens the last Later row.
+  - From General, ⌘J starts at the top and stops at every row shown, in display order (Doing, Up next, Later, Waiting, the latest Recently closed rows), to the last; the closed rows behind Show all are not stops. At the last row ⌘J stays; at the first ⌘K stays.
+  - With Later empty (a search) and Waiting unfolded, the last Up next row goes to the first Waiting row. With Waiting folded, ⌘J skips it to Recently closed and nothing unfolds; a card opened from Waiting before it was folded is not a stop, so ⌘J goes to the top.
+  - With the Questions filter, the stops are the rows shown, and every Up next and Waiting stop is a question.
+  - The place on each Up next row is its place in the whole Up next list (no filter, no search): with a Later item ranked between two Up next items the places read 1..N with no gap, and Doing rows show none. Under the Questions filter each shown row keeps its unfiltered place.
+- **PV, a picture from the agent** (slice 6: PNG charts drawn by the check, sent with `mc say --image`; 14 checks; an item whose thread has one, General with two in one message, another item with a picture moved back 8 days, one whose file was removed and one answered as JSON):
+  - `mc say --image` stores one file in `uploads/`; a file that is not a picture, or no words, fails with exit 2 and nothing more is stored.
+  - At 1440×900 the card's thread shows the picture under the agent's words as a thumbnail (a `data:image/png` URL, at most 240×180, the button snug around it), fetched with the bearer token. A click opens it full size (720 px) in the right-hand pane in place of the card, titled "Picture from Ada", "kept 7 days"; Esc returns to the card.
+  - The picture past its 7 days and the removed one say "picture expired"; the old one is never fetched. A picture the check answers with 200 and JSON is not shown ("Picture could not load") and runs nothing. General shows the two pictures in their order, and stays at its newest message once they show; the second opens as "2 of 2", and Back returns to General.
+  - At 390×844 the thumbnail shows in the card's thread; a tap opens the picture over the whole screen, fitted to the width; back returns to the card, then the list.
+- **AT, the user's pictures and links in messages** (slice 6; 19 checks; pictures handed to the page as the paperclip's picker, a paste and a drop would):
+  - A message from the agent with an `https://` URL ending a sentence, a `codex://` link, a local path, `http://`, `https://github.com@evil.example`, a markdown link and HTML: the https and codex URLs (and the URL inside the markdown link) are links showing the whole URL, the trailing `.` left out, `target=_blank` and `rel="noopener noreferrer"`; the rest is text, the local path included (a tab is not the Mac window), and the text is exactly the message.
+  - A picked picture uploads at once with the token and shows as a thumbnail; a paste and a drop on the reply box attach too; a thumbnail can be removed; a drop elsewhere does nothing; a text file is refused by its type, a text file named `.png` by the hub ("by its content"), with Reply held until it is removed; a fifth picture is refused; Reply waits while an upload is held; the draft's pictures come back after a reload.
+  - A Reply with two pictures and no words shows them in the thread and empties the box; `mc inbox read` has their full paths, files that exist, and an empty text. The user's picture opens as "Your picture". A General message carries a picture with its words.
+  - A decision with a picture: the card's decision line ends "· 1 picture" (no thumbnail in the header), the "Decided" message carries the picture (the same name as the event's), the event with the words and one path. A quick answer sends no picture and leaves it in the box.
+  - At 390×844 the paperclip is in reach and asks for the four picture types (the photo picker); a picture sent from the phone shows in the thread.
+- **LV, the queue grouped by level** (slice 7; 23 checks; five items added without a position, two `today`, two `whenever`, one `eventually`, all titled "Zebra", and the list searched for them):
+  - Each add lands at the top of its level. Under the search only the levels with rows shown have a header (Today, Whenever, Eventually). The user's own Add (the + field) lands first under Whenever and can be dragged.
+  - The card's urgency label is a menu button; the menu lists the four levels with the current one checked. Choosing Now moves the item first under the Now header at once, saves one rank event `{level: "now"}` (with `levelFrom`, no position), marks it set by the user, labels the card "NOW: set by you", flashes "Moved … to Now", and raises no alert. Then the four headers show in order.
+  - Eventually rows are the last group, with the dark stripe (`#717f83`, 3 px) and a lighter, thinner title than a whenever row. The place numbers run on across the headers.
+  - A whenever row dragged to just under the Today header becomes `today` at that place (above the first today row), marked set by the user, as one rank event with the level and place, no alert; its card says "TODAY: set by you". A row dropped above the first header takes the top group's level (now) and is first; the Eventually header goes when its group empties.
+  - Alt+↑ on the first Whenever row moves it past the header to the last row of Today (a rank event with the level); Alt+↓ brings it back to the first row of Whenever.
+  - At 390×844 the card's level menu has four 44 px buttons; setting a level there moves the item and marks it. The phone list shows the four headers, and its contrast holds.
+- **KO, the open card stays open** (hotfix 2), with a draft, a picture and the caret mid-text in the box:
+  - `mc queue rank`, then `mc item wait` with an input method composing at the caret, then `mc item close` on another card: each time the same card, the same reply box focused (no blur), the draft, the picture and the caret unchanged, the half-typed character kept where it was, and the new state's buttons (Done, Bring to queue, Not mine; Reopen).
+  - A Reply sent after the wait is saved with its picture; Done from the page moves on to the next card. Pinned, ⌘J carries on from its row.
+  - On the phone layout a withdraw leaves the card on screen with its draft, not the list.
+  - With `MC_CHECK_SHOTS`, it saves `keep-open-wait-wide`.
+- **PD, hold and drag on the phone** (16 checks; 390×844 with touch emulation on, `Input.dispatchTouchEvent`; 23 items titled "Yak", one `today`, the rest `whenever`, the list searched for them):
+  - A tap opens the card. A finger moving 250 px before the hold scrolls the page and picks nothing up, even if it then stays down, still, past 400 ms.
+  - A hold of 550 ms picks a row up: it lifts (`scale(1.03)`, a shadow) and calls `navigator.vibrate` once (stubbed to count). A `contextmenu` on it is prevented; the row is `user-select: none`.
+  - While held: the other rows part to open a gap one row high (no line), no two rows overlap, the held row's background is opaque, it follows the finger, the page does not scroll, and the slide is 120 ms. Saves `phone-drag`.
+  - Each drop lands between the rows the gap was between: inside its level (one rank event with the place and no level; the release opens no card; the Mac's flash), under the Today header (the gap opens under it and the held row's stripe turns amber first; saves `phone-drag-header`; the level and `levelFrom`, set by you, no alert), and at the very top (the gap under the top header). With `prefers-reduced-motion: reduce` there is no slide and it still lands at the gap.
+  - A touchcancel, and a release over the General row (outside Up next), put the row back and send nothing.
+  - The last row of the list, held at the bottom of the screen and moved to just under the sticky General row, scrolls the page until the list's top is in sight, then drops at the gap first under Whenever.
+- **PT, the phone card's title follows the fold** (14 checks; titles of 4+ lines, 200 characters (with a long why), one that fits in 2 lines, and a closed one, all "Owl"):
+  - The Mac (1100 wide) shows the whole title open and folded; the details' cap follows the head with the title in it, nothing overlapped.
+  - The phone: an open item opens unfolded with the whole title at the top of the details (saves `phone-title-open`); the head and details take at most 45%; the reply box taking focus folds it to 2 lines; a title tap unfolds it (whole) and another folds it (2 lines; saves `phone-title-folded`); the chevron keeps the focus as the title moves.
+  - A 200-character title, unfolded by the user's taps, the reply box focused, then the keyboard up (420 px): whole, the head row, the reply box and Reply on screen, and the details at the top with the title's first line showing (saves `phone-title-keyboard`); scrolling the details moves the title with them while the head row and the reply box stay; details the user scrolled before the keyboard came up stay where they were.
+  - A title that fits in 2 lines has the same place, size and rule folded and unfolded. A closed item opens folded at 2 lines and a tap shows it whole. List rows stay one line with an ellipsis.
+- **5, damaged store:** after the bad-row fixture is written, the page's header warns that the store failed its integrity check.
+- **A, a 503:** a Reply sent to the damaged store gets "Not saved". The box is unlocked, the draft stays, nothing is kept in `pending:`, and the page does not send it again.
+
+To add a check, call `ok(name, condition, detail)` at the point you want to check. Use `run([...mc args], stdin)` to change the store as the agent would.

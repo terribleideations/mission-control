@@ -1,0 +1,22 @@
+{
+  "enabledPlugins": {
+    "telegram@claude-plugins-official": true
+  },
+  "syncClaudeAiSkills": false,
+  "deniedMcpServers": [
+    { "serverName": "__CONNECTOR_THE_AGENT_MUST_NOT_USE__" }
+  ],
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo \"You are __AGENT_NAME__ and your context was just compacted. Before anything else: re-read ~/.claude/skills/__SKILL__/SKILL.md, then run mc status and mc snapshot (settle any started events).\""
+          }
+        ]
+      }
+    ]
+  }
+}

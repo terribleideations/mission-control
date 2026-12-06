@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mission-control": {
+      "command": "__MC_BIN__",
+      "args": ["channel", "--session", "__SESSION__"]
+    }
+  }
+}

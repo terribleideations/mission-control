@@ -1,0 +1,89 @@
+//! Probe mode, for tests, in debug builds only (the release app has none of this). With
+//! `MCW_PROBE_DIR` set, the app shows nothing: the window stays hidden (`show_window` only
+//! records that it was asked), there is no menu bar item and no Dock icon, and notifications
+//! and opened links are written to `<dir>/probe.log` instead.
+//!
+//! - `<dir>/cmd.js` is run in the page (then deleted);
+//! - `<dir>/hide` hides the window (then is deleted);
+//! - `<dir>/show` really shows the window (then is deleted; only with the user expecting it);
+//! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
+//!   stays hidden, as above);
+//! - a page script may report text through the `probe` command, appended to `probe.log`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tauri::{AppHandle, Manager};
+
+fn dir() -> Option<PathBuf> {
+    std::env::var_os("MCW_PROBE_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Probe mode is on.
+pub fn on() -> bool {
+    dir().is_some()
+}
+
+/// Milliseconds since the epoch, to line the app's records up with the page's (`Date.now()`).
+pub fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default()
+}
+
+/// Appends a line to `probe.log`.
+pub fn write(text: &str) {
+    if let Some(dir) = dir()
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("probe.log"))
+    {
+        let _ = writeln!(f, "{text}");
+    }
+}
+
+#[tauri::command]
+pub fn probe(text: String) {
+    write(&text);
+}
+
+/// Watches the probe folder every 500 ms.
+pub fn start(app: AppHandle) {
+    let Some(dir) = dir() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let cmd = dir.join("cmd.js");
+            if let Ok(js) = std::fs::read_to_string(&cmd) {
+                let _ = std::fs::remove_file(&cmd);
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.eval(js);
+                }
+            }
+            if std::fs::remove_file(dir.join("hide")).is_ok()
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.hide();
+                write("window hidden");
+            }
+            if std::fs::remove_file(dir.join("show")).is_ok() {
+                write(&format!("[{}] show", now_ms()));
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || crate::really_show(&h));
+            }
+            if let Ok(id) = std::fs::read_to_string(dir.join("click")) {
+                let _ = std::fs::remove_file(dir.join("click"));
+                let id = id.trim().parse::<i32>().ok();
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || crate::notification_clicked(&h, id));
+            }
+        }
+    });
+}

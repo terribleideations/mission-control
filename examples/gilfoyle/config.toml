@@ -1,0 +1,15 @@
+# One existing copy's settings file, kept as an example: the work copy, whose agent is Gilfoyle.
+# Its pictures are not in the repository; that copy keeps them next to its settings, in
+# ~/.config/mission-control/gilfoyle/.
+#
+# The accent stays the default green, the port the default 8740. The phone settings stay in the
+# launchd file's environment (which is over this file); they may move here later.
+
+agent_name = "Gilfoyle"
+session = "gilfoyle"
+state_dir = "~/Development/acme/.orchestration/mission-control/state"
+
+# The close-up face, the head-and-shoulders icon and its padded version.
+face = "~/.config/mission-control/gilfoyle/face.png"
+icon = "~/.config/mission-control/gilfoyle/icon.png"
+icon_maskable = "~/.config/mission-control/gilfoyle/icon-maskable.png"

@@ -1,0 +1,449 @@
+#!/bin/sh
+# An end-to-end check of the Mac window, with nothing on screen. It runs a scratch hub (its own
+# state folder and a free port) and a debug build of the app in probe mode: the window stays
+# hidden, there is no Dock icon or menu bar item, and notifications go to a file. It checks:
+#
+#   1. an item added at now raises exactly one notification ("Marked now."), while the
+#      window is hidden, and only one even after more updates and a reload;
+#   2. window.mcOpenItem(id), the way in for a notification click, opens that item's card and
+#      it is STILL that card at 0, 0.5, 1, 2 and 5 s, with no page load in between;
+#      the same with the window-shown events simulated (visibility, focus, resize), as
+#      show_window fires them just before the app calls mcOpenItem;
+#   3. mcOpenItem on a closed or unknown item leaves the card as it was, with no error;
+#   4. a notification click that comes while the page is not ready opens its item once it is;
+#   5. five reloads leave one stream open (in the app and at the hub);
+#   6. the window cannot navigate away from the hub's page;
+#   7. the scheme refuses everything but the page's own requests (/adapter*, /healthz, the
+#      stream, pairing);
+#   8. an item's link goes to the system by the page's rule, and other URLs are refused;
+#   9. every file and image the page refers to (its HTML, script, styles and manifest) is
+#      allowed through the scheme and loads;
+#  10. a stream whose hub has not answered yet is already registered (a page load ends it),
+#      and the page comes back with one stream once the hub does;
+#  11. a stream the hub ends takes its page listeners with it: reconnects do not pile them up;
+#  12. a notification click while the stream is reconnecting (the page's state may be stale)
+#      is not taken then: it opens on the next connection's first state, in the same page when
+#      the hub is back in time, and through "Hub down" when it is not;
+#  13. the shared docs' routes come through the scheme (GET only) and a doc opens in the
+#      window with its image;
+#  14. a picture from the agent (mc say --image) comes through the scheme (GET only), shows in
+#      the card's thread and opens full size in the window;
+#  15. the user's picture: POST /uploads through the scheme; one picked in the reply box shows
+#      as a thumbnail, can be removed, and a Reply with only a picture reaches the thread;
+#  16. links in a message: https and codex go to the system through open_link by the message
+#      rule (an item link keeps the allowlist); a local path goes to open_path, which opens a
+#      markdown file in the text editor, a PNG in its viewer, a folder in Finder, shows a
+#      .command file in Finder and never runs it, and says when a file is missing; http, a
+#      user name in the URL and markdown link syntax stay text;
+#  17. the settings file (MC_CONFIG, written here): the window takes its title from app_name
+#      and an item link's hosts from link_hosts (one of the defaults outside them is refused).
+#
+#   mac/check.sh            (from the repo, after `cargo build` of both crates)
+#
+# Needs target/debug/mc and mac/target/debug/mc-window. Never touches the live state or ports.
+set -eu
+
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(dirname "$here")"
+mc="$repo/target/debug/mc"
+app="$here/target/debug/mc-window"
+[ -x "$mc" ] && [ -x "$app" ] || { echo "build both crates first (debug)"; exit 2; }
+
+work="$(mktemp -d "${MC_CHECK_TMP:-${TMPDIR:-/tmp}}/mcw-check.XXXXXX")"
+hub_pid=""
+app_pid=""
+cleanup() {
+    [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
+    [ -n "$hub_pid" ] && kill -CONT "$hub_pid" 2>/dev/null || true
+    [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+
+export MC_STATE_DIR="$work/state"
+# The settings file, like the work copy's but with its own app name and link hosts (17). The
+# hub and the app both read it; MC_STATE_DIR is over its (absent) state_dir.
+export MC_CONFIG="$work/config.toml"
+cat >"$MC_CONFIG" <<TOML
+app_name = "Work Control"
+agent_name = "Ada"
+session = "ada"
+face = "$repo/page/img/mark-192.png"
+icon = "$repo/page/img/mark-512.png"
+icon_maskable = "$repo/page/img/mark-maskable-512.png"
+link_hosts = ["github.com", "example.org"]
+TOML
+probe="$work/probe"
+log="$probe/probe.log"
+mkdir -p "$probe"
+: >"$log"
+
+fail() {
+    echo "FAIL: $*"
+    echo "--- probe.log"
+    cat "$log"
+    exit 1
+}
+
+# Waits up to $2 seconds for a line matching $1 in probe.log.
+wait_for() {
+    i=0
+    while ! grep -q -- "$1" "$log"; do
+        i=$((i + 1))
+        [ "$i" -gt "$(($2 * 10))" ] && fail "no \"$1\" after $2 s"
+        sleep 0.1
+    done
+}
+
+# Waits up to $3 seconds for $2 lines matching $1.
+wait_count() {
+    i=0
+    while [ "$(grep -c -- "$1" "$log")" -lt "$2" ]; do
+        i=$((i + 1))
+        [ "$i" -gt "$(($3 * 10))" ] && fail "fewer than $2 \"$1\" after $3 s"
+        sleep 0.1
+    done
+}
+
+# Runs JS in the page (the probe picks it up within 0.5 s).
+page() {
+    printf '%s\n' "$1" >"$probe/cmd.js.tmp"
+    mv "$probe/cmd.js.tmp" "$probe/cmd.js"
+}
+
+report='(m) => window.__TAURI_INTERNALS__.invoke("probe", { text: m })'
+card='(() => { const c = document.getElementById("card"); const s = c.querySelector(".card-id"); return c.dataset.item + "/" + (s ? s.textContent : "-"); })()'
+
+"$mc" init >/dev/null
+port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+echo '{"agents":[]}' >"$work/agents.json"
+MC_PORT="$port" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >"$work/hub.log" 2>&1 &
+hub_pid=$!
+i=0
+until [ -S "$MC_STATE_DIR/hub.sock" ]; do
+    i=$((i + 1))
+    [ "$i" -gt 50 ] && fail "the hub did not start"
+    sleep 0.1
+done
+
+add() {
+    printf '%s' "$1" | "$mc" item add >/dev/null
+}
+add '{"kind":"do","title":"Current work","why":"what you are on","urgency":{"level":"whenever"}}'
+
+MCW_PROBE_DIR="$probe" "$app" >"$work/app.log" 2>&1 &
+app_pid=$!
+wait_count "page load Finished" 1 20
+# The page's alert marks live in WebKit's storage for the app, which outlasts this scratch
+# store (whose ids start again at D-1): start from none, as on a first run.
+page "localStorage.clear(); location.reload();"
+wait_count "page load Finished" 2 10
+# The page has its first state when the list has a row.
+page "(function w() { if (document.querySelector('#list .row')) ($report)('ready ' + $card); else setTimeout(w, 100); })();"
+wait_for "^ready D-1/D-1" 10
+
+# WebKit's storage outlasts the scratch store, so the first load (before the clear above) can
+# notify for an id an earlier run alerted at another time: the app's notification numbers count
+# from here.
+n0="$(grep -c '^notify ' "$log" || true)"
+n1=$((n0 + 1))
+n2=$((n0 + 2))
+n3=$((n0 + 3))
+
+# 1. One notification for the urgent arrival, with the window hidden.
+add '{"kind":"question","title":"Approve the staging deploy?","why":"marked now","urgency":{"level":"now"},"ask":"Deploy now?","position":1}'
+wait_for "notify $n1: Q-2 · Approve the staging deploy? | Marked now.$" 10
+page "($report)('hidden ' + document.visibilityState);"
+wait_for "^hidden hidden" 5
+add '{"kind":"do","title":"Another update","why":"one more frame","urgency":{"level":"whenever"}}'
+page "location.reload();"
+wait_count "page load Finished" 3 10
+page "(function w() { if (document.querySelector('#list .row')) ($report)('reloaded'); else setTimeout(w, 100); })();"
+wait_for "^reloaded" 10
+add '{"kind":"do","title":"After the reload","why":"one more frame","urgency":{"level":"whenever"}}'
+sleep 2
+[ "$(grep -c '^notify ' "$log")" = "$n1" ] || fail "expected exactly one notification"
+
+# 2. mcOpenItem opens the card, and it stays. First another card is put on screen (D-1, as
+# when the alert came), so the open has something to change.
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-id').textContent === 'D-1').click(); setTimeout(() => ($report)('on ' + $card), 300);"
+wait_for "^on D-1/D-1" 5
+loads_before="$(grep -c 'page load' "$log")"
+page "($report)('before ' + $card); window.mcOpenItem('Q-2'); for (const d of [0, 500, 1000, 2000, 5000]) setTimeout(() => ($report)('at ' + d + ' ' + $card), d);"
+wait_for "^at 5000 " 8
+for d in 0 500 1000 2000 5000; do
+    grep -q "^at $d Q-2/Q-2\$" "$log" || fail "card at $d ms is not Q-2: $(grep "^at $d " "$log")"
+done
+[ "$(grep -c 'page load' "$log")" = "$loads_before" ] || fail "the page loaded again after mcOpenItem"
+
+# 2b. The same through the window-shown path, simulated in the hidden window: show_window makes
+# the page visible and focused (visibilitychange, focus, a resize) and then the app calls
+# mcOpenItem; a moment later the user's own focus settles (blur, focus). The card must still be
+# the clicked item 5 s later.
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-id').textContent === 'D-1').click(); setTimeout(() => ($report)('shown-on ' + $card), 300);"
+wait_for "^shown-on D-1/D-1" 5
+loads_before="$(grep -c 'page load' "$log")"
+page "Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.hasFocus = () => true; document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('resize')); window.mcOpenItem('Q-2'); setTimeout(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')); }, 700); for (const d of [0, 500, 1000, 2000, 5000]) setTimeout(() => ($report)('shown ' + d + ' ' + $card), d);"
+wait_for "^shown 5000 " 8
+for d in 0 500 1000 2000 5000; do
+    grep -q "^shown $d Q-2/Q-2\$" "$log" || fail "shown path: card at $d ms is not Q-2: $(grep "^shown $d " "$log")"
+done
+[ "$(grep -c 'page load' "$log")" = "$loads_before" ] || fail "the page loaded again on the shown path"
+
+# 3. A closed or unknown item: no change, no error.
+printf '{"text":"yes"}' | "$mc" item decide Q-2 --via session >/dev/null
+add '{"kind":"do","title":"Frame after the decision","why":"x","urgency":{"level":"whenever"}}'
+sleep 1
+page "window.__err = null; window.addEventListener('error', (e) => { window.__err = e.message; }); const was = $card; try { window.mcOpenItem('Q-2'); window.mcOpenItem('Z-999'); window.mcOpenItem(''); window.mcOpenItem(42); } catch (e) { window.__err = String(e); } setTimeout(() => ($report)('closed ' + was + ' -> ' + $card + ' error ' + window.__err), 1000);"
+wait_for "^closed " 5
+line="$(grep '^closed ' "$log")"
+case "$line" in
+*"error null") ;;
+*) fail "mcOpenItem on a closed or unknown item: $line" ;;
+esac
+was="$(echo "$line" | sed 's/^closed \([^ ]*\) -> .*/\1/')"
+now="$(echo "$line" | sed 's/^closed [^ ]* -> \([^ ]*\) .*/\1/')"
+[ "$was" = "$now" ] || fail "mcOpenItem on a closed item moved the card: $line"
+
+# 4. A notification click before the page is ready is kept until it is. Two more urgent
+# arrivals: X (notification 2), then Y above it (notification 3, now the top of the queue).
+add '{"kind":"question","title":"Second urgent","why":"x","urgency":{"level":"now"},"ask":"Ok?","position":1}'
+wait_for "^notify $n2: " 10
+x="$(sed -n "s/^notify $n2: \([A-Z]-[0-9]*\) .*/\1/p" "$log")"
+add '{"kind":"question","title":"Third urgent, on top","why":"x","urgency":{"level":"now"},"ask":"Ok?","position":1}'
+wait_for "^notify $n3: " 10
+# The page goes away (a refused path: a bare error, no page script), the click comes, and the
+# page comes back: it must open X, not the top item.
+loads="$(grep -c 'page load Finished' "$log")"
+page "location.href = 'mc://localhost/?away';"
+wait_count "page load Finished" $((loads + 1)) 10
+echo "$n2" >"$probe/click"
+wait_for "notification Some($n2) clicked: Some(\"$x\")" 5
+page "location.href = 'mc://localhost/';"
+wait_count "page load Finished" $((loads + 2)) 10
+page "(function w() { if (document.querySelector('#list .row')) setTimeout(() => ($report)('pending ' + $card), 1500); else setTimeout(w, 100); })();"
+wait_for "^pending " 10
+grep -q "^pending $x/$x\$" "$log" || fail "a click before the page was ready did not open $x: $(grep '^pending ' "$log")"
+# Opened, the page has said so: nothing is left waiting.
+page "window.__TAURI_INTERNALS__.invoke('take_pending_open').then((p) => ($report)('left pending ' + p));"
+wait_for "^left pending " 5
+grep -q "^left pending null\$" "$log" || fail "the opened item is still pending: $(grep '^left pending ' "$log")"
+
+# 5. Reloads leave one stream: the app's own count, and the hub's open connections.
+loads="$(grep -c 'page load Finished' "$log")"
+for n in 1 2 3 4 5; do
+    page "location.reload();"
+    wait_count "page load Finished" $((loads + n)) 10
+    sleep 0.3
+done
+sleep 2
+page "window.__TAURI_INTERNALS__.invoke('probe_streams').then((n) => ($report)('streams ' + n));"
+wait_for "^streams " 5
+grep -q "^streams 1\$" "$log" || fail "after 5 reloads the app has $(grep '^streams ' "$log")"
+# The hub's end: its sockets on hub.sock, less the listener (the stream, and at most one
+# /state poll of the menu bar's in flight).
+conns=$(($(lsof -nP -a -U -p "$hub_pid" 2>/dev/null | grep -c 'hub\.sock$') - 1))
+[ "$conns" -le 2 ] || fail "after 5 reloads the hub holds $conns socket connections: $(lsof -nP -a -U -p "$hub_pid" 2>/dev/null)"
+
+# 6. The window never leaves the hub's page.
+page "location.href = 'https://example.com/';"
+sleep 1.5
+page "($report)('after navigation ' + location.href);"
+wait_for "^after navigation " 5
+grep -q "^after navigation mc://localhost/\$" "$log" || fail "navigated away: $(grep '^after navigation ' "$log")"
+grep -q "page load .*example.com" "$log" && fail "a page from example.com loaded"
+
+# 7. The scheme forwards only the page's own requests: the adapter, /healthz, the stream and
+# pairing are refused before the socket.
+page "Promise.all([['GET', '/adapter?session=ada'], ['POST', '/adapter/ack'], ['GET', '/healthz'], ['POST', '/stream'], ['GET', '/pair'], ['GET', '/state?x=1'], ['GET', '/state']].map(([m, p]) => fetch(p, { method: m }).then((r) => m + ' ' + p + ' ' + r.status, () => m + ' ' + p + ' failed'))).then((a) => ($report)('scheme ' + a.join(', ')));"
+wait_for "^scheme " 5
+grep -q "^scheme GET /adapter?session=ada 403, POST /adapter/ack 403, GET /healthz 403, POST /stream 403, GET /pair 403, GET /state?x=1 403, GET /state 200\$" "$log" ||
+    fail "scheme: $(grep '^scheme ' "$log")"
+
+# 8. An item's link opens outside the window, by the page's rule; anything else is refused.
+add '{"kind":"do","title":"With a link","why":"x","urgency":{"level":"whenever"},"links":[{"label":"The PR","url":"https://github.com/example/repo/pull/1"}]}'
+sleep 1
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-title').textContent === 'With a link').click(); setTimeout(() => { const a = document.querySelector('#card a.link'); if (a) a.click(); window.__TAURI_INTERNALS__.invoke('open_link', { url: 'file:///etc/passwd' }).then(() => ($report)('file link opened'), (e) => ($report)('file link refused: ' + e)); ($report)('after link ' + location.href); }, 500);"
+wait_for "^file link " 5
+grep -q "^open_link https://github.com/example/repo/pull/1\$" "$log" || fail "the item's link did not go to open_link"
+grep -q "^file link refused" "$log" || fail "open_link took a file: URL"
+grep -q "^after link mc://localhost/\$" "$log" || fail "the link moved the window: $(grep '^after link ' "$log")"
+
+# 9. Everything the page refers to is allowed and loads: each /path in its HTML, script,
+# styles and manifest that names a file (an extension) or a picture (/img/<name>), fetched
+# through the scheme.
+page "Promise.all(['/', '/app.js', '/app.css', '/manifest.webmanifest'].map((p) => fetch(p).then((r) => r.text()))).then((texts) => { const refs = new Set(['/app.js', '/app.css', '/manifest.webmanifest']); for (const t of texts) for (const m of t.matchAll(/[\"'(](\\/img\\/[a-z]+|\\/[A-Za-z0-9_\\/.-]+\\.(?:png|svg|jpg|jpeg|webp|gif|ico|css|js|webmanifest))[\"')]/g)) refs.add(m[1]); return Promise.all([...refs].map((p) => fetch(p).then((r) => (r.status === 200 && r.headers.get('content-type') ? '' : p + ' ' + r.status), () => p + ' failed'))).then((bad) => ($report)('assets ' + refs.size + ' [' + bad.filter(Boolean).join(', ') + '] ' + [...refs].filter((p) => p.startsWith('/img/')).sort().join(' '))); });"
+wait_for "^assets " 5
+grep -q "^assets [0-9]* \[\] /img/avatar /img/empty /img/icon-192.png /img/icon-512.png /img/icon-maskable-512.png\$" "$log" || fail "a page asset is refused or missing: $(grep '^assets ' "$log")"
+
+# 13 (run here, before 10-12 restart the hub). Shared docs: the list, a doc and its image
+# come through the scheme (GET only, no query); a card's doc link opens the doc in the window, its image shown (as a data: URL).
+mkdir -p "$work/docsrc/img"
+printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8AARAwM/xkYAAzxAP+VNqqyAAAAAElFTkSuQmCC' | base64 -D >"$work/docsrc/img/chart.png"
+printf '# The window plan\n\n![chart](img/chart.png)\n' >"$work/docsrc/plan.md"
+"$mc" doc share "$work/docsrc/plan.md" >/dev/null || fail "mc doc share failed"
+add '{"kind":"do","title":"Read the window plan","why":"x","urgency":{"level":"whenever"},"links":[{"label":"Plan","url":"/docs/plan.md"}]}'
+sleep 1
+page "fetch('/docs/plan.md').then((r) => r.json()).then((d) => { const src = (/src=\"([^\"]+)\"/.exec(d.html) || [])[1] || '/none'; return Promise.all([['GET', '/docs'], ['GET', '/docs/plan.md'], ['GET', src], ['POST', '/docs/plan.md'], ['GET', '/docs/plan.md?x=1']].map(([m, p]) => fetch(p, { method: m }).then((r) => m + ' ' + p.replace(src, 'IMG') + ' ' + r.status + (p === src ? ' ' + r.headers.get('content-type') : ''), () => m + ' ' + p + ' failed'))); }).then((a) => ($report)('docs scheme ' + a.join(', ')));"
+wait_for "^docs scheme " 5
+grep -q "^docs scheme GET /docs 200, GET /docs/plan.md 200, GET IMG 200 image/png, POST /docs/plan.md 403, GET /docs/plan.md?x=1 403\$" "$log" ||
+    fail "docs through the scheme: $(grep '^docs scheme ' "$log")"
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-title').textContent === 'Read the window plan').click(); setTimeout(() => { const a = document.querySelector('#card a[data-doc-link=\"plan.md\"]'); if (a) a.click(); (function w(n) { const i = document.querySelector('#docs img.doc-img'); const t = document.querySelector('#docs .docs-title'); if ((i && i.src.startsWith('data:image/png;base64,') && i.naturalWidth === 2) || n > 50) ($report)('doc in window ' + (t ? t.textContent : '-') + ' ' + (i ? i.src.slice(0, 22) + ' ' + i.naturalWidth : 'no image') + ' ' + location.href); else setTimeout(() => w(n + 1), 100); })(0); }, 500);"
+wait_for "^doc in window " 10
+grep -q "^doc in window The window plan data:image/png;base64, 2 mc://localhost/\$" "$log" || fail "the doc in the window: $(grep '^doc in window ' "$log")"
+page "history.back(); setTimeout(() => ($report)('doc closed ' + document.getElementById('docs').hidden + ' ' + $card), 500);"
+wait_for "^doc closed " 5
+grep -q "^doc closed true " "$log" || fail "Back did not close the doc: $(grep '^doc closed ' "$log")"
+
+# 14 (also before 10-12). A picture from the agent (Ada here): /uploads/<name> through the scheme (GET only,
+# no query; a name the hub would never make is refused by the window); the card's thread
+# shows it as a data: URL, and a click opens it full size.
+pic_item="$(printf '%s' '{"kind":"do","title":"Look at the window chart","why":"x","urgency":{"level":"whenever"}}' | "$mc" item add | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])')"
+pic="$(printf '{"itemId":"%s","text":"The chart."}' "$pic_item" | "$mc" say --image "$work/docsrc/img/chart.png" | python3 -c 'import json, sys; print(json.load(sys.stdin)["message"]["images"][0])')"
+case "$pic" in *.png) ;; *) fail "mc say --image gave no picture: $pic" ;; esac
+sleep 1
+page "Promise.all([['GET', '/uploads/$pic'], ['POST', '/uploads/$pic'], ['GET', '/uploads/$pic?x=1'], ['GET', '/uploads/0123456789abcdef0123456789abcdef.png'], ['GET', '/uploads/x.png']].map(([m, p]) => fetch(p, { method: m }).then((r) => m + ' ' + p.replace('$pic', 'PIC') + ' ' + r.status + (r.status === 200 ? ' ' + r.headers.get('content-type') : ''), () => m + ' ' + p + ' failed'))).then((a) => ($report)('pic scheme ' + a.join(', ')));"
+wait_for "^pic scheme " 5
+grep -q "^pic scheme GET /uploads/PIC 200 image/png, POST /uploads/PIC 403, GET /uploads/PIC?x=1 403, GET /uploads/0123456789abcdef0123456789abcdef.png 404, GET /uploads/x.png 403\$" "$log" ||
+    fail "the picture through the scheme: $(grep '^pic scheme ' "$log")"
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-title').textContent === 'Look at the window chart').click(); (function w(n) { const i = document.querySelector('#card .msg-pic img'); if ((i && i.src.startsWith('data:image/png;base64,') && i.naturalWidth === 2) || n > 50) { if (i) i.closest('button').click(); setTimeout(() => { const f = document.querySelector('#docs img.pic-full'); const t = document.querySelector('#docs .docs-title'); ($report)('pic in window ' + (i ? i.src.slice(0, 22) : 'no thumbnail') + ' ' + (t ? t.textContent : '-') + ' ' + (f ? f.naturalWidth : 'no picture')); }, 500); } else setTimeout(() => w(n + 1), 100); })(0);"
+wait_for "^pic in window " 10
+grep -q "^pic in window data:image/png;base64, Picture from Ada 2\$" "$log" || fail "the picture in the window: $(grep '^pic in window ' "$log")"
+page "history.back(); setTimeout(() => ($report)('pic closed ' + document.getElementById('docs').hidden + ' ' + $card), 500);"
+wait_for "^pic closed " 5
+grep -q "^pic closed true $pic_item/" "$log" || fail "Back did not close the picture: $(grep '^pic closed ' "$log")"
+
+# 15 (also before 10-12). The user's picture: POST /uploads through the scheme (no query); a
+# picture picked in the reply box uploads, shows as a thumbnail and can be removed; a Reply
+# with only a picture reaches the thread, with the picture in it.
+page "fetch('/uploads/$pic').then((r) => r.arrayBuffer()).then((b) => Promise.all([fetch('/uploads', { method: 'POST', body: b }).then((r) => r.json().then((j) => 'POST /uploads ' + r.status + ' ' + (/^[0-9a-f]{32}\\.png\$/.test(j.name || '') ? 'NAME' : JSON.stringify(j)))), fetch('/uploads?x=1', { method: 'POST', body: b }).then((r) => 'POST /uploads?x=1 ' + r.status), fetch('/uploads', { method: 'POST', body: 'not a picture' }).then((r) => r.json().then((j) => 'text ' + r.status + ' ' + j.error))])).then((a) => ($report)('upload scheme ' + a.join(', ')));"
+wait_for "^upload scheme " 5
+grep -q "^upload scheme POST /uploads 200 NAME, POST /uploads?x=1 403, text 400 picture refused: not a PNG, JPEG, GIF or WebP picture (by its content)\$" "$log" ||
+    fail "uploads through the scheme: $(grep '^upload scheme ' "$log")"
+pick="const pick = (n) => fetch('/uploads/$pic').then((r) => r.blob()).then((b) => { const dt = new DataTransfer(); for (let k = 0; k < n; k++) dt.items.add(new File([b], 'chart' + k + '.png', { type: 'image/png' })); const f = document.querySelector('#card .card-composer input[type=file]'); f.files = dt.files; f.dispatchEvent(new Event('change')); });"
+page "{ $pick pick(2).then(() => (function w(n) { const t = document.querySelectorAll('#card .tray-pic:not(.is-up) img.tray-img'); if (t.length === 2 || n > 80) { document.querySelector('#card .tray-pic [data-action=remove-pic]').click(); setTimeout(() => ($report)('tray ' + t.length + ' then ' + document.querySelectorAll('#card .tray-pic').length + ' ' + (t[0] ? t[0].src.slice(0, 22) : '-')), 300); } else setTimeout(() => w(n + 1), 100); })(0)); }"
+wait_for "^tray " 15
+grep -q "^tray 2 then 1 data:image/png;base64,\$" "$log" || fail "the reply box's pictures: $(grep '^tray ' "$log")"
+page "document.querySelector('#card .card-composer [data-action=reply]').click(); (function w(n) { const m = Array.from(document.querySelectorAll('#card .msg.from-user')).pop(); const i = m && m.querySelector('.msg-pic img'); if ((i && i.naturalWidth === 2) || n > 80) ($report)('sent picture ' + (i ? i.src.slice(0, 22) : 'none') + ' tray ' + document.querySelectorAll('#card .tray-pic').length + ' text ' + (m && m.querySelector('.msg-text') ? 'yes' : 'none')); else setTimeout(() => w(n + 1), 100); })(0);"
+wait_for "^sent picture " 15
+grep -q "^sent picture data:image/png;base64, tray 0 text none\$" "$log" || fail "a Reply with a picture: $(grep '^sent picture ' "$log")"
+
+# 16 (also before 10-12). Links in a message. Files for each kind of path, one missing.
+links="$work/links"
+mkdir -p "$links/folder"
+printf '# notes\n' >"$links/notes.md"
+cp "$work/docsrc/img/chart.png" "$links/chart.png"
+printf '%%PDF-1.4\n%%%%EOF\n' >"$links/spec.pdf"
+printf '#!/bin/sh\ntouch %s\n' "$links/RAN" >"$links/run.command"
+chmod +x "$links/run.command"
+real="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$links")"
+link_item="$(printf '%s' '{"kind":"do","title":"Links in the thread","why":"x","urgency":{"level":"whenever"}}' | "$mc" item add | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])')"
+python3 -c 'import json, sys; print(json.dumps({"itemId": sys.argv[1], "text": "See https://example.com/a?b=1. Also (codex://threads/abc-123), %s/notes.md:12: %s/chart.png %s/spec.pdf %s/run.command %s/folder %s/missing.md and http://example.com plus https://github.com@evil.example and [label](https://example.org/x)." % ((sys.argv[2],) * 6)}))' "$link_item" "$links" | "$mc" say >/dev/null
+sleep 1
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-title').textContent === 'Links in the thread').click(); (function w(n) { const m = Array.from(document.querySelectorAll('#card .msg.from-agent')).pop(); if ((m && m.querySelector('.path-link')) || n > 50) { const a = Array.from(m ? m.querySelectorAll('.msg-text a') : []); ($report)('msg links ' + a.map((x) => x.className + '=' + x.textContent).join(' | ')); a.forEach((x) => x.click()); setTimeout(() => ($report)('after msg links ' + location.href + ' flash ' + (document.getElementById('flash') || {}).textContent), 800); } else setTimeout(() => w(n + 1), 100); })(0);"
+wait_for "^after msg links " 15
+want="msg links msg-link=https://example.com/a?b=1 | msg-link=codex://threads/abc-123 | path-link=$links/notes.md:12 | path-link=$links/chart.png | path-link=$links/spec.pdf | path-link=$links/run.command | path-link=$links/folder | path-link=$links/missing.md | msg-link=https://example.org/x"
+grep -qxF "$want" "$log" || fail "the message's links: $(grep '^msg links ' "$log")"
+page "{ const a = Array.from(document.querySelectorAll('#card .msg.from-agent .path-link')).find((x) => x.textContent.endsWith('notes.md:12')); ($report)('path tail ' + (a && a.nextSibling ? JSON.stringify(a.nextSibling.textContent.slice(0, 2)) : 'none')); }"
+wait_for "^path tail " 5
+grep -qxF 'path tail ": "' "$log" || fail "the colon after a path's line number: $(grep '^path tail ' "$log")"
+for line in "open_link https://example.com/a?b=1" "open_link codex://threads/abc-123" "open_link https://example.org/x" "open_path -t $real/notes.md" "open_path $real/chart.png" "open_path $real/spec.pdf" "open_path -R $real/run.command" "open_path $real/folder"; do
+    grep -qxF "$line" "$log" || fail "no \"$line\""
+done
+grep -q "^after msg links mc://localhost/ flash .*Not opened: $links/missing.md · not found" "$log" || fail "a missing file: $(grep '^after msg links ' "$log")"
+[ -e "$links/RAN" ] && fail "the .command file ran"
+page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link', { url: 'https://example.net/' }).then(() => 'item ok', (e) => 'item refused'), i.invoke('open_link', { url: 'https://user@example.net/', message: true }).then(() => 'user ok', () => 'user refused'), i.invoke('open_link', { url: 'http://example.net/', message: true }).then(() => 'http ok', () => 'http refused'), i.invoke('open_path', { path: 'relative/x.md' }).then(() => 'relative ok', (e) => 'relative ' + e)]).then((a) => ($report)('link rules ' + a.join(', '))); }"
+wait_for "^link rules " 5
+grep -qxF "link rules item refused, user refused, http refused, relative not a local path" "$log" || fail "the window's link rules: $(grep '^link rules ' "$log")"
+
+# 17. The settings file: the window's title is app_name, and an item link goes by link_hosts
+# (example.org is in them; linear.app, a default, is not).
+grep -qxF 'window title "Work Control"' "$log" || fail "the window's title: $(grep '^window title ' "$log")"
+page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link', { url: 'https://docs.example.org/a' }).then(() => 'example.org ok', () => 'example.org refused'), i.invoke('open_link', { url: 'https://linear.app/x' }).then(() => 'linear.app ok', () => 'linear.app refused')]).then((a) => ($report)('host rules ' + a.join(', '))); }"
+wait_for "^host rules " 5
+grep -qxF "host rules example.org ok, linear.app refused" "$log" || fail "the window's link hosts: $(grep '^host rules ' "$log")"
+grep -qxF "open_link https://docs.example.org/a" "$log" || fail "the configured host's link did not go to open_link"
+
+# 10. A stream asked for while the hub is not answering (stopped: it accepts, never replies)
+# is registered at once, so a page load ends it; once the hub answers the page has one stream.
+# (A reload would not do here: its own GET / waits on the stopped hub.)
+kill -STOP "$hub_pid"
+page "const i = window.__TAURI_INTERNALS__; const cb = i.transformCallback(() => {}); i.invoke('stream_open', { onFrame: '__CHANNEL__:' + cb }).then((r) => ($report)('stalled opened ' + r.id), (e) => ($report)('stalled ended ' + e)); setTimeout(() => i.invoke('probe_streams').then((n) => ($report)('while stalled ' + n)), 700);"
+wait_for "^while stalled " 5
+grep -q "^while stalled 2\$" "$log" || { kill -CONT "$hub_pid"; fail "a stream waiting on the hub is not registered: $(grep '^while stalled ' "$log")"; }
+# A page load ends it while the hub is still stopped (the refused path loads without the hub).
+loads="$(grep -c 'page load Finished' "$log")"
+page "location.href = 'mc://localhost/?away';"
+wait_count "page load Finished" $((loads + 1)) 5
+page "window.__TAURI_INTERNALS__.invoke('probe_streams').then((n) => ($report)('after the page went ' + n));"
+wait_for "^after the page went " 5
+grep -q "^after the page went 0\$" "$log" || { kill -CONT "$hub_pid"; fail "a stream waiting on the stopped hub outlived its page: $(grep '^after the page went ' "$log")"; }
+grep -q "^stalled opened " "$log" && { kill -CONT "$hub_pid"; fail "the stalled stream opened for a page that had gone"; }
+kill -CONT "$hub_pid"
+page "location.href = 'mc://localhost/';"
+wait_count "page load Finished" $((loads + 2)) 20
+page "(function w() { if (document.querySelector('#list .row')) ($report)('ready again'); else setTimeout(w, 100); })();"
+wait_for "^ready again" 20
+sleep 1
+page "window.__TAURI_INTERNALS__.invoke('probe_streams').then((n) => ($report)('streams after stall ' + n));"
+wait_for "^streams after stall " 5
+grep -q "^streams after stall 1\$" "$log" || fail "after the stall the app has $(grep '^streams after stall ' "$log")"
+
+# 11. The hub restarts: the stream ends (EOF), the page reconnects, and the ended stream's
+# pagehide listener is gone (one added for the new stream, one removed for the old).
+page "window.__ph = { add: 0, rm: 0 }; const a = window.addEventListener, r = window.removeEventListener; window.addEventListener = function (t, ...x) { if (t === 'pagehide') window.__ph.add++; return a.call(this, t, ...x); }; window.removeEventListener = function (t, ...x) { if (t === 'pagehide') window.__ph.rm++; return r.call(this, t, ...x); }; ($report)('listeners watched');"
+wait_for "^listeners watched" 5
+kill "$hub_pid"
+wait "$hub_pid" 2>/dev/null || true
+MC_PORT="$port" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >>"$work/hub.log" 2>&1 &
+hub_pid=$!
+sleep 4
+page "window.__TAURI_INTERNALS__.invoke('probe_streams').then((n) => ($report)('after restart ' + n + ' streams, pagehide +' + window.__ph.add + ' -' + window.__ph.rm));"
+wait_for "^after restart " 5
+grep -q "^after restart 1 streams, pagehide +1 -1\$" "$log" || fail "after a hub restart: $(grep '^after restart ' "$log")"
+
+# 12a. The hub restarts quickly: the click for X during the reconnect's backoff opens X on the
+# new connection's first state, in the same page (no reload). Y is on screen before.
+y="$(sed -n "s/^notify $n3: \([A-Z]-[0-9]*\) .*/\1/p" "$log")"
+page "Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-id').textContent === '$y').click(); setTimeout(() => ($report)('before quick restart ' + $card), 500);"
+wait_for "^before quick restart " 5
+grep -q "^before quick restart $y/$y\$" "$log" || fail "could not put $y on screen: $(grep '^before quick restart ' "$log")"
+loads="$(grep -c 'page load Started' "$log")"
+kill "$hub_pid"
+wait "$hub_pid" 2>/dev/null || true
+sleep 0.2
+echo "$n2" >"$probe/click"
+MC_PORT="$port" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >>"$work/hub.log" 2>&1 &
+hub_pid=$!
+wait_count "notification Some($n2) clicked: Some(\"$x\")" 2 5
+sleep 3
+[ "$(grep -c 'page load Started' "$log")" -eq "$loads" ] || fail "the quick restart reloaded the page (the case 12a needs the same page)"
+page "($report)('after quick restart ' + $card);"
+wait_for "^after quick restart " 5
+grep -q "^after quick restart $x/$x\$" "$log" || fail "a click during the reconnect was not opened on the new connection: $(grep '^after quick restart ' "$log")"
+
+# 12b. The hub goes away: the stream ends and the page is reconnecting on its old state when the
+# click for X comes. It must stay pending through the failed reconnect ("Hub down") and open X
+# once the hub is back (the page's default card is the top item, not X).
+kill "$hub_pid"
+wait "$hub_pid" 2>/dev/null || true
+sleep 0.3
+echo "$n2" >"$probe/click"
+wait_count "notification Some($n2) clicked: Some(\"$x\")" 3 5
+sleep 3
+MC_PORT="$port" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >>"$work/hub.log" 2>&1 &
+hub_pid=$!
+i=0
+until grep -q "^back after the stall .*" "$log"; do
+    i=$((i + 1))
+    [ "$i" -gt 20 ] && fail "the page did not come back after the hub restarted"
+    page "(function w() { if (document.querySelector('#list .row')) setTimeout(() => ($report)('back after the stall ' + $card), 1500); else setTimeout(w, 100); })();"
+    sleep 1
+done
+first="$(grep '^back after the stall ' "$log" | head -1)"
+[ "$first" = "back after the stall $x/$x" ] || fail "a click while reconnecting was lost: $first"
+page "window.__TAURI_INTERNALS__.invoke('take_pending_open').then((p) => ($report)('left after the stall ' + p));"
+wait_for "^left after the stall " 5
+grep -q "^left after the stall null\$" "$log" || fail "the click is still pending after it opened: $(grep '^left after the stall ' "$log")"
+
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts"

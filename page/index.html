@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="referrer" content="same-origin">
+<meta name="color-scheme" content="dark">
+<title>{{app_name}}</title>
+<meta name="mc-app-name" content="{{app_name}}">
+<meta name="mc-agent-name" content="{{agent_name}}">
+<meta name="mc-link-hosts" content="{{link_hosts}}">
+<link rel="icon" href="/img/avatar">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#08161a">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/theme.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="appbar">
+  <div class="appbar-in">
+    <button id="face-btn" class="face-btn" type="button" aria-label="Status" aria-controls="status-detail" aria-expanded="false"><img id="brand-face" class="face ring" src="/img/avatar" width="24" height="24" alt=""></button>
+    <span class="brand">{{app_name}}</span>
+    <h1 id="counts" class="counts"></h1>
+    <span class="spacer"></span>
+    <div id="status" class="status" tabindex="0" role="group" aria-describedby="status-detail">
+      <span class="status-dot ring" aria-hidden="true"></span>
+      <span id="status-text" class="status-text">connecting</span>
+      <ul id="status-detail" class="status-detail" role="tooltip">
+        <li id="agent" class="part"><span class="dot"></span><span class="label">{{agent_name}}: unknown</span></li>
+        <li id="adapter" class="part"><span class="dot"></span><span class="label">Adapter: unknown</span></li>
+        <li id="channel" class="part"><span class="dot"></span><span class="label">App channel: unknown</span></li>
+        <li id="conn" class="part"><span class="dot"></span><span class="label">Page: connecting</span></li>
+      </ul>
+    </div>
+    <button id="docs-btn" class="link-btn docs-btn" type="button" title="Shared docs" aria-controls="docs" aria-expanded="false">Docs</button>
+    <button id="pair-phone-btn" class="link-btn pair-phone-btn" type="button" hidden>Pair phone</button>
+  </div>
+</header>
+
+<div class="page">
+<div id="degraded" class="notice degraded" role="alert" hidden></div>
+<div id="unknowns" class="unknowns" hidden></div>
+<div id="notice" class="notice" hidden></div>
+<div id="pair-phone" class="pair-phone" role="dialog" aria-label="Pair phone" hidden>
+  <img id="pair-phone-qr" class="pair-phone-qr" width="240" height="240" alt="Phone pairing QR code" hidden>
+  <p id="pair-phone-text" class="pair-phone-text"></p>
+  <div class="pair-phone-actions">
+    <button id="pair-phone-new" class="link-btn" type="button">New code</button>
+    <button id="pair-phone-close" class="link-btn" type="button">Close</button>
+  </div>
+</div>
+<div id="banner" class="banner" hidden></div>
+<div id="alert" class="alert" role="alert" hidden></div>
+<div id="flash" class="flash" role="status" hidden></div>
+
+<div class="bar">
+  <nav id="filters" class="filters" aria-label="Filter">
+    <button type="button" data-filter="all">All</button>
+    <button type="button" data-filter="question" class="kind-chip kind-chip-question">Questions</button>
+    <button type="button" data-filter="review" class="kind-chip kind-chip-review">Reviews</button>
+    <button type="button" data-filter="do" class="kind-chip kind-chip-do">To do</button>
+  </nav>
+  <input id="search" class="search" type="search" placeholder="Search" aria-label="Search titles, ids and summaries" title="Search (/ or ⌘F, Esc clears)" autocomplete="off" spellcheck="false">
+</div>
+
+<main class="layout">
+  <section id="list" class="list" aria-label="Queue">
+    <button id="general-row" class="general-row" type="button" title="General (G or C)">
+      <img class="avatar" src="/img/avatar" width="32" height="32" alt="">
+      <span class="general-main">
+        <span class="general-name">General <span id="general-unread" class="unread-count" hidden></span></span>
+        <span id="general-preview" class="general-preview"></span>
+      </span>
+    </button>
+    <ol id="doing" class="rows doing" aria-label="Doing"></ol>
+    <h2 id="upnext-title" class="section-title" title="Drag a row to move it; dropped under another header, it takes that level. Alt+↑ or Alt+↓ moves the open card. N opens the first.">Up next <button id="fresh" type="button" class="fresh" hidden></button><button id="add-fab" class="add-fab" type="button" aria-label="Add my own item" title="Add my own item (+)" aria-controls="add" aria-expanded="false">+</button></h2>
+    <form id="add" class="add">
+      <input id="add-title" type="text" placeholder="New item title, Enter to add" maxlength="200" aria-label="Add my own item" disabled>
+    </form>
+    <ol id="upnext" class="rows" aria-label="Up next"></ol>
+    <div id="empty" class="empty-state" hidden>
+      <img src="/img/empty" width="260" height="260" alt="">
+      <p class="empty-title">Nothing waiting on you.</p>
+    </div>
+    <h2 id="later-title" class="section-title">Later</h2>
+    <ul id="deferred" class="rows quiet-rows" aria-label="Later"></ul>
+    <h2 id="waiting-title" class="section-title waiting-title"><button id="waiting-toggle" type="button" class="section-toggle" aria-expanded="false" aria-controls="waiting" data-action="waiting-fold"><span class="chev" aria-hidden="true"></span>Waiting <span id="waiting-count" class="section-count"></span></button><span id="waiting-unread" class="unread-count" title="New from {{agent_name}}" hidden></span></h2>
+    <ul id="waiting" class="rows quiet-rows" aria-label="Waiting" hidden></ul>
+    <h2 id="closed-title" class="section-title closed-title">Recently closed <button id="closed-all" type="button" class="link-btn" data-action="closed-more" hidden></button></h2>
+    <ul id="closed" class="rows quiet-rows" aria-label="Recently closed"></ul>
+  </section>
+  <section id="card" class="card" aria-live="polite"></section>
+  <section id="general" class="card general" aria-label="General thread" hidden>
+    <div class="general-head">
+      <button id="general-back" class="back phone-only" type="button" aria-label="Back to the list" data-action="back">←</button>
+      <img class="avatar" src="/img/avatar" width="32" height="32" alt="">
+      <h2 class="general-title">General</h2>
+      <span class="muted general-sub">Anything not tied to an item</span>
+    </div>
+    <div id="general-alert" class="general-alert" hidden></div>
+    <div id="general-thread" class="card-thread"></div>
+    <div id="general-said" class="card-said phone-only" hidden></div>
+    <div id="general-composer" class="card-composer"></div>
+  </section>
+  <section id="docs" class="docs" aria-label="Shared docs" hidden></section>
+</main>
+</div>
+<div id="gate" class="gate" role="alert" hidden>
+  <img src="/img/empty" width="160" height="160" alt="">
+  <h1 id="gate-title" class="gate-title"></h1>
+  <p id="gate-text" class="gate-text"></p>
+  <button id="gate-retry" class="btn" type="button">Reload</button>
+</div>
+</body>
+</html>

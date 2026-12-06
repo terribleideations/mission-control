@@ -1,0 +1,53 @@
+# Mission Control's settings file: ~/.config/mission-control/config.toml (or the file MC_CONFIG
+# names). Read by mc, the hub and the window app when they start; restart the hub and the window
+# app after a change. Every field is optional: a field left out takes the default shown here.
+# A mistake (bad TOML, an unknown key, a wrong type or value) stops mc and the hub with
+# "<file>:<line>: <what is wrong>". `mc config` shows every value and where it came from.
+
+# The agent's name, everywhere the page names it ("Chief of Staff: working"). 1-40 characters.
+# agent_name = "Chief of Staff"
+
+# The app's name: the page title, the phone app's name, the window's title and menu. 1-40
+# characters. The window app's bundle name and Dock icon are set when it is built
+# (mac/build.sh reads them from here).
+# app_name = "Mission Control"
+
+# The agent's face: a square PNG, 32 px or larger (256 or more looks best). The avatar at every
+# size in the page, and the window app's menu-bar icon. Unset: the built-in mark, drawn in the
+# accent. Paths are absolute or start with ~/.
+# face = "~/.config/mission-control/face.png"
+
+# The app's icon: a square PNG, 512 px or larger. The phone app's icon, the window app's Dock
+# icon and the picture on an empty screen. Unset: the face if it is 512 px or larger, else the
+# built-in mark.
+# icon = "~/.config/mission-control/icon.png"
+
+# The phone app's maskable icon (Android crops it to a shape): a square PNG, 512 px or larger,
+# its subject inside the middle 80%. Unset with an icon set: the phone app has no maskable icon.
+# icon_maskable = "~/.config/mission-control/icon-maskable.png"
+
+# The accent colour, as #rrggbb. It must read on the page: 4.5:1 as text on each background and
+# on its own tint, and the text on it 4.5:1; a faint one is refused with its contrast. Keep away
+# from red, amber and blue, which mean urgency and questions.
+# accent = "#3ee08f"
+
+# Where the store is (MC_STATE_DIR overrides it). A 0700 folder owned by you.
+# state_dir = "~/.local/share/mission-control"
+
+# The agent's Claude session name: the hub delivers only to an adapter of this session, and
+# reads its state from `claude agents` (MC_SESSION overrides it).
+# session = "chief-of-staff"
+
+# The hub's port on 127.0.0.1 (MC_PORT), and the phone's own port (MC_PHONE_PORT), which
+# `tailscale serve` points at.
+# port = 8740
+# phone_port = 8741
+
+# Phone access: both or neither (MC_PHONE_HOST, MC_TAILSCALE_LOGIN). The Mac's MagicDNS name,
+# ending in .ts.net, and your tailnet login as `tailscale status` shows it.
+# phone_host = "macbook.tail1234.ts.net"
+# tailscale_login = "you@example.com"
+
+# The hosts an item's labelled links may go to, with their subdomains (at most 32). Links
+# written in a message may go to any https host.
+# link_hosts = ["linear.app", "github.com", "slack.com", "google.com", "claude.ai"]

@@ -1,0 +1,811 @@
+//! The user's actions, as the hub saves them (TDD section 7 "Flow" steps 1-2, Appendix A).
+//!
+//! `POST /events` and `POST /presence` parse their bodies here and run [`apply_event`] /
+//! [`set_presence`] inside one write transaction. An action that does not fit the item's
+//! current state is refused and saves nothing, not even the event. The same event id sent
+//! twice is saved once.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+use time::Duration;
+
+use crate::clock::Timestamp;
+use crate::error::{Error, Result};
+use crate::model::{
+    Actor, AddedBy, ClientKind, Decision, DecisionVia, Device, EVENT_COLUMNS, Event, EventStatus,
+    EventType, Item, Kind, Message, MessageFrom, SetBy, Source, State, Urgency, UrgencyLevel,
+};
+use crate::schema::keys;
+use crate::validate::{self, Obj};
+use crate::{ops, store, transitions, uploads};
+
+/// How far ahead Later may defer an item.
+pub const LATER_MAX_DAYS: i64 = 90;
+/// The why line of an item the user added without a note.
+pub const ADDED_BY_YOU: &str = "Added by you";
+
+/// A parsed `POST /events` body.
+#[derive(Debug, Clone)]
+pub struct EventInput {
+    pub id: String,
+    pub event_type: EventType,
+    pub item_id: Option<String>,
+    pub payload: Value,
+    /// Decide and the state actions (start, putback, done, later, drop, reopen): the content revision
+    /// of the item the user saw (`seenVersion`).
+    pub seen_version: Option<i64>,
+}
+
+/// `{id, type, itemId?, payload?, seenVersion?}`. Checks shape and types only; [`apply_event`]
+/// does the rest. Decide and every state action must carry `seenVersion`, the `contentRev` of
+/// the item the user saw ([`needs_seen_version`]); message and add take none.
+/// A Later `until` is normalized to the stored time form here, so a repeat compares equal.
+pub fn read_event(v: Value) -> Result<EventInput> {
+    let mut o = Obj::new(v, "")?;
+    let id: String = o.required("id")?;
+    let event_type: EventType = o.required("type")?;
+    let item_id = match o.take::<String>("itemId")? {
+        // The hub records the item an add creates; the page never names one.
+        Some(_) if event_type == EventType::Add => {
+            return Err(Error::rejected("add has no itemId", "itemId"));
+        }
+        Some(i) => Some(validate::item_id("itemId", &i)?),
+        None => None,
+    };
+    let mut payload = o.take_value("payload").unwrap_or_else(|| json!({}));
+    let seen_version: Option<i64> = o.take("seenVersion")?;
+    o.finish()?;
+    match (needs_seen_version(event_type), seen_version) {
+        (true, None) => {
+            return Err(Error::rejected(
+                format!("{event_type} needs seenVersion (the contentRev the user saw)"),
+                "seenVersion",
+            ));
+        }
+        (true, Some(_)) | (false, None) => {}
+        (false, Some(_)) => {
+            return Err(Error::rejected(
+                "seenVersion is for decide and the state actions",
+                "seenVersion",
+            ));
+        }
+    }
+    validate::record_id(&id)?;
+    // A move names only where it goes, and the level when it changes it (a drop under another
+    // header, or the card's level menu, which names no position); the hub records where it
+    // came from and its neighbours.
+    if event_type == EventType::Rank {
+        let o = payload.as_object();
+        let known =
+            o.is_some_and(|o| !o.is_empty() && o.keys().all(|k| k == "position" || k == "level"));
+        let position_ok = payload
+            .get("position")
+            .is_none_or(|p| p.as_i64().is_some_and(|p| p >= 1));
+        let level_ok = payload
+            .get("level")
+            .is_none_or(|l| l.as_str().and_then(UrgencyLevel::parse).is_some());
+        if !known || !position_ok || !level_ok {
+            return Err(Error::rejected(
+                "payload is {position?, level?}: the place to move to (1 or more) and the level \
+                 (now, today, whenever or eventually), at least one",
+                "payload.position",
+            ));
+        }
+    }
+    if event_type == EventType::Later
+        && let Some(until) = payload.get("until").and_then(Value::as_str)
+    {
+        let t = Timestamp::parse_input(until).map_err(|_| {
+            Error::rejected("payload.until is not an RFC 3339 time", "payload.until")
+        })?;
+        payload["until"] = json!(t.to_string());
+    }
+    Ok(EventInput {
+        id,
+        event_type,
+        item_id,
+        payload,
+        seen_version,
+    })
+}
+
+/// The actions that change an item's state, and so bind to the content the user saw.
+pub fn needs_seen_version(t: EventType) -> bool {
+    matches!(
+        t,
+        EventType::Decide
+            | EventType::Start
+            | EventType::Putback
+            | EventType::Done
+            | EventType::Later
+            | EventType::Drop
+            | EventType::Reopen
+            | EventType::Rank
+            | EventType::Bring
+    )
+}
+
+/// The refusal for an action on an item whose content changed since the user saw it.
+fn changed_since_seen(it: Item, t: EventType) -> Applied {
+    Applied::Refused {
+        reason: format!(
+            "{} changed since you saw it; review it before {}",
+            it.id,
+            if t == EventType::Decide {
+                "deciding"
+            } else {
+                "acting on it"
+            }
+        ),
+        item: Some(it),
+        changed: true,
+    }
+}
+
+/// The device an action came from: the session's client.
+pub fn device_for(client: ClientKind) -> Device {
+    match client {
+        ClientKind::Mac => Device::Mac,
+        ClientKind::Phone => Device::Phone,
+    }
+}
+
+/// What became of one `POST /events`.
+#[derive(Debug)]
+pub enum Applied {
+    /// Saved now, or saved before under the same id with the same content.
+    Saved {
+        event: Event,
+        item: Option<Item>,
+        repeat: bool,
+    },
+    /// Nothing saved. `item` is the item as it is stored, if there is one. `changed`: a
+    /// decision on a question whose content changed since the user saw it.
+    Refused {
+        reason: String,
+        item: Option<Item>,
+        changed: bool,
+    },
+}
+
+impl Applied {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Applied::Saved { event, item, .. } => json!({ "event": event, "item": item }),
+            Applied::Refused {
+                reason,
+                item,
+                changed,
+            } => {
+                let mut v = json!({ "refused": true, "reason": reason, "item": item });
+                if *changed {
+                    v["changed"] = json!(true);
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Saves one user action and applies it, in the caller's write transaction. Handles every
+/// user action (start, putback, done, later, drop, reopen, add, message, decide); pings are the
+/// hub's.
+/// A message or decide also adds the user's message to the thread, linked by `event_id`.
+/// `state` is the state folder: the pictures a message or decision names must be live in its
+/// `uploads/` ([`live_pictures`]).
+pub fn apply_event(
+    conn: &Connection,
+    now: Timestamp,
+    device: Device,
+    input: EventInput,
+    state: &Path,
+) -> Result<Applied> {
+    let mut event = Event {
+        id: input.id.clone(),
+        at: now,
+        device: Some(device),
+        event_type: input.event_type,
+        item_id: input.item_id.clone(),
+        payload: input.payload.clone(),
+        status: EventStatus::New,
+        outcome: None,
+        send_count: 0,
+        last_sent_at: None,
+        stuck: false,
+        started_at: None,
+        closed_at: None,
+    };
+    // Shape, limits and the secret scan, before anything is compared or saved. (An add's
+    // itemId is the item it creates, so it is set below.)
+    validate::event_content(&event)?;
+    // A deferral that is due counts as open (`transitions::allowed_now`). Nothing is released
+    // before the action is judged, so a refusal leaves the stored item as it was and reports
+    // it as stored; a saved action reports the item as it commits (`settled`).
+
+    if let Some(prev) = event_by_id(conn, &event.id)? {
+        let same = prev.event_type == event.event_type
+            // An add's itemId is the item it created; the incoming add never has one.
+            && (event.event_type == EventType::Add || prev.item_id == event.item_id)
+            // A move's saved payload adds where it came from: the position and the level are
+            // what was asked.
+            && if event.event_type == EventType::Rank {
+                prev.payload.get("position") == event.payload.get("position")
+                    && prev.payload.get("level") == event.payload.get("level")
+            } else {
+                prev.payload == event.payload
+            };
+        // As the transaction commits it (a due deferral released), like a first save.
+        let item = match &prev.item_id {
+            Some(id) => match store::item(conn, id)? {
+                Some(_) => Some(settled(conn, now, id)?),
+                None => None,
+            },
+            None => None,
+        };
+        if !same {
+            return Ok(refused(
+                format!("event id {} was already used for another action", prev.id),
+                item,
+            ));
+        }
+        return Ok(Applied::Saved {
+            event: prev,
+            item,
+            repeat: true,
+        });
+    }
+
+    let item = match input.event_type {
+        EventType::Message => {
+            // Any state, closed included; no item is the general thread.
+            let it = match input.item_id.as_deref() {
+                Some(id) => match store::item(conn, id)? {
+                    Some(it) => Some(it),
+                    None => {
+                        return Ok(refused(format!("there is no item {id}"), None));
+                    }
+                },
+                None => None,
+            };
+            let pictures = live_pictures(state, &event.payload, now)?;
+            event.insert(conn)?;
+            let text = event.payload["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            user_message(conn, now, &event, text, pictures)?;
+            let item = match it {
+                Some(it) => Some(settled(conn, now, &it.id)?),
+                None => None,
+            };
+            return Ok(Applied::Saved {
+                event,
+                item,
+                repeat: false,
+            });
+        }
+        EventType::Decide => {
+            let id = input
+                .item_id
+                .as_deref()
+                .ok_or_else(|| Error::rejected("decide needs an itemId", "itemId"))?;
+            let Some(mut it) = store::item(conn, id)? else {
+                return Ok(refused(format!("there is no item {id}"), None));
+            };
+            if let Err(reason) = fits(&it, now, EventType::Decide, State::Decided) {
+                return Ok(refused(reason, Some(it)));
+            }
+            // The decision binds to the wording the user saw.
+            if input.seen_version != Some(it.content_rev) {
+                return Ok(changed_since_seen(it, EventType::Decide));
+            }
+            let (text, via) = match event.payload.get("optionId").and_then(Value::as_str) {
+                Some(opt) => {
+                    let label = it
+                        .options
+                        .iter()
+                        .flatten()
+                        .find(|o| o.id == opt)
+                        .map(|o| o.label.clone())
+                        .ok_or_else(|| {
+                            Error::rejected(
+                                format!("{} has no such option", it.id),
+                                "payload.optionId",
+                            )
+                        })?;
+                    (label, DecisionVia::Option)
+                }
+                None => (
+                    event.payload["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    DecisionVia::Decide,
+                ),
+            };
+            // The pictures: the same names in the event's payload (the card shows them under
+            // the decision while it is current, `view::decision_images`) and on the "Decided"
+            // message (the thread shows them as any reply's). One file each: never copied, so
+            // the 7-day sweep and "picture expired" apply once.
+            let pictures = live_pictures(state, &event.payload, now)?;
+            event.insert(conn)?;
+            decide(conn, now, &mut it, text.clone(), via, Some(&event.id))?;
+            user_message(conn, now, &event, format!("Decided: {text}"), pictures)?;
+            it
+        }
+        EventType::Rank => {
+            let id = input
+                .item_id
+                .as_deref()
+                .ok_or_else(|| Error::rejected("rank needs an itemId", "itemId"))?;
+            let Some(it) = store::item(conn, id)? else {
+                return Ok(refused(format!("there is no item {id}"), None));
+            };
+            // Only what the user sees in Doing and Up next moves.
+            let state = it.state_at(now);
+            if !matches!(state, State::Open | State::Doing) {
+                return Err(Error::rejected(
+                    format!("{id} is {state}; only an open or doing item moves in the queue"),
+                    "itemId",
+                ));
+            }
+            if input.seen_version != Some(it.content_rev) {
+                return Ok(changed_since_seen(it, EventType::Rank));
+            }
+            let position = event.payload.get("position").and_then(Value::as_i64);
+            let level = event
+                .payload
+                .get("level")
+                .and_then(Value::as_str)
+                .and_then(UrgencyLevel::parse);
+            event.payload = move_in_queue(conn, now, &it, position, level)?;
+            event.insert(conn)?;
+            it
+        }
+        EventType::Add => {
+            let it = add_user_item(conn, now, &event)?;
+            event.item_id = Some(it.id.clone());
+            event.insert(conn)?;
+            it
+        }
+        t => {
+            let id = input
+                .item_id
+                .as_deref()
+                .ok_or_else(|| Error::rejected(format!("{t} needs an itemId"), "itemId"))?;
+            let Some(mut it) = store::item(conn, id)? else {
+                return Ok(refused(format!("there is no item {id}"), None));
+            };
+            let (to, until) = match target(t, &event.payload, now)? {
+                Ok(x) => x,
+                Err(reason) => {
+                    return Ok(refused(reason, Some(it)));
+                }
+            };
+            if let Err(reason) = fits(&it, now, t, to) {
+                return Ok(refused(reason, Some(it)));
+            }
+            // The action binds to the item as the user saw it: a reopen, a new state or new
+            // wording since then refuses it.
+            if input.seen_version != Some(it.content_rev) {
+                return Ok(changed_since_seen(it, t));
+            }
+            event.insert(conn)?;
+            if matches!(t, EventType::Reopen | EventType::Bring) {
+                reopen(conn, now, &mut it, &event.id)?;
+            } else {
+                change_state(conn, now, &mut it, to, until, Some(&event.id))?;
+            }
+            it
+        }
+    };
+    Ok(Applied::Saved {
+        item: Some(settled(conn, now, &item.id)?),
+        event,
+        repeat: false,
+    })
+}
+
+/// The state an action moves an item to, and Later's time. `Ok(Err(reason))` refuses it.
+type Target = std::result::Result<(State, Option<Timestamp>), String>;
+
+fn target(t: EventType, payload: &Value, now: Timestamp) -> Result<Target> {
+    Ok(Ok(match t {
+        EventType::Start => (State::Doing, None),
+        EventType::Putback => (State::Open, None),
+        EventType::Done => (State::Done, None),
+        EventType::Drop => (State::Dropped, None),
+        EventType::Reopen => (State::Open, None),
+        EventType::Bring => (State::Open, None),
+        EventType::Later => {
+            let until = payload
+                .get("until")
+                .and_then(Value::as_str)
+                .and_then(|s| Timestamp::parse_stored(s).ok())
+                .ok_or_else(|| Error::rejected("payload.until is required", "payload.until"))?;
+            if until <= now {
+                return Err(Error::rejected(
+                    "payload.until must be in the future",
+                    "payload.until",
+                ));
+            }
+            if until > now.plus(Duration::days(LATER_MAX_DAYS)) {
+                return Err(Error::rejected(
+                    format!("payload.until must be within {LATER_MAX_DAYS} days"),
+                    "payload.until",
+                ));
+            }
+            (State::Deferred, Some(until))
+        }
+        other => {
+            return Err(Error::other(format!(
+                "internal: {other} is not applied by apply_event"
+            )));
+        }
+    }))
+}
+
+fn refused(reason: String, item: Option<Item>) -> Applied {
+    Applied::Refused {
+        reason,
+        item,
+        changed: false,
+    }
+}
+
+/// The item as the transaction will commit it: due deferrals released, then read back.
+fn settled(conn: &Connection, now: Timestamp, id: &str) -> Result<Item> {
+    store::release_due_deferrals(conn, now)?;
+    store::item(conn, id)?.ok_or_else(|| Error::other(format!("internal: {id} vanished")))
+}
+
+/// Whether the user may move `it` to `to` now (Appendix A, actor user, the item's kind, a due
+/// deferral counting as open).
+/// Put back, Reopen and Bring to queue all end in open, each from its own rows: Put back only
+/// from doing or deferred, Reopen only from a closed state, Bring to queue only from waiting.
+fn fits(it: &Item, now: Timestamp, t: EventType, to: State) -> std::result::Result<(), String> {
+    let due = it.deferral_due(now);
+    let state = it.state_at(now);
+    let own_rows = match t {
+        EventType::Putback => matches!(it.state, State::Doing | State::Deferred),
+        EventType::Reopen => state.is_closed(),
+        EventType::Bring => state == State::Waiting,
+        _ => true,
+    };
+    if own_rows && transitions::allowed_now(it.kind, it.state, due, to, Actor::User) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is {}; {t} does not apply",
+            it.id,
+            it.state_at(now)
+        ))
+    }
+}
+
+/// Moves an item to `to`, recording `state_event` as the event that did it (None: the time,
+/// or an `mc` write that answered no event).
+pub fn change_state(
+    conn: &Connection,
+    now: Timestamp,
+    it: &mut Item,
+    to: State,
+    until: Option<Timestamp>,
+    state_event: Option<&str>,
+) -> Result<()> {
+    it.state = to;
+    it.state_event = state_event.map(str::to_string);
+    it.version += 1;
+    it.updated_at = now;
+    it.defer_until = until;
+    if to.is_closed() {
+        it.closed_at = Some(now);
+    }
+    validate::check_item(it)?;
+    it.save(conn)?;
+    if to.is_closed() {
+        // Close the gap it left.
+        store::renumber(conn, now, &ops::queue_ids(conn)?)?;
+        *it = store::item(conn, &it.id)?.expect("item still there");
+    }
+    Ok(())
+}
+
+/// The user's Reopen (a closed item) or Bring to queue (a waiting one): back to open, at the
+/// top of its level (slice 7), where the user expects it; the agent may re-rank. Its decision and receipt are cleared, as the agent's reopen does (an open question
+/// has no decision; the thread keeps both), and so is what it waited on. `state_event` becomes
+/// this event, so a late receipt or decision for an older action on the item is refused as
+/// superseded. `alerted_at` stays: the user's own move interrupts nobody.
+fn reopen(conn: &Connection, now: Timestamp, it: &mut Item, event_id: &str) -> Result<()> {
+    it.state = State::Open;
+    it.state_event = Some(event_id.to_string());
+    it.version += 1;
+    it.updated_at = now;
+    it.defer_until = None;
+    it.closed_at = None;
+    it.decision = None;
+    it.receipt = None;
+    ops::clear_waiting(it);
+    validate::check_item(it)?;
+    it.save(conn)?;
+    ops::place(conn, now, &it.id, None)?;
+    *it = store::item(conn, &it.id)?.expect("item still there");
+    Ok(())
+}
+
+/// The user's move: `it` to `position` (1-based in the whole queue order: the stored ranks),
+/// and to `level` when given and different (slice 7). A new level is the user's: marked set
+/// by the user, the agent's reason cleared, and the item goes to `position` kept inside that
+/// level, or to its top with no position (the card's menu). Without a new level the item
+/// stays in its own level, the position kept inside it. Returns the payload the event records:
+/// `{position?, level?, levelFrom?, from, to, above, below}`, where above and below are the
+/// open or doing items directly above and below it afterwards (null at either end). No alert:
+/// the user's own move interrupts nobody, `now` included.
+fn move_in_queue(
+    conn: &Connection,
+    now: Timestamp,
+    it: &Item,
+    position: Option<i64>,
+    level: Option<UrgencyLevel>,
+) -> Result<Value> {
+    let len = store::queue(conn)?.len() as i64;
+    if let Some(p) = position
+        && p > len
+    {
+        return Err(Error::rejected(
+            format!("position must be 1 to {len}"),
+            "payload.position",
+        ));
+    }
+    let new_level = level.filter(|l| *l != it.urgency.level);
+    if new_level.is_none() && position.is_none() {
+        return Err(Error::rejected(
+            format!("{} is already {}", it.id, it.urgency.level),
+            "payload.level",
+        ));
+    }
+    if let Some(l) = new_level {
+        let mut moved = it.clone();
+        moved.urgency = Urgency {
+            level: l,
+            reason: None,
+            set_by: Some(SetBy::User),
+        };
+        moved.version += 1;
+        moved.updated_at = now;
+        validate::check_item(&moved)?;
+        moved.save(conn)?;
+    } else {
+        // Kept inside its own level: a place that comes to where it is already is no move.
+        let items = store::queue(conn)?;
+        let lv = it.urgency.level.order();
+        let others: Vec<&Item> = items.iter().filter(|x| x.id != it.id).collect();
+        let top = others
+            .iter()
+            .take_while(|x| x.urgency.level.order() < lv)
+            .count() as i64;
+        let bottom = others
+            .iter()
+            .take_while(|x| x.urgency.level.order() <= lv)
+            .count() as i64;
+        let to = (position.unwrap_or(1) - 1).clamp(top, bottom) + 1;
+        if to == it.rank {
+            return Err(Error::rejected(
+                format!("{} is already at {to}", it.id),
+                "payload.position",
+            ));
+        }
+    }
+    let to = ops::place(conn, now, &it.id, position)?;
+    let shown: Vec<String> = store::queue(conn)?
+        .into_iter()
+        .filter(|q| matches!(q.state_at(now), State::Open | State::Doing))
+        .map(|q| q.id)
+        .collect();
+    let at = shown.iter().position(|id| id == &it.id);
+    let above = at.and_then(|i| i.checked_sub(1)).map(|i| shown[i].clone());
+    let below = at.and_then(|i| shown.get(i + 1).cloned());
+    let mut out = json!({
+        "from": it.rank,
+        "to": to,
+        "above": above,
+        "below": below,
+    });
+    if let Some(p) = position {
+        out["position"] = json!(p);
+    }
+    if let Some(l) = level {
+        out["level"] = json!(l);
+    }
+    if new_level.is_some() {
+        out["levelFrom"] = json!(it.urgency.level);
+    }
+    Ok(out)
+}
+
+/// The user's message in the thread the event belongs to, linked to the event.
+fn user_message(
+    conn: &Connection,
+    now: Timestamp,
+    event: &Event,
+    text: String,
+    images: Vec<String>,
+) -> Result<()> {
+    Message {
+        id: ops::new_message_id(),
+        at: now,
+        from: MessageFrom::User,
+        item_id: event.item_id.clone(),
+        text,
+        answers: None,
+        relayed_from: None,
+        event_id: Some(event.id.clone()),
+        images,
+    }
+    .insert(conn)
+}
+
+/// The pictures a message or decide event names (`payload.images`), each checked live in
+/// `uploads/` now, then kept [`uploads::TTL_DAYS`] from this send ([`uploads::mark_sent`]).
+/// One that is gone (expired, removed, never uploaded) refuses the whole action: nothing is
+/// saved.
+fn live_pictures(state: &Path, payload: &Value, now: Timestamp) -> Result<Vec<String>> {
+    let names = crate::model::payload_images(payload);
+    let n = names.len();
+    for (i, name) in names.iter().enumerate() {
+        if !uploads::is_live(state, name, now) {
+            return Err(Error::rejected(
+                format!(
+                    "picture {} of {n} is no longer on the hub; attach it again",
+                    i + 1
+                ),
+                "payload.images",
+            ));
+        }
+    }
+    uploads::mark_sent(state, &names, now);
+    Ok(names)
+}
+
+/// Records the decision on a question and moves it to decided. The caller has checked that
+/// the move is allowed.
+pub fn decide(
+    conn: &Connection,
+    now: Timestamp,
+    it: &mut Item,
+    text: String,
+    via: DecisionVia,
+    state_event: Option<&str>,
+) -> Result<()> {
+    it.decision = Some(Decision { text, at: now, via });
+    change_state(conn, now, it, State::Decided, None, state_event)
+}
+
+/// The user's own item: kind do, an ordinary ranked item at the top of the `whenever` level
+/// (slice 7: there is no unranked item any more). The agent receives the add event and may
+/// move it; the user can move it at once.
+fn add_user_item(conn: &Connection, now: Timestamp, event: &Event) -> Result<Item> {
+    let s = |k: &str| event.payload.get(k).and_then(Value::as_str);
+    let title = s("title").unwrap_or_default().trim().to_string();
+    let why = s("note").map(why_from_note).filter(|w| !w.is_empty());
+    let id = store::next_item_id(conn, Kind::Do)?;
+    let mut it = Item {
+        id: id.clone(),
+        kind: Kind::Do,
+        title,
+        why: why.unwrap_or_else(|| ADDED_BY_YOU.to_string()),
+        urgency: Urgency {
+            level: UrgencyLevel::Whenever,
+            reason: None,
+            set_by: None,
+        },
+        links: vec![],
+        deadline: None,
+        source: Source::default(),
+        verified_at: None,
+        added_by: AddedBy::User,
+        version: 1,
+        blocks: None,
+        created_at: now,
+        updated_at: now,
+        state: State::Open,
+        defer_until: None,
+        receipt: None,
+        ask: None,
+        recommendation: None,
+        options: None,
+        unlocks: None,
+        decision: None,
+        rank: store::queue(conn)?.len() as i64 + 1,
+        closed_at: None,
+        note: None,
+        alerted_at: None,
+        terminal: None,
+        state_event: None,
+        settled_at: None,
+        waiting_on: None,
+        check_at: None,
+        waiting_since: None,
+        content_rev: 1,
+    };
+    validate::finish_item(&mut it)?;
+    // The scan saw the note as typed; the why is that note re-spaced and cut, which can turn
+    // text the scan let pass into a match. Scan what will be shown, before either record.
+    for (field, text) in [("payload.title", &it.title), ("payload.note", &it.why)] {
+        if let Some(rule) = crate::secrets::scan_str(text) {
+            return Err(Error::rejected(
+                format!("secret detected (rule {rule})"),
+                field,
+            ));
+        }
+    }
+    it.rank = ops::slot(conn, it.urgency.level, None)?;
+    it.insert(conn)?;
+    ops::place(conn, now, &id, Some(it.rank))?;
+    Ok(store::item(conn, &id)?.expect("just added"))
+}
+
+/// The why line from an add's note: one line, at most [`validate::WHY_MAX`] characters. The
+/// whole note stays in the event's payload for the agent.
+pub fn why_from_note(note: &str) -> String {
+    let one: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= validate::WHY_MAX {
+        one
+    } else {
+        let mut s: String = one.chars().take(validate::WHY_MAX - 1).collect();
+        s.push('\u{2026}');
+        s
+    }
+}
+
+fn event_by_id(conn: &Connection, id: &str) -> Result<Option<Event>> {
+    let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
+    Ok(conn.query_row(&sql, [id], Event::from_row).optional()?)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presence
+
+/// A parsed `POST /presence` body.
+#[derive(Debug, Clone)]
+pub struct PresenceInput {
+    /// When the user last did anything on the page.
+    pub active_at: Option<Timestamp>,
+}
+
+/// `{activeAt?: RFC 3339}`. The open card is no longer reported (the alert rule does not use
+/// it): `openItemId` and `sentAt` from a page loaded before that change are read and ignored,
+/// so an old page keeps reporting its activity until it reloads.
+pub fn read_presence(v: Value) -> Result<PresenceInput> {
+    let mut o = Obj::new(v, "")?;
+    let _ = o.take_value("openItemId");
+    let _ = o.take_value("sentAt");
+    let active_at = match o.take::<String>("activeAt")? {
+        Some(s) => Some(
+            Timestamp::parse_input(&s)
+                .map_err(|_| Error::rejected("activeAt is not an RFC 3339 time", "activeAt"))?,
+        ),
+        None => None,
+    };
+    o.finish()?;
+    Ok(PresenceInput { active_at })
+}
+
+/// Stores the last activity (`last_page_activity`: never later than now, and never earlier
+/// than what is stored, so a request that arrives late cannot move it back). It is what says
+/// the user is away (no activity for five minutes), when the agent sends alerts on Telegram.
+pub fn set_presence(conn: &Connection, now: Timestamp, p: PresenceInput) -> Result<Value> {
+    if let Some(at) = p.active_at {
+        let at = at.min(now);
+        let stored = ops::last_activity(conn)?;
+        if stored.is_none_or(|s| at > s) {
+            store::set_setting(conn, keys::LAST_PAGE_ACTIVITY, &json!(at))?;
+        }
+    }
+    Ok(json!({
+        "lastPageActivity":
+            store::get_setting(conn, keys::LAST_PAGE_ACTIVITY)?.unwrap_or(Value::Null),
+    }))
+}

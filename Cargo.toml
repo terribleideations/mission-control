@@ -1,0 +1,43 @@
+[package]
+name = "mc"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Mission Control: the queue, the store and the hub for an agent"
+
+[lib]
+name = "mc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mc"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
+clap = { version = "4", features = ["derive"] }
+http-body = "1"
+http-body-util = "0.1.5"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
+qrcode = { version = "0.15.0", default-features = false, features = ["std", "svg"] }
+rand = "0.10.4"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+time = { version = "0.3", features = ["formatting", "parsing", "macros", "local-offset"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "io-std"] }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+# The secret scan compiles ~200 large regexes; unoptimized regex crates make debug tests slow.
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3

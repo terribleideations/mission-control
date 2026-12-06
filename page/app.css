@@ -1,0 +1,566 @@
+/* Dark, the only theme. The palette was taken from the first copy's avatar picture: deep teal surfaces, the
+   ring's green as the accent, red kept for real alerts (and the eye). Every text colour here is
+   at least 4.5:1 on the surfaces it sits on, and every bar, control border and focus ring at
+   least 3:1; the browser check computes them in the page. */
+:root {
+  color-scheme: dark;
+  --bg: #08161a;
+  --card: #0f2328;
+  --sub: #163037;
+  --edge: #24474b; /* decorative edges: cards, rows */
+  --line: #1e3a3d; /* rules inside a card */
+  --control: #5b8486; /* borders that mark a control: inputs, buttons, chips (3:1 on every surface) */
+  --ink: #e4efee;
+  --body: #bfd3d1;
+  --muted: #86a3a3;
+  --accent: #3ee08f;
+  --accent-tint: #11382e; /* the accent at 17% over --bg (src/config.rs, Theme) */
+  --on-accent: #08161a;
+  --focus: #3ee08f;
+  --red: #ff5c5c;
+  --red-tint: #302125;
+  --amber: #f5b342;
+  --amber-tint: #2e2f20;
+  --eventually: #717f83; /* the dark stripe of an eventually row: back-burner, not urgency (3:1 on every row background) */
+  /* Colour has one job each. Cool colours say what kind an item is (cyan question, lavender
+     review, lime do); warm colours (red, amber) are only urgency and alerts; green is the
+     accent (selected, unread, the primary action).
+     Full: the row stripe, the chip dot and border, the card badge (at least 6.6:1 on every
+     surface). Dim: the stripe of a quiet row, Later and Closed (at least 3:1). Tint: a pressed
+     kind chip. */
+  /* Kinds: questions blue, reviews the accent green, to-dos the glyph's silver. Kind is said in
+     text (the id, the card label, the filters); the row stripe says urgency, not kind. */
+  --kind-question: #3b9eff;
+  --kind-review: #3ee08f;
+  --kind-do: #c9d3d6;
+  --kind-question-dim: #3286d6;
+  --kind-review-dim: #2a9963;
+  --kind-do-dim: #7f8a8e;
+  --kind-question-tint: #10304a;
+  --kind-review-tint: #123a2c;
+  --kind-do-tint: #22343a;
+  --radius: 10px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+html, body { background: var(--bg); }
+body { margin: 0; }
+button, input, textarea { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+a { color: var(--accent); }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+
+/* The top bar: the agent's avatar (its ring is the overall status), the name, the counts, and one
+   status element whose detail opens on hover or focus. */
+.appbar { background: var(--card); border-bottom: 1px solid var(--edge); }
+.appbar-in { max-width: 1280px; margin-inline: auto; padding: 8px 20px; display: flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .appbar-in { padding: 8px 12px; }
+  .counts { order: 10; flex-basis: 100%; }
+}
+.face { width: 24px; height: 24px; border-radius: 50%; flex: none; display: block; }
+.face-btn { background: none; border: none; padding: 0; margin: 0; border-radius: 50%; flex: none; cursor: pointer; }
+.brand { font-weight: 800; font-size: 0.98rem; letter-spacing: -0.01em; white-space: nowrap; }
+.counts { font-size: 0.9rem; font-weight: 500; margin: 0; color: var(--body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ring { box-shadow: 0 0 0 2px var(--muted); }
+.ring[data-tone="ok"], [data-tone="ok"] > .ring { box-shadow: 0 0 0 2px var(--accent); }
+.ring[data-tone="warn"], [data-tone="warn"] > .ring { box-shadow: 0 0 0 2px var(--amber); }
+.ring[data-tone="bad"], [data-tone="bad"] > .ring { box-shadow: 0 0 0 2px var(--red); }
+.status { position: relative; display: inline-flex; align-items: center; gap: 8px; font-size: 0.85rem; white-space: nowrap; max-width: 100%; color: var(--body); padding: 4px 8px; border-radius: 999px; cursor: default; }
+.status-text { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--card); flex: none; }
+.status[data-tone="warn"] .status-text { color: var(--amber); }
+.status[data-tone="bad"] .status-text { color: var(--red); }
+.status-detail { display: none; position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; list-style: none; margin: 0; padding: 8px 12px; min-width: 260px; background: var(--sub); border: 1px solid var(--control); border-radius: var(--radius); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5); }
+.status:hover .status-detail, .status:focus-within .status-detail { display: block; }
+.part { display: flex; align-items: center; gap: 8px; padding: 3px 0; color: var(--ink); white-space: nowrap; }
+.part .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.part[data-tone="ok"] .dot { background: var(--accent); }
+.part[data-tone="warn"] .dot { background: var(--amber); }
+.part[data-tone="bad"] .dot { background: var(--red); }
+
+.page { max-width: 1280px; margin-inline: auto; padding: 12px 20px 16px; }
+@media (max-width: 760px) { .page { padding: 10px 12px 16px; } }
+
+/* Notices: amber and red on their own dark tints. */
+.notice { margin-bottom: 10px; padding: 10px 14px; border: 1.5px solid var(--red); border-radius: var(--radius); background: var(--red-tint); color: var(--ink); }
+.banner { margin-bottom: 10px; padding: 10px 14px; border: 1.5px solid var(--amber); border-radius: var(--radius); background: var(--amber-tint); color: var(--ink); }
+.unknowns { margin-bottom: 10px; padding: 8px 14px; border: 1.5px solid var(--red); border-radius: var(--radius); background: var(--red-tint); color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.unknowns-count { font-weight: 600; }
+.alert { margin-bottom: 10px; padding: 10px 14px; border: 1.5px solid var(--accent); border-radius: var(--radius); background: var(--accent-tint); display: flex; flex-direction: column; gap: 6px; }
+.alert-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.alert-label { font-weight: 600; }
+/* The title takes a line of its own when it cannot have 12rem beside the label (the phone),
+   rather than shrinking to a column of single words. */
+.alert-title { flex: 1 1 12rem; min-width: 0; }
+.flash { margin-bottom: 10px; padding: 6px 12px; border-radius: 8px; font-size: 0.9rem; background: var(--accent-tint); color: var(--ink); border: 1px solid var(--accent); }
+.flash[data-tone="error"] { background: var(--red-tint); border-color: var(--red); }
+.flash[data-tone="warn"] { background: var(--amber-tint); border-color: var(--amber); }
+
+/* Filters and Add. */
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; flex-wrap: wrap; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Every chip is the same pill. A kind chip leads with a dot in its kind's colour (drawn here:
+   the script sets the label as text); pressed, it takes the kind's tint with the colour all
+   round. All stays neutral: pressed, the raised surface with an ink border. */
+.filters button { display: inline-flex; align-items: center; gap: 7px; border: 1.5px solid var(--control); border-radius: 999px; background: var(--card); color: var(--ink); padding: 4px 14px; cursor: pointer; font-size: 0.9rem; font-weight: 600; }
+.filters button:hover { background: var(--sub); }
+.filters button[aria-pressed="true"] { background: var(--sub); border-color: var(--ink); color: var(--ink); font-weight: 700; }
+.kind-chip-question { --k: var(--kind-question); --k-tint: var(--kind-question-tint); }
+.kind-chip-review { --k: var(--kind-review); --k-tint: var(--kind-review-tint); }
+.kind-chip-do { --k: var(--kind-do); --k-tint: var(--kind-do-tint); }
+.filters button.kind-chip { color: var(--k); border-color: var(--k); }
+.filters button.kind-chip[aria-pressed="true"] { background: var(--k-tint); color: var(--ink); border-color: var(--k); font-weight: 700; }
+/* Search: in the bar, where Add used to be. */
+.search { border: 1.5px solid var(--control); border-radius: 8px; padding: 6px 12px; min-width: 240px; background: var(--card); color: var(--ink); font: inherit; font-size: 0.9rem; }
+.search::placeholder { color: var(--muted); }
+.search:focus { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* Add: a small + at the right end of the Up next line opens a title field under it. */
+.add { display: none; margin: 0 0 6px; }
+body.m-adding .add { display: block; }
+.add input { width: 100%; box-sizing: border-box; border: 1.5px solid var(--accent); border-radius: 6px; padding: 8px 12px; background: var(--card); color: var(--ink); font: inherit; }
+.add input::placeholder { color: var(--muted); }
+.add input:disabled { opacity: 0.6; }
+
+/* Two panes the height of the window: the list (General pinned at its top) and the card. Each
+   scrolls on its own; the page itself does not grow with the queue. */
+.layout { display: grid; grid-template-columns: clamp(380px, 33%, 460px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 18px; align-items: stretch; }
+.layout > * { min-height: 0; min-width: 0; }
+.list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 6px 12px 0; }
+@media (max-width: 760px) {
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .list { overflow: visible; }
+}
+
+.general-row { position: sticky; top: 0; z-index: 3; width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg); color: var(--ink); padding: 8px 10px; cursor: pointer; box-shadow: 0 -12px 0 var(--bg); margin-bottom: 4px; }
+.general-row:hover { background: var(--card); }
+.general-row.current { background: var(--accent-tint); box-shadow: inset 0 0 0 1px var(--accent); }
+.avatar { width: 32px; height: 32px; border-radius: 50%; border: 1.5px solid var(--accent); flex: none; }
+.general-main { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 1px; }
+.general-name { font-weight: 700; display: flex; align-items: center; gap: 6px; }
+.general-preview { font-size: 0.8rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.section-title { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 14px 2px 6px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.closed-title { justify-content: space-between; }
+/* Waiting: folded until opened. The title is a button with a chevron and the count; folded, the
+   rows' unread counts are summed beside it. */
+.section-toggle { display: inline-flex; align-items: center; gap: 8px; background: none; border: 0; padding: 0; color: inherit; font: inherit; text-transform: inherit; letter-spacing: inherit; font-weight: inherit; cursor: pointer; }
+.section-toggle:hover { color: var(--body); }
+.section-toggle .chev { display: block; width: 6px; height: 6px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform 0.15s; }
+.section-toggle[aria-expanded="true"] .chev { transform: translateY(-2px) rotate(45deg); }
+.section-count { color: var(--muted); font-weight: 700; }
+.rows[hidden] { display: none; }
+.link-btn { background: none; border: none; padding: 0; color: var(--accent); font: inherit; font-size: 0.8rem; text-transform: none; letter-spacing: 0; font-weight: 600; cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
+.pair-phone-btn { margin-left: 12px; white-space: nowrap; }
+.pair-phone { margin-bottom: 10px; padding: 14px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--card); display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.pair-phone[hidden] { display: none; }
+.pair-phone-qr { width: 240px; height: 240px; background: #ffffff; border-radius: 6px; }
+.pair-phone-qr[hidden] { display: none; }
+.pair-phone-text { margin: 0; color: var(--body); text-align: center; }
+.pair-phone-actions { display: flex; gap: 16px; }
+.rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0; }
+.rows.doing:empty { display: none; }
+.rows.doing { margin-top: 10px; }
+/* One row for every section: Doing, Up next, Later and Recently closed. A 4px stripe on the
+   left in the kind's colour, the lead slot (rank, ring or glyph), then two lines: the title,
+   and the id, tags and time. Nothing right of the title but the unread count and, in Doing
+   and Up next, the urgency dot. */
+.row { --k: var(--muted); --k-dim: var(--muted); --u: transparent; width: 100%; min-height: 54px; display: flex; align-items: center; gap: 10px; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-left: 3px solid var(--u); border-radius: 0; background: transparent; color: var(--ink); padding: 8px 10px 8px 9px; cursor: pointer; }
+.row:hover { background: var(--card); }
+.row.current { background: var(--accent-tint); box-shadow: inset 0 0 0 1px var(--accent); }
+/* Urgency is the stripe: red now, amber today, none otherwise (and none on quiet rows). */
+.row.urg-row-now { --u: var(--red); }
+.row.urg-row-today { --u: var(--amber); }
+/* Eventually (slice 7): the last group, a dark stripe and a lighter title, like a Later row,
+   so it does not look important. Its header names the level. */
+.row.urg-row-eventually { --u: var(--eventually); }
+.row.urg-row-eventually .row-title { color: var(--body); font-weight: 600; }
+.row.urg-row-eventually.current .row-title { color: var(--ink); font-weight: 700; }
+/* Up next's level headers (slice 7): one above each level that has rows. */
+.rows > li.level-head { font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 700; color: var(--muted); padding: 12px 10px 4px 12px; border-bottom: 1px solid var(--line); }
+.rows > li.level-head:first-child { padding-top: 2px; }
+.rows > li.level-head-eventually { color: var(--muted); opacity: 0.85; }
+.rank { font-size: 1.15rem; width: 1.75rem; text-align: center; color: var(--body); flex: none; display: flex; align-items: center; justify-content: center; }
+/* Quiet rows, Later and Recently closed: the dim stripe, a lighter title, a small muted lead.
+   Closed sits on the page itself. Selected, a quiet row looks like any selected row. */
+.row.quiet { --u: transparent; }
+.row.quiet .row-title { color: var(--body); font-weight: 600; }
+.row.quiet .rank { font-size: 0.95rem; color: var(--muted); } /* the same fixed width as a rank: titles line up */
+.row.quiet.current { background: var(--accent-tint); }
+.row.quiet.current .row-title { color: var(--ink); font-weight: 700; }
+.wait-mark { display: block; width: 11px; height: 11px; border-radius: 50%; border: 1.5px dashed var(--muted); }
+.row.is-due .wait-mark { border-color: var(--amber); }
+.waiting-who { color: var(--body); font-size: 0.78rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 1; }
+.waiting-item .blocked { margin: 4px 0 0 12px; font-size: 0.84rem; }
+.ring-mark { display: block; width: 11px; height: 11px; border-radius: 50%; border: 1.5px solid var(--muted); }
+.row-main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 1px; }
+/* The title leads: bold, one line, cut with an ellipsis (the tooltip has it whole). */
+.row-title { font-weight: 700; font-size: 0.96rem; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-meta { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+/* The id: small and muted, never wrapped or cut, and selectable (Telegram leads with it). */
+.row-id { font-weight: 800; letter-spacing: 0.03em; font-size: 0.75rem; color: var(--k); white-space: nowrap; flex: none; user-select: text; -webkit-user-select: text; cursor: text; }
+.row-meta .tag { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row-meta .tag-due { flex: none; } /* never cut: who it waits on gives way first */
+.line-when { color: var(--muted); font-size: 0.78rem; white-space: nowrap; }
+/* Kind as colour: the row's stripe (the filters' dots carry the same colours). */
+.row.kind-bar-question { --k: var(--kind-question); --k-dim: var(--kind-question-dim); }
+.row.kind-bar-review { --k: var(--kind-review); --k-dim: var(--kind-review-dim); }
+.row.kind-bar-do { --k: var(--kind-do); --k-dim: var(--kind-do-dim); }
+.row.quiet .row-id { color: var(--k-dim); }
+/* Hovered or selected, the quiet row's id takes the full kind colour (4.5:1 on --card and --accent-tint). */
+.row.quiet.current .row-id, .row.quiet:hover .row-id { color: var(--k); }
+.row .urg { display: none; } /* the stripe says it */
+.urg { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.urg-now { background: var(--red); }
+.urg-today { background: var(--amber); }
+.urg-whenever { background: transparent; }
+.urg-eventually { background: var(--eventually); }
+.tag { font-size: 0.72rem; border-radius: 999px; padding: 1px 8px; background: var(--sub); color: var(--body); white-space: nowrap; }
+.tag-doing { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.tag-new { background: var(--sub); color: var(--muted); }
+.tag-blocked { background: var(--amber-tint); color: var(--amber); }
+/* "check due": amber, like every other thing that needs a look today. */
+.tag-due { background: var(--amber-tint); color: var(--amber); font-weight: 600; }
+.tag-unknown { background: var(--red-tint); color: var(--red); }
+.tag-deferred, .state-decided { background: var(--amber-tint); color: var(--amber); }
+.state-done { background: var(--accent-tint); color: var(--accent); }
+.tag-done, .tag-dropped, .tag-withdrawn, .tag-decided { background: var(--sub); color: var(--body); }
+.unread { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex: none; }
+.unread-count { display: inline-block; min-width: 1.5em; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 0.72rem; font-weight: 700; line-height: 1.5; text-align: center; flex: none; }
+.fresh { border: 1px solid var(--control); border-radius: 999px; background: var(--card); color: var(--body); font-size: 0.72rem; padding: 1px 8px; cursor: pointer; text-transform: none; letter-spacing: 0; }
+.empty { color: var(--muted); padding: 8px 2px; }
+.empty-state { border: 1px dashed var(--edge); border-radius: 14px; padding: 20px; display: flex; flex-direction: column; align-items: center; gap: 10px; background: var(--card); margin-top: 8px; }
+.empty-state img { width: 260px; height: auto; max-width: 100%; border-radius: 12px; }
+.empty-title { font-size: 1.05rem; font-weight: 700; margin: 0; }
+
+/* Recently closed: what still needs the user (a blocker, an outcome not checked) is said
+   under its row. */
+.closed-item .decision, .closed-item .receipt { margin: 4px 0 0 12px; font-size: 0.84rem; color: var(--body); }
+.closed-item .blocked, .closed-item .unknown { margin: 4px 0 0 12px; font-size: 0.85rem; }
+
+/* The card (and the General thread in its place). It never scrolls (clip: not even by script).
+   Its head and title stay; the thread pane gives way first (its shrink weight dwarfs the
+   details'), down to 160px; only then do the details shrink and scroll on their own. */
+.card { border: 1px solid var(--edge); border-radius: 4px; background: var(--card); padding: 16px 18px; display: flex; flex-direction: column; overflow: clip; }
+.card-top { flex: none; }
+.card-main { flex: 0 1 auto; min-height: 48px; overflow-y: auto; overscroll-behavior: contain; }
+.card-thread { flex: 1 1000 auto; min-height: 160px; display: flex; border-top: 1px solid var(--line); margin-top: 8px; }
+.card-composer, .card-foot { flex: none; }
+.card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.asked-by { width: 28px; height: 28px; border-radius: 50%; border: 1.5px solid var(--accent); }
+.kind-badge { padding: 2px 0; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 800; }
+.kind-question { color: var(--kind-question); }
+.kind-review { color: var(--kind-review); }
+.kind-do { color: var(--kind-do); }
+.urgency { border: 1.5px solid var(--control); border-radius: 6px; padding: 2px 10px; font-size: 0.8rem; color: var(--body); background: transparent; }
+.urgency-now { border-color: var(--red); background: var(--red-tint); color: var(--ink); }
+.urgency-today { border-color: var(--amber); background: var(--amber-tint); color: var(--ink); }
+.urgency-eventually { border-color: var(--eventually); color: var(--muted); }
+/* For an item in Doing or Up next the label is a button: it opens the level menu. */
+.level-btn { font: inherit; font-size: 0.8rem; cursor: pointer; }
+.level-btn:hover, .level-btn[aria-expanded="true"] { filter: brightness(1.2); box-shadow: 0 0 0 1px var(--control); }
+.level-menu { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.level-menu .btn { min-height: 36px; }
+.level-menu .btn.on { border-color: var(--accent); color: var(--ink); }
+.level-choice-now { box-shadow: inset 3px 0 0 var(--red); }
+.level-choice-today { box-shadow: inset 3px 0 0 var(--amber); }
+.level-choice-eventually { box-shadow: inset 3px 0 0 var(--eventually); }
+.card-id { margin-left: auto; color: var(--muted); font-weight: 600; }
+.card-title { font-size: 1.35rem; font-weight: 700; margin: 10px 0 4px; color: var(--ink); }
+/* The details fold away under the title (the chevron, or a click on the title row), and open
+   they take at most 45% of the card together with its head (--card-h and --card-top-h,
+   measured in fitToViewport), with their own scroll: the thread always keeps real room. */
+.card-title-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.card-title-row .card-title { flex: 1; min-width: 0; }
+.card-main { max-height: max(48px, calc(var(--card-h, 100vh) * 0.45 - var(--card-top-h, 0px))); }
+.card.folded > .card-main { display: none; }
+.card-fold { flex: none; width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
+.card-title-row:hover .card-fold, .card-fold:hover { background: var(--sub); color: var(--ink); }
+/* A plain chevron: two sides of a square, turned. */
+.card-fold .chev { display: block; width: 8px; height: 8px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: translateY(-2px) rotate(45deg); transition: transform 0.15s; }
+.card-fold[aria-expanded="true"] .chev { transform: translateY(2px) rotate(225deg); }
+.why { color: var(--body); margin: 0 0 10px; line-height: 1.45; }
+.note { color: var(--ink); background: var(--sub); border-radius: 6px; padding: 6px 10px; margin: 8px 0; }
+.note-label { display: block; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600; margin-bottom: 2px; }
+.note-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9rem; color: var(--body); }
+.waiting-on { margin: 6px 0 0; }
+.card-main .tag-due { margin-left: 8px; }
+.card-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.links { display: flex; gap: 8px; flex-wrap: wrap; }
+.checked { color: var(--muted); font-size: 0.82rem; }
+.checked.stale { color: var(--amber); font-weight: 600; }
+hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
+.ask { font-size: 1.05rem; margin: 0 0 6px; color: var(--ink); }
+.rec { margin: 0 0 6px; color: var(--body); }
+.rec-label { font-weight: 600; color: var(--ink); }
+.options { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
+.decision, .receipt { margin: 4px 0 0; font-size: 0.92rem; color: var(--body); }
+.card .decision { margin: 10px 0 0; }
+.refused { background: var(--red-tint); color: var(--ink); border: 1px solid var(--red); border-radius: 6px; padding: 6px 10px; margin: 10px 0 0; }
+.changed { display: flex; align-items: center; gap: 10px; color: var(--ink); background: var(--amber-tint); border: 1px solid var(--amber); border-radius: 6px; padding: 4px 8px; }
+.blocked { display: flex; align-items: center; gap: 10px; color: var(--ink); background: var(--amber-tint); border-radius: 6px; padding: 4px 8px; }
+.unknown { color: var(--ink); background: var(--red-tint); border-radius: 6px; padding: 4px 8px; }
+.terminal { border: 1px solid var(--control); border-radius: 8px; padding: 8px 12px; margin-top: 10px; }
+.terminal-head { font-weight: 600; margin: 0 0 4px; }
+.terminal-line { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+.terminal-line code { flex: 1; min-width: 0; background: var(--sub); color: var(--ink); border-radius: 6px; padding: 4px 8px; overflow-wrap: anywhere; }
+.later-choices { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding: 8px 10px; background: var(--sub); border-radius: 8px; }
+
+/* The General thread, in the card's place. */
+.general-head { flex: none; display: flex; align-items: center; gap: 10px; }
+.general-title { font-size: 1.25rem; font-weight: 700; margin: 0; }
+.general-sub { font-size: 0.85rem; }
+
+/* Buttons. The primary one is the accent with dark text. */
+.btn { display: inline-block; border: 1.5px solid var(--control); border-radius: 8px; background: var(--card); color: var(--ink); padding: 5px 14px; cursor: pointer; text-decoration: none; font-size: 0.92rem; }
+.btn:hover { background: var(--sub); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+/* The key a button answers to (slice 6), quieter than its label; none on the phone layout. */
+.btn .kbd { margin-left: 7px; font-size: 0.8em; font-weight: 500; opacity: 0.7; letter-spacing: 0.02em; }
+@media (max-width: 760px) { .btn .kbd { display: none; } }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 700; }
+.btn.primary:hover { background: #5ae8a2; }
+.btn.link { border-color: var(--accent); color: var(--accent); padding: 2px 12px; background: transparent; }
+.copy { padding: 3px 12px; }
+.reply { width: 100%; box-sizing: border-box; border: 1.5px solid var(--control); border-radius: 8px; padding: 8px 10px; margin-top: 10px; resize: vertical; font: inherit; background: var(--bg); color: var(--ink); }
+.reply::placeholder { color: var(--muted); }
+.actions { display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; }
+.hint { color: var(--muted); font-size: 0.8rem; margin: 6px 0 0; }
+.decide-hint { color: var(--amber); font-size: 0.82rem; font-weight: 600; margin: 6px 0 0; text-align: right; }
+.lead-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.lead-actions:empty { display: none; }
+/* The quiet actions (Later, Not mine) and Reply wrap together: on a narrow card they share the
+   second line, quiet ones on the left and Reply on the right; one line when everything fits. */
+.composer .actions { flex-wrap: wrap; }
+.reply-group { display: flex; align-items: center; gap: 8px; flex: 1 0 auto; }
+.tail-actions { display: inline-flex; align-items: center; gap: 6px; }
+.tail-actions:empty { display: none; }
+/* Later and Not mine: text buttons next to Done. */
+.btn.quiet { border-color: transparent; background: transparent; color: var(--body); padding-left: 8px; padding-right: 8px; }
+.btn.quiet:hover { background: var(--sub); color: var(--ink); }
+.composer.is-sending .reply { background: var(--sub); color: var(--muted); }
+.sending-note { font-size: 0.85rem; }
+
+/* Threads. The agent's messages have its avatar beside them. */
+.thread { display: flex; flex-direction: column; gap: 8px; }
+.pane-wrap { position: relative; flex: 1 1 auto; min-height: 0; display: flex; width: 100%; }
+.thread-pane { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 4px 4px; overscroll-behavior: contain; }
+.thread-top { text-align: center; font-size: 0.8rem; margin: 0 0 8px; }
+.new-below { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); border: 1.5px solid var(--accent); border-radius: 999px; background: var(--card); color: var(--accent); padding: 3px 14px; cursor: pointer; font-size: 0.85rem; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5); }
+.msg { display: flex; gap: 8px; align-items: flex-start; max-width: 88%; }
+.msg.from-user { align-self: flex-end; }
+.msg.from-agent { align-self: flex-start; }
+.msg .avatar { width: 26px; height: 26px; margin-top: 2px; }
+.bubble { border-radius: 10px; padding: 6px 10px; min-width: 0; }
+.from-user .bubble { background: var(--accent-tint); }
+.from-agent .bubble { background: var(--sub); }
+.msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 0.78rem; flex-wrap: wrap; color: var(--muted); }
+.msg-from { font-weight: 600; color: var(--ink); }
+.msg-text { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
+.delivery { margin-left: auto; font-size: 0.75rem; color: var(--muted); }
+.delivery-delivered { color: var(--body); }
+.delivery-answered { color: var(--accent); font-weight: 600; }
+
+/* The user's own order: a row held in Up next, and the line where it will land. */
+.rows > li { position: relative; }
+.rows.drag-on, .rows.drag-on * { user-select: none; -webkit-user-select: none; cursor: grabbing; }
+.rows > li.dragging { opacity: 0.45; }
+.rows > li.drop-before::before, .rows > li.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+.rows > li.drop-before::before { top: -6px; }
+.rows > li.drop-after::after { bottom: -6px; }
+/* A finger's drag (the phone): no text selection and no system long-press menu on a row it can
+   hold; the held row lifts (opaque, a shadow, slightly larger: app.js drag.follow) and follows
+   the finger. */
+.rows > li.movable > .row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.rows > li.lifted { z-index: 5; }
+.rows > li.lifted > .row { background: var(--sub); border-radius: 6px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55), 0 0 0 1px var(--edge); }
+/* The other rows part to open a gap where it will land (app.js drag.gap): a 120 ms slide, none
+   with reduced motion. */
+.rows.touch-drag.gap-anim > li:not(.lifted) { transition: transform 120ms ease; }
+@media (prefers-reduced-motion: reduce) { .rows.touch-drag.gap-anim > li:not(.lifted) { transition: none; } }
+
+/* Shared docs, read-only: in the card's place on a wide window (the card stays under it, only
+   hidden, so its draft and scroll are kept), a screen of their own on the phone. The text is a
+   readable column. */
+@media not all and (max-width: 760px) {
+  .layout > .card, .layout > .docs { grid-column: 2; grid-row: 1; }
+  body.doc-open .layout > .card { visibility: hidden; }
+}
+.docs-btn { margin-left: 12px; white-space: nowrap; }
+.docs-btn[aria-expanded="true"] { text-decoration: underline; }
+.docs { border: 1px solid var(--edge); border-radius: 4px; background: var(--card); display: flex; flex-direction: column; overflow: clip; }
+.docs-headbox { flex: none; border-bottom: 1px solid var(--line); }
+.docs-head { display: flex; align-items: center; gap: 10px; padding: 10px 18px 10px 8px; min-width: 0; }
+.doc-mark { flex: none; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; color: var(--accent); border: 1.5px solid var(--accent); border-radius: 4px; padding: 1px 6px; }
+.docs-titles { flex: 1; min-width: 0; }
+.docs-title { font-size: 1.25rem; font-weight: 700; margin: 0; color: var(--ink); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.docs-title:focus { outline: none; } /* focused only to move the reader there, never a control */
+.docs-sub { margin: 2px 0 0; font-size: 0.82rem; color: var(--muted); overflow-wrap: anywhere; }
+.docs-strips { flex: none; padding: 0 12px; }
+.docs-banner { margin: 6px 0 0; padding: 6px 10px; font-size: 0.85rem; }
+.docs-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px 24px; }
+.doc-note { color: var(--muted); margin: 0; }
+.doc-list { list-style: none; margin: 0; padding: 0; }
+.doc-row { width: 100%; min-height: 54px; display: flex; flex-direction: column; gap: 2px; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); padding: 8px 10px; cursor: pointer; }
+.doc-row:hover { background: var(--sub); }
+.doc-row-title { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doc-row-meta { display: flex; gap: 10px; font-size: 0.8rem; color: var(--muted); min-width: 0; }
+.doc-file { color: var(--body); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.doc-text { max-width: 70ch; color: var(--body); line-height: 1.55; overflow-wrap: anywhere; }
+.doc-text > :first-child { margin-top: 0; }
+.doc-text h1, .doc-text h2, .doc-text h3, .doc-text h4, .doc-text h5, .doc-text h6 { color: var(--ink); line-height: 1.25; margin: 1.3em 0 0.5em; }
+.doc-text h1 { font-size: 1.5rem; }
+.doc-text h2 { font-size: 1.25rem; }
+.doc-text h3 { font-size: 1.1rem; }
+.doc-text h4, .doc-text h5, .doc-text h6 { font-size: 1rem; }
+.doc-text p, .doc-text ul, .doc-text ol, .doc-text blockquote, .doc-text pre, .doc-text table { margin: 0 0 0.9em; }
+.doc-text blockquote { border-left: 3px solid var(--edge); padding-left: 12px; margin-left: 0; }
+.doc-text code { background: var(--sub); color: var(--ink); border-radius: 4px; padding: 1px 4px; font-size: 0.9em; }
+.doc-text pre { background: var(--sub); border-radius: 6px; padding: 10px 12px; overflow-x: auto; overflow-wrap: normal; }
+.doc-text pre code { background: none; padding: 0; white-space: pre; }
+.doc-text table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
+.doc-text th, .doc-text td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
+.doc-text th { color: var(--ink); }
+.doc-text img { max-width: 100%; height: auto; border-radius: 4px; }
+.doc-img-alt { color: var(--muted); font-style: italic; }
+
+/* Pictures in messages (slice 6): thumbnails in the bubble, full size in the docs pane. */
+.msg-pics { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+.msg-pic { display: block; max-width: 100%; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); cursor: zoom-in; overflow: hidden; line-height: 0; }
+.msg-pic:hover, .msg-pic:focus-visible { border-color: var(--accent); }
+.pic-thumb { display: block; max-width: 100%; height: auto; } /* width and height: the box, set by the page */
+.pic-note { font-size: 0.85rem; color: var(--muted); font-style: italic; }
+.pic-box { overflow: auto; }
+.pic-full { display: block; max-width: 100%; height: auto; border-radius: 4px; cursor: zoom-in; }
+.pic-full.actual { max-width: none; cursor: zoom-out; }
+
+/* Links in a message (slice 6): the whole URL or path as written, wrapped anywhere. */
+.msg-link, .path-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.path-link { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
+.msg-text { overflow-wrap: anywhere; }
+
+
+/* Attaching pictures: the paperclip, the thumbnails above the reply box, a drop on the box. */
+.btn.clip { display: inline-flex; align-items: center; justify-content: center; padding: 5px 9px; }
+.clip-icon { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.pic-tray { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.pic-tray[hidden] { display: none; }
+.tray-pic { position: relative; width: 72px; height: 72px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
+.tray-pic.is-bad { border-color: var(--red); }
+.tray-img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.tray-pic.is-up .tray-img { opacity: 0.55; }
+.tray-blank { display: block; width: 100%; height: 100%; }
+.tray-progress, .tray-error { position: absolute; left: 0; right: 0; bottom: 0; padding: 2px 4px; font-size: 0.7rem; line-height: 1.2; background: rgba(8, 22, 26, 0.85); color: var(--ink); text-align: center; }
+.tray-error { color: var(--red); top: 0; display: flex; align-items: center; justify-content: center; white-space: normal; overflow-wrap: anywhere; }
+.tray-remove { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; padding: 0; border: none; border-radius: 50%; background: rgba(8, 22, 26, 0.85); color: var(--ink); font-size: 15px; line-height: 22px; cursor: pointer; z-index: 1; }
+.tray-remove:hover, .tray-remove:focus-visible { background: var(--red); color: #fff; }
+.tray-remove:disabled { opacity: 0.4; cursor: not-allowed; }
+.composer.drop-on { outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: 8px; }
+
+/* ---------------------------------------------------------------------------------------------
+   The phone: at 760 px or less, two screens (TDD section 8, "On the phone"). The list is the
+   home screen; the card (or General) comes in over the whole screen, sized to the visible
+   viewport (--vv-h, set from visualViewport), so its header stays at the top and the reply box
+   and buttons stay above the keyboard. Only the details and the thread scroll. */
+@media not all and (max-width: 760px) {
+  .phone-only { display: none !important; }
+}
+.back, .menu-btn { flex: none; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 8px; background: none; color: var(--ink); font-size: 1.35rem; line-height: 1; cursor: pointer; padding: 0; }
+.back:hover, .menu-btn:hover { background: var(--sub); }
+.menu-btn[aria-expanded="true"] { background: var(--sub); }
+.card-menu { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+.card-menu .btn { min-height: 44px; }
+.card-alert { display: flex; align-items: center; gap: 8px; margin-top: 6px; padding: 4px 8px; border: 1px solid var(--accent); border-radius: 8px; background: var(--accent-tint); font-size: 0.85rem; min-width: 0; }
+.card-alert .alert-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-alert .btn.link { flex: none; }
+.general-alert { flex: none; }
+.card-flash { margin: 6px 0 0; padding: 4px 10px; font-size: 0.85rem; }
+.card-said { flex: none; }
+.add-fab { margin-left: auto; width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: 1.5px solid var(--accent); border-radius: 6px; background: transparent; color: var(--accent); font-size: 1.05rem; font-weight: 700; line-height: 1; cursor: pointer; padding: 0 0 1px; text-transform: none; letter-spacing: 0; }
+.add-fab:hover { background: var(--accent-tint); }
+.add-fab[aria-expanded="true"] { background: var(--accent); color: var(--on-accent); }
+
+/* Refused or not paired: one message over everything. */
+.gate { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left)); }
+.gate img { width: 160px; height: auto; border-radius: 12px; }
+.gate-title { font-size: 1.4rem; margin: 0; }
+.gate-text { margin: 0; max-width: 32em; color: var(--body); line-height: 1.45; }
+body.gated { overflow: hidden; }
+
+@media (max-width: 760px) {
+  /* The slim top bar: the face (its ring is the status; a tap opens the detail as a sheet)
+     and the counts. */
+  .appbar { padding-top: env(safe-area-inset-top); }
+  .appbar-in { padding: 6px calc(12px + env(safe-area-inset-right)) 6px calc(12px + env(safe-area-inset-left)); flex-wrap: nowrap; gap: 10px; }
+  .brand { display: none; }
+  .counts { order: 0; flex: 1 1 auto; flex-basis: auto; }
+  .face-btn { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+  .face { width: 30px; height: 30px; }
+  .status { padding: 0; gap: 0; }
+  .status-dot, .status-text { display: none; }
+  .status:hover .status-detail, .status:focus-within .status-detail { display: none; }
+  body.m-sheet .status .status-detail { display: block; position: fixed; left: 0; right: 0; top: auto; bottom: 0; min-width: 0; z-index: 40; border-radius: 14px 14px 0 0; padding: 14px calc(18px + env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left)); white-space: normal; }
+  body.m-sheet .status .part { white-space: normal; padding: 6px 0; }
+  .pair-phone-btn { display: none; }
+
+  /* The list screen: the banners under the bar, the chips in one row that scrolls sideways,
+     full-width rows (54 px, as on the Mac; General at least 44 px), and room at the bottom for the + button. */
+  .page { padding-bottom: calc(88px + env(safe-area-inset-bottom)); padding-left: calc(12px + env(safe-area-inset-left)); padding-right: calc(12px + env(safe-area-inset-right)); }
+  .bar { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 8px; }
+  .filters { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .filters::-webkit-scrollbar { display: none; }
+  .filters button { flex: none; min-height: 40px; }
+  .search { width: 100%; min-width: 0; min-height: 40px; }
+  .add input { min-height: 44px; }
+  .general-row { min-height: 44px; }
+
+  /* The card screen. */
+  body:not(.m-card) .layout > .card, body:not(.m-card) .layout > .general { display: none; }
+  body.m-card .appbar, body.m-card .page > :not(.layout), body.m-card .layout > .list, body.m-card .add-fab { display: none; }
+  /* Only the details and the thread shrink (to nothing); if the header, reply box and buttons
+     alone still do not fit (a short landscape viewport with the keyboard open), the whole card
+     scrolls rather than clip them. */
+  .layout > .card, .layout > .general { overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; position: fixed; z-index: 30; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100dvh); max-height: none; border: none; border-radius: 0; padding: calc(4px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left)); }
+  .card-top { border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  .card-head { flex-wrap: nowrap; min-width: 0; gap: 6px; }
+  .card-head .urgency { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-head .kind-badge { white-space: nowrap; flex: none; }
+  .card-head .asked-by { display: none; }
+  .card-id { white-space: nowrap; }
+  /* The title follows the fold (app.js fold.placeTitle): folded, 2 lines in the head; open,
+     whole, at the top of the details, scrolling with them under the head row. The rule under
+     the title moves with it, so a short title sits in the same place both ways. */
+  .card-title { font-size: 1.1rem; margin: 4px 0 0; overflow-wrap: anywhere; }
+  .card.folded .card-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+  .card.title-down > .card-top { border-bottom: 0; padding-bottom: 0; }
+  .card.title-down > .card-main { padding-top: 0; }
+  .card-lead { border-bottom: 1px solid var(--line); padding-bottom: 6px; margin-bottom: 8px; }
+  /* The card is the visible viewport: the details' cap follows it as the keyboard opens. */
+  .card-main { min-height: 0; padding-top: 8px; max-height: max(48px, calc(var(--vv-h, 100dvh) * 0.45 - var(--card-top-h, 0px))); }
+  /* The details scroll at the screen's edge, and their text keeps the card's right padding:
+     nothing ("not checked live", the note) runs under the scroll bar. */
+  .card-main { margin-right: calc(-12px - env(safe-area-inset-right)); padding-right: calc(12px + env(safe-area-inset-right)); }
+  .card-fold { width: 40px; height: 40px; }
+  /* Folded, the head's rule already sits on the thread: one rule, not two. */
+  .card.folded > .card-thread { border-top: 0; margin-top: 0; }
+  .card-thread { min-height: 0; }
+  .card .hint { display: none; }
+  .reply { margin-top: 6px; resize: none; }
+  .card-foot .actions, .composer .actions { margin-top: 6px; }
+  .card-foot .btn, .composer .btn { min-height: 40px; }
+  .general-head { padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+
+  /* A doc, or the Docs list: a screen over everything, as the card is. */
+  .docs-btn { margin-left: 0; min-height: 44px; padding: 0 6px; }
+  .layout > .docs { position: fixed; z-index: 35; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100dvh); border: none; border-radius: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .docs-head { padding: 4px 12px 6px 4px; }
+  .docs-title { font-size: 1.1rem; }
+  .docs-body { padding: 10px 12px 16px; }
+}
+@media (max-width: 760px) { .level-menu .btn { min-height: 44px; } }

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "mission-control": {
+      "command": "__MC_BIN__",
+      "args": ["channel", "--session", "mc-s1-throwaway"],
+      "env": {
+        "MC_STATE_DIR": "__STATE_DIR__",
+        "MC_PORT": "__PORT__",
+        "MC_SESSION": "mc-s1-throwaway",
+        "MC_CONFIG": "none"
+      }
+    }
+  }
+}
