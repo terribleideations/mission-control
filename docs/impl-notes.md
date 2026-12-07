@@ -930,3 +930,7 @@ Part C of focus-undo, signed off by the design session. Decide no longer needs t
 - **Where the words are shown** (`decisionLine`, on the card, which is the only place the page shows a decision's words: a decided question opened from Waiting, a closed one from Recently closed): with no words, the user's last message in the item's thread (not a "Decided" marker) in their place, or just "Decided" when there is none.
 - **Undo**: an empty Decide is undone like any other (reopen, a rank back, "Reopened Q-7. Your decision had already been sent."); ⇧⌘Z sends it again with no words.
 - Tests: `tests/events.rs` (an empty decide is stored, its marker and its delivered content), the model's payload unit test. Browser check F (⌘↩ on an empty box decides, one decide with `{}`) and DW (the decided card from Waiting, the closed card and the thread's marker; "Decided" alone with no message).
+
+## 24-hour clock times
+
+Signed off by the design session. `when()` in app.js, the only place the page formats a clock time (thread messages, Later, Deadline, Check, waiting since, shared docs and pictures, the verified tooltip), passes `hourCycle: 'h23'`, so every time shows as 24-hour (14:05, 00:07) whatever the locale. No setting. The Later choices' labels were already "09:00"; the hub and the Mac app format no clock times. Browser check TF: in an en-US locale and New York's time zone, a deadline at 14:05 and one at 00:07.

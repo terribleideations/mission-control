@@ -114,6 +114,7 @@ The numbers are Codex review 3 findings.
   - Redo: after a partial undo, of a Decide (the same words); two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
   - Not checked: Done or Not mine on a Later item, "reopened (was later)". A Later card offers only Put back, so the page never sends one.
   - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
+- **TF, 24-hour clock times**: with Chrome's locale set to en-US (12-hour; the same time without the page's option shows PM) and New York's time zone, a card's deadline after noon shows 14:05 with no AM or PM, and one just after midnight 00:07, not 24:07 or 12:07.
 - **DW, Decide without words** (focus-undo part C):
   - A question with a reply and then Decide on an empty box: its card from Waiting says "Decided in the app: <the reply>", and the thread's last message is the user's "Decided", with no words.
   - The agent closes it: its card from Recently closed says the same.

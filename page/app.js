@@ -727,7 +727,9 @@
 
   function when(ts) {
     const d = new Date(ts);
+    // 24-hour clock times, whatever the locale (h23: 00:07, never 24:07 or 12:07 AM).
     return d.toLocaleString(undefined, {
+      hourCycle: 'h23',
       weekday: 'short',
       day: 'numeric',
       month: 'short',

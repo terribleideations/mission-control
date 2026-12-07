@@ -1362,6 +1362,34 @@ try {
     await toNext();
   }
 
+  // --- TF: clock times are 24-hour, whatever the locale. In an en-US (12-hour) locale and New
+  // York's time zone, a deadline at 14:05 shows as 14:05 with no AM or PM, and one at 00:07 as
+  // 00:07, not 24:07 or 12:07. ---
+  {
+    await send('Emulation.setLocaleOverride', { locale: 'en-US' });
+    await send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+    const tfAdd = (title, deadline) => run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'clock check', urgency: { level: 'today' }, deadline })).item.id;
+    const tf1 = tfAdd('Clock: after noon', '2026-12-15T19:05:00Z');
+    const tf2 = tfAdd('Clock: after midnight', '2026-12-16T05:07:00Z');
+    await toNext();
+    await click('#filters [data-filter=all]');
+    const tfLine = async (id) => {
+      await waitFor('row ' + id, async () => rowClick(id));
+      await waitFor('card ' + id, async () => (await card()) === id);
+      return js(`(() => { const p = [...document.querySelectorAll('#card p.muted')].find((x) => x.innerText.startsWith('Deadline: ')); return p ? p.innerText : null; })()`);
+    };
+    const l1 = await tfLine(tf1);
+    const l2 = await tfLine(tf2);
+    // The locale really is 12-hour: the same time without the page's option has PM.
+    const plain = await js(`new Date('2026-12-15T19:05:00Z').toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' })`);
+    ok('TF after noon in an en-US locale: 14:05, no AM or PM', /PM/.test(plain) && /\b14:05\b/.test(l1 || '') && !/AM|PM/i.test(l1 || ''), { line: l1, plain });
+    ok('TF just after midnight: 00:07, not 24:07 or 12:07', /\b00:07\b/.test(l2 || '') && !/24:07|12:07|AM|PM/i.test(l2 || ''), l2);
+    await send('Emulation.setTimezoneOverride', { timezoneId: '' });
+    await send('Emulation.setLocaleOverride', {});
+    for (const id of [tf1, tf2]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'clock check' }));
+    await toNext();
+  }
+
   // --- P: the chat fits the window, threads scroll in their own panes and load in pages -------
   // 119 general messages straight into the store (in the last two seconds, after every earlier
   // one), then one from mc, then a reload so the Chat screen loads the thread fresh.
