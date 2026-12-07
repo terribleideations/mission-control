@@ -78,22 +78,29 @@ The numbers are Codex review 3 findings.
   - Enter sends the Reply with the words as typed, and the box has the focus again, empty. Shift+Enter is a new line and sends nothing.
   - Enter in an empty box does nothing, not even a new line. Enter while an input method composes (`isComposing`, or key code 229) sends nothing.
   - Reply shows ↩ and Done shows ⌘↩, on the buttons and in their titles.
-  - D outside a text field is Done; the next card's box has the focus.
+  - A pointer click on Done is Done; the next card's box has the focus.
   - Ctrl+Shift+Enter does nothing. Ctrl+Enter in the box is Done, and the words in the box go first as a Reply (as for the Done button).
-- **PF** adds: on the phone layout Enter is a new line and sends nothing, and no button shows a key.
+- **PF** adds: on the phone layout Enter is a new line and sends nothing, and no button shows a key. On the Mac the box a row click focused folds the card at the first keystroke or press in it, not at the focus.
 - **F, ⌘↩ is the card's final action** (a question with options, a do item, General):
-  - D outside a text field on the question sends nothing.
+  - D outside a text field on the question sends nothing (no one-letter key acts on a card).
   - Ctrl+Enter with an empty box sends nothing and shows "Type your decision, or pick an option".
   - The Decide button shows ⌘↩ and its tooltip names it; the hint reads "Reply ↩ keeps discussing. Decide ⌘↩ closes it with your words."
   - With text it sends exactly one decide event, with the text as typed (trailing spaces kept); the question is decided and the card moves on.
   - On a do card, outside a text field, it is Done.
   - On General, Ctrl+Enter (outside the box and in it) and D do nothing, not even to the card hidden behind General, and the words stay. Enter in General's box sends it; Shift+Enter there is a new line.
-- **U, unread badges and the G, C and N keys** (the check overrides `document.hasFocus` so it can take focus away and give it back):
-  - A message from the agent in general while a card is open: the General row's badge shows 1, the title starts with `(1) `, and the row previews the message. G opens General in the card's place, which clears both. N opens the first item in Up next; C opens General too.
+- **U, unread badges** (the check overrides `document.hasFocus` so it can take focus away and give it back):
+  - A message from the agent in general while a card is open: the General row's badge shows 1, the title starts with `(1) `, and the row previews the message. ⌘G opens General in the card's place, which clears both.
   - A message from the agent in a thread whose card is not open: that item's row shows 1 (and its label says so), the title counts it, General's badge does not. Opening the card clears it.
   - A message in the open card's thread adds nothing.
   - With the window unfocused, a message in the shown thread counts. A user message never counts; the General row then previews "You: …". Focus back clears the count.
-  - N, C and G typed in a reply box only type. The General row's and Up next's tooltips name the keys.
+  - The General row's tooltip names ⌘G; Up next's names no one-letter key.
+- **FO, the reply box takes the focus** (focus-undo part A; pointer clicks are real mouse events, so Chrome focuses the button as it does for a person):
+  - A row click, a person's click on a row, ⌘J, ⌘K and ⌘G each put the cursor in the reply box of what opened.
+  - D, N, G and C typed right after ⌘J go into the box; nothing is sent and nothing else opens. A draft is still there after ⌘K and ⌘J back.
+  - Opening a card from search takes the cursor from the search field. Esc in search, and Esc closing Add, put it back in the box.
+  - A pushed update (a new item) leaves the cursor in search, and in Add.
+  - With Later's choices open the Later button does not keep the focus; after a clicked choice the next card's box has it, and Space then presses nothing.
+  - A closed card opened with the pointer from Recently closed leaves nothing focused, not even the row.
 - **P, chat panes and paged history** (120 general messages, seeded with `sqlite3`, then a reload):
   - With General open, the page is no taller than the window.
   - The general pane opens at the newest message with one page (50) loaded.
@@ -150,7 +157,7 @@ The numbers are Codex review 3 findings.
   - With the stream answering 403 ("token not for this address", then "not the user's tailnet identity") and 401, each reload shows the full-screen message for it; the 403s keep the token. With the token put back the page is live again and the message gone.
 - **DV, shared docs** (two docs shared with `mc doc share`: a plan with a PNG, an SVG, a remote and a `..` image, raw HTML and a link to the notes; an item linking the plan; a thread and General naming the docs):
   - The share copies one image and skips three. A card's link opens the plan in the right-hand pane, over the card (hidden), the list still there, with no new tab. The PNG shows as a `data:image/png` URL that decodes; the SVG, the remote and the `..` image show their alt text only; the raw HTML is text and runs nothing; an allowed outside link has `target=_blank` and noopener.
-  - D, N, G and Ctrl+Enter send nothing and leave the doc and the card. The plan's link to the notes opens them; Esc goes back to the plan, Esc again to the card with the same id, draft and thread scroll. The thread's link and the browser's Back do the same. General's link opens the doc over General, and ← returns to General.
+  - D, N, G (no longer keys) and Ctrl+Enter send nothing and leave the doc and the card. The plan's link to the notes opens them; Esc goes back to the plan, Esc again to the card with the same id, draft and thread scroll. The thread's link and the browser's Back do the same. General's link opens the doc over General, and ← returns to General.
   - The Docs button lists both, newest first, with title, file name and when; a doc from the list, Esc back to the list, Back out to General.
   - The page's own allowlist, on HTML the hub would never send (`/docs/evil.md` answered by the check): event handlers, `id`, `class`, `style`, `script`, `iframe`, `svg` and `div` are gone (their text stays), nothing runs; `javascript:`, a host off the list and a `..` doc link are text, the plan link is the only link; another doc's image, an SVG name, a `data:` and a remote image show their alt; a list keeps `start="3"` and drops `start="1;x"`.
   - Enter on the card's link (the details unfolded first) and Esc: the focus is on that link again, though the card was redrawn. A doc whose fetch fails says "Could not reach" and shows once the fetch is answered (the 5 s retry). A doc kept on the page past its `expiresAt`, reopened while its fetch fails: "no longer shared", not the old text.

@@ -169,6 +169,9 @@
   // Recently closed shows the newest this many; "Show all N" lists the rest of the week.
   const CLOSED_SHOWN = 5;
 
+  // A pointer click on a button is being handled (see bindStatic).
+  const clicking = { now: false };
+
   const app = {
     state: null, // the last /state body
     filter: 'all',
@@ -1325,7 +1328,19 @@
         store('draft:' + key, ta.value);
         keepDraftRev(key, ta.value);
       });
-      if (key !== GENERAL) ta.addEventListener('focus', () => fold.composerFocus(key));
+      if (key !== GENERAL) {
+        ta.addEventListener('focus', () => fold.composerFocus(key));
+        // Put there by the page (focusComposer), the box folds the card when the user goes to
+        // type: the first keystroke or press in it. On the phone the page's focus never folds.
+        const going = () => {
+          if (!ta.quietFocus) return;
+          ta.quietFocus = false;
+          if (!narrow()) fold.composerFocus(key);
+        };
+        ta.addEventListener('input', going);
+        ta.addEventListener('pointerdown', going);
+        ta.addEventListener('blur', () => { ta.quietFocus = false; });
+      }
       c = { key: key, ta: ta };
       attach.setup(c);
       c.reply = el('button', {
@@ -1418,8 +1433,38 @@
   function focusComposer() {
     const ta = (app.screen === 'chat' ? byId('general') : byId('card')).querySelector('.card-composer textarea');
     if (!ta || ta.readOnly) return;
+    if (document.activeElement === ta) return;
     fold.quiet = true;
     try { ta.focus(); } finally { fold.quiet = false; }
+    ta.quietFocus = document.activeElement === ta;
+  }
+
+  // Where the focus goes after the user's own open, click or action (never after a pushed update
+  // or a redraw): into the reply box on screen, quietly (focusComposer), so typing goes there and
+  // Space never presses a button again. With no box to type in (a closed card's box is
+  // closed, or no card) nothing has the focus: whatever had it, a clicked button included,
+  // lets go. Not on the phone layout, where the focus would bring up the keyboard unasked.
+  // While something the user opened is still open (Later's choices, a menu, Add, the status
+  // sheet, a doc, pairing) it keeps the focus; it comes here when that closes.
+  // `opened`: the user opened a card or General, which takes the focus from wherever it is.
+  // Otherwise (after a click or an action) a text field the user is in (search, Add) keeps it.
+  function landFocus(opened) {
+    if (narrow() || somethingOpen()) return;
+    const a = document.activeElement;
+    const field = !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable);
+    if (!opened && field && !a.classList.contains('reply')) return;
+    const pane = app.screen === 'chat' ? byId('general') : byId('card');
+    const it = app.screen === 'chat' ? null : current();
+    const ta = pane.hidden || (it && CLOSED.includes(it.state)) ? null : pane.querySelector('.card-composer textarea');
+    if (ta && !ta.readOnly) {
+      if (a !== ta) focusComposer();
+      return;
+    }
+    if (a && a !== document.body) a.blur();
+  }
+
+  function somethingOpen() {
+    return !!(app.laterFor || app.menuFor || app.levelFor || app.adding || app.sheet || docView.isOpen() || !byId('pair-phone').hidden);
   }
 
   // Done on the card on screen, if it offers Done (questions close with Decide instead). Not
@@ -1465,8 +1510,9 @@
   // - ⌘/Ctrl+Enter outside a text field or in the card's own box is the card's final action
   //   (finalShortcut): Decide with the box's words and pictures on an open question, Done on
   //   any other card, nothing on General. ⌘⇧↩ does nothing.
-  // - Outside a text field: D is Done (never Decide: a single unmodified key never sends a
-  //   decision), N opens the first item in Up next, and G or C opens General.
+  // - Outside a text field, / is search and + (or =) is Add. There are no other one-letter
+  //   keys: opening a card puts the cursor in its reply box (landFocus), so a letter typed
+  //   right after ⌘J or ⌘G is always text, never a page key.
   function onKey(e) {
     if (e.isComposing || e.keyCode === 229 || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
@@ -1504,13 +1550,15 @@
       if ((!typing || inCardBox(t)) && moveShortcut(e.key === 'ArrowUp' ? -1 : 1)) e.preventDefault();
       return;
     }
-    if (e.key === 'Escape' && (app.sheet || app.adding || app.menuFor || app.levelFor)) {
+    if (e.key === 'Escape' && (app.sheet || app.adding || app.menuFor || app.levelFor || app.laterFor)) {
       e.preventDefault();
       app.sheet = false;
       app.adding = false;
       app.menuFor = null;
       app.levelFor = null;
+      app.laterFor = null;
       render();
+      landFocus(true);
       return;
     }
     if (e.key === 'Escape' && !byId('pair-phone').hidden) {
@@ -1536,6 +1584,7 @@
       e.preventDefault();
       setQuery('');
       t.blur();
+      landFocus(true);
       return;
     }
     if (mod && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
@@ -1552,14 +1601,6 @@
     if (e.key === '/') {
       e.preventDefault();
       focusSearch();
-    } else if (e.key === 'd' || e.key === 'D') {
-      if (doneShortcut()) e.preventDefault();
-    } else if (e.key === 'n' || e.key === 'N') {
-      e.preventDefault();
-      openFirst();
-    } else if (e.key === 'c' || e.key === 'C' || e.key === 'g' || e.key === 'G') {
-      e.preventDefault();
-      showScreen('chat');
     }
   }
 
@@ -1571,7 +1612,6 @@
     if (mod && !e.altKey && !e.shiftKey && (k === 'j' || k === 'k' || k === 'g')) return true;
     if (k === 'Enter' && mod) return true;
     if (e.altKey && (k === 'ArrowUp' || k === 'ArrowDown')) return true;
-    if (!typing && !mod && !e.altKey && !e.shiftKey && ['d', 'n', 'g', 'c'].includes(k)) return true;
     if (k === 'Escape' && !typing && !app.sheet && !app.adding && !app.menuFor && !app.levelFor && byId('pair-phone').hidden && !drag.on) {
       e.preventDefault();
       docView.back();
@@ -2117,19 +2157,25 @@
   // opts: {draft, sent} for a reply box (only `sent` leaves the box once saved), {body} to
   // resend a kept event. Returns true when the action was saved.
   // opts.refocus: put the cursor back in the box of the card on screen afterwards, if the user
-  // is still where the action started and has not put the focus anywhere else meanwhile.
+  // is still where the action started and has not put the focus anywhere else meanwhile. An
+  // action the user started with a click does the same (landFocus), on the card it ends on.
   async function act(type, it, payload, opts) {
     opts = opts || {};
     if (app.busy) return false;
     // Where the action starts, taken before the draft goes as a Reply (replyFirst): leaving
     // and coming back while that is on its way counts as leaving. See stillHere.
     const view = {
+      click: clicking.now,
       opening: app.opening,
       here: !!it && cardOnScreen() && !!current() && current().id === it.id,
       closed: !!it && CLOSED.includes((findItem(it.id) || it).state),
     };
     const ok = await actSend(type, it, payload, opts, view);
-    if (opts.refocus && app.opening === view.opening && focusUnmoved()) focusComposer();
+    if ((opts.refocus || view.click) && app.opening === view.opening && focusUnmoved()) {
+      if (narrow()) {
+        if (opts.refocus) focusComposer();
+      } else landFocus(false);
+    }
     return ok;
   }
 
@@ -3846,6 +3892,7 @@
     app.focus = focus ? { id: id, reason: null } : null;
     app.laterFor = null;
     render();
+    landFocus(true);
   }
 
   function row(it, cur, place) {
@@ -4077,7 +4124,7 @@
     // puts it first in Up next; Not mine drops it. Each reaches the agent as an event.
     if (it.state === 'waiting') {
       return [
-        showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (D or ⌘↩)'), '⌘↩'),
+        showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (⌘↩)'), '⌘↩'),
         actionButton('Bring to queue', 'bring', go('bring')),
         el('span', { cls: 'spacer' }),
         quiet(actionButton('Not mine', 'drop', go('drop'))),
@@ -4094,7 +4141,7 @@
       else if (it.kind === 'do') left.push(actionButton('Start', 'start', go('start')));
       // The cursor goes back to the box, but not on a narrow window: focus there would bring
       // up the phone's keyboard unasked.
-      left.push(showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (D or ⌘↩)'), '⌘↩'));
+      left.push(showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (⌘↩)'), '⌘↩'));
     }
     const toggleLater = () => {
       app.laterFor = app.laterFor === it.id ? null : it.id;
@@ -4341,7 +4388,8 @@
   // the receipt) away under the title, so the thread keeps its room (app.css .card.folded), at
   // every width. Folded by default for a closed item, open for
   // one still open (its options stay in reach); the user putting the cursor in the reply box
-  // folds it (not the page putting it back after Done); a tap on
+  // folds it; when the page put the cursor there (focusComposer), the first keystroke or press in
+  // the box does (not on the phone); a tap on
   // the title row or the chevron wins for that item for the rest of the page's life.
   const fold = {
     by: {}, // item id -> { folded, manual }
@@ -4742,7 +4790,6 @@
   // ---------------------------------------------------------------------------------------
   // start
 
-  // N: the first item in Up next (in this filter), or the first in Doing when Up next is empty.
   // ⌘J/⌘K: every row shown, in list order (shownRows): one step from the open card, stopping
   // at either end, never unfolding anything. On General, or with the open card not among the
   // rows shown, it starts at the top.
@@ -4817,21 +4864,13 @@
     },
   };
 
-  function openFirst() {
-    const items = visible();
-    const first = items.find((x) => x.state !== 'doing') || items[0];
-    app.screen = 'next';
-    if (first) openCard(first.id, false);
-    else render();
-    threads.refresh();
-  }
-
   function showScreen(screen) {
     docView.dismiss();
     app.opened++;
     app.screen = screen;
     narrowView.open();
     render();
+    landFocus(true);
     threads.refresh();
   }
 
@@ -4933,6 +4972,27 @@
     byId('pair-phone-new').addEventListener('click', () => phone.open());
     byId('pair-phone-close').addEventListener('click', () => phone.close());
     document.addEventListener('keydown', onKey);
+    // A button clicked with the pointer never keeps the focus, or Space would press it again:
+    // once its own handler has run, the focus goes where landFocus says. If what it did opened
+    // something (Later's choices, a menu), the button lets go and the open thing keeps the
+    // focus. clicking.now tells act() the action came from a click, so the focus lands again
+    // when it finishes. A button pressed from the keyboard (detail 0) keeps its focus.
+    document.addEventListener(
+      'click',
+      (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (!b || !e.detail) return;
+        clicking.now = true;
+        setTimeout(() => {
+          clicking.now = false;
+          if (narrow()) return;
+          if (somethingOpen()) {
+            if (document.activeElement === b) b.blur();
+          } else landFocus(false);
+        }, 0);
+      },
+      true
+    );
     pageVersion.start();
     document.addEventListener('pointermove', drag.move);
     document.addEventListener('pointerup', (e) => drag.end(e, false));
