@@ -306,7 +306,7 @@ try {
           responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
           body: Buffer.from(JSON.stringify(fakeStream.body)).toString('base64'),
         });
-      else if (fakeEvents && url.includes('/events'))
+      else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body)))
         send('Fetch.fulfillRequest', {
           requestId: d.params.requestId,
           responseCode: fakeEvents.status,
@@ -947,6 +947,367 @@ try {
     await sleep(300);
     ok('FO a closed card: nothing has the focus, not even the clicked row', (await focused()) === 'body', await focused());
     if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) === 'true') await click('#closed-all');
+    await toNext();
+  }
+
+  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B).
+  // Every case drives the page with real keys; the hub's events and items say what happened. ---
+  {
+    const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const SZ = () => key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const flash = async () => (await text('#flash')) || '';
+    const sawFlash = (t) => waitFor('flash "' + t + '"', async () => (await flash()) === t, 6000);
+    const it = (id) => run(['item', 'show', id]).item;
+    const unRank = (id) => it(id).rank;
+    const evs = (id, t) => (run(['export']).events || []).filter((e) => e.itemId === id && (!t || e.type === t));
+    const sent = () => requests.filter((r) => r.path === '/events' && r.body);
+    const unAdd = (title, o) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title, why: 'undo check', urgency: { level: 'today' } }, o || {}))).item.id;
+    const unOpen = async (id) => {
+      await waitFor('row ' + id, async () => rowClick(id));
+      await waitFor('card ' + id, async () => (await card()) === id);
+    };
+    const press = (a) => waitFor('button ' + a, async () => click(`#card [data-action=${a}]`));
+    const becomes = (id, st) => waitFor(id + ' ' + st, async () => stateOf(id) === st, 6000);
+    const blur = () => js('document.activeElement && document.activeElement.blur()');
+    // Nothing sent and nothing changed for a while.
+    const still = async (n0) => {
+      await sleep(900);
+      return sent().length === n0;
+    };
+    const boxOf = (id) => js(`localStorage.getItem('draft:${id}') || ''`);
+    const up = { code: 'ArrowUp', windowsVirtualKeyCode: 38 };
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    await blur();
+
+    // Done on an Up next item: reopened, back in its place and level; only the reopen names
+    // the Done. Then ⇧⌘Z does it again, and ⌘Z undoes the redone Done.
+    const a1 = unAdd('Undo: done in Up next');
+    unAdd('Undo: below it');
+    await unOpen(a1);
+    const a1Was = it(a1);
+    await press('done');
+    await becomes(a1, 'done');
+    const a1Done = evs(a1, 'done')[0];
+    const n1 = sent().length;
+    await blur();
+    await Z();
+    await sawFlash('Undid Done on ' + a1);
+    await waitFor(a1 + ' back in place', async () => stateOf(a1) === 'open' && unRank(a1) === a1Was.rank);
+    const a1Now = it(a1);
+    ok('UN ⌘Z after Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"', a1Now.state === 'open' && a1Now.rank === a1Was.rank && a1Now.urgency.level === a1Was.urgency.level && (await card()) === a1 && (await flash()) === 'Undid Done on ' + a1, { was: [a1Was.rank, a1Was.urgency.level], now: [a1Now.state, a1Now.rank, a1Now.urgency.level], card: await card(), flash: await flash() });
+    const steps1 = sent().slice(n1).map((r) => r.body);
+    ok('UN only the first step names the action it undoes (reopen, then a rank back)', steps1.length === 2 && steps1[0].type === 'reopen' && steps1[0].payload.undoes === a1Done.id && steps1[1].type === 'rank' && !('undoes' in steps1[1].payload) && !('level' in steps1[1].payload), steps1);
+    await SZ();
+    await sawFlash('Redid Done on ' + a1);
+    await becomes(a1, 'done');
+    ok('UN ⇧⌘Z does the undone Done again, as a new event, its card open, "Redid Done on <id>"', stateOf(a1) === 'done' && evs(a1, 'done').length === 2 && !('undoes' in evs(a1, 'done')[1].payload) && (await card()) === a1, { state: stateOf(a1), dones: evs(a1, 'done').length, card: await card() });
+    await Z();
+    await sawFlash('Undid Done on ' + a1);
+    ok('UN a redone action goes back on the stack: ⌘Z undoes it again', await becomes(a1, 'open'), stateOf(a1));
+
+    // ⌘Z with text in the reply box (typed, so the browser has a text undo): the action is
+    // undone and the text stays. Also from search and from Add's title.
+    const t1 = unAdd('Undo: started from a card');
+    const t2 = unAdd('Undo: the box with words');
+    await unOpen(t1);
+    await press('start');
+    await becomes(t1, 'doing');
+    await unOpen(t2);
+    await js(`document.querySelector('#card .card-composer textarea').focus()`);
+    await send('Input.insertText', { text: 'Keep these words' });
+    await Z();
+    await sawFlash('Undid Start on ' + t1);
+    ok('UN ⌘Z in a reply box with words in it undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Keep these words', { state: stateOf(t1), box: await boxOf(t2) });
+    await unOpen(t2);
+    await typeInto('#card .card-composer textarea', '');
+    await press('start');
+    await becomes(t2, 'doing');
+    await js(`document.getElementById('search').focus()`);
+    await send('Input.insertText', { text: 'zz' });
+    await Z();
+    await sawFlash('Undid Start on ' + t2);
+    ok('UN ⌘Z in search undoes the last action; the search text stays', stateOf(t2) === 'open' && (await js(`document.getElementById('search').value`)) === 'zz', { state: stateOf(t2), search: await js(`document.getElementById('search').value`) });
+    await typeInto('#search', '');
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    await unOpen(t2);
+    await press('start');
+    await becomes(t2, 'doing');
+    await pointerClick('#add-fab');
+    await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
+    await send('Input.insertText', { text: 'Half a title' });
+    await Z();
+    await sawFlash('Undid Start on ' + t2);
+    ok('UN ⌘Z in Add\'s title undoes the last action; the title stays', stateOf(t2) === 'open' && (await js(`document.getElementById('add-title').value`)) === 'Half a title', { state: stateOf(t2), title: await js(`document.getElementById('add-title').value`) });
+    await typeInto('#add-title', '');
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+
+    // The stops: a sent message, Add, Reopen and Bring to queue are named, nothing is sent, and
+    // the next ⌘Z goes on to the action before.
+    const s1 = unAdd('Undo: a message after a start');
+    await unOpen(s1);
+    await press('start');
+    await becomes(s1, 'doing');
+    await typeInto('#card .card-composer textarea', 'A reply to undo');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.text === 'A reply to undo'));
+    let n0 = sent().length;
+    await Z();
+    await sawFlash('A sent message can\'t be undone');
+    ok('UN ⌘Z after a sent message says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(s1) === 'doing' && (await flash()) === 'A sent message can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    await Z();
+    await sawFlash('Undid Start on ' + s1);
+    ok('UN the next ⌘Z goes on to the action before the message', stateOf(s1) === 'open', stateOf(s1));
+    await pointerClick('#add-fab');
+    await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
+    await typeInto('#add-title', 'Undo: added here');
+    await js(`document.getElementById('add').requestSubmit()`);
+    await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Add can\'t be undone');
+    ok('UN ⌘Z after Add says it can\'t be undone and sends nothing', (await still(n0)) && (await flash()) === 'Add can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    const r1 = unAdd('Undo: reopened by hand');
+    run(['item', 'close', r1], JSON.stringify({ state: 'done', receipt: 'closed for the undo check' }));
+    await openClosed(r1);
+    await waitFor('card ' + r1, async () => (await card()) === r1);
+    await press('reopen');
+    await becomes(r1, 'open');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Reopen can\'t be undone');
+    ok('UN ⌘Z after Reopen says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(r1) === 'open' && (await flash()) === 'Reopen can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    const b1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Undo: waiting, brought back', why: 'undo check', urgency: { level: 'today' }, state: 'waiting', waitingOn: 'someone' })).item.id;
+    await openWaiting(b1);
+    await waitFor('card ' + b1, async () => (await card()) === b1);
+    await press('bring');
+    await becomes(b1, 'open');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Bring to queue can\'t be undone');
+    ok('UN ⌘Z after Bring to queue says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(b1) === 'open' && (await flash()) === 'Bring to queue can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+
+    // Refused by the hub: the item changed since (the agent reopened it). The note names it,
+    // and the entry is dropped: the next ⌘Z goes on to the one before.
+    const c1 = unAdd('Undo: started before');
+    const c2 = unAdd('Undo: reopened by the agent');
+    await unOpen(c1);
+    await press('start');
+    await becomes(c1, 'doing');
+    await unOpen(c2);
+    await press('done');
+    await becomes(c2, 'done');
+    run(['item', 'close', c2], JSON.stringify({ state: 'open', reason: 'not finished' }));
+    await waitFor(c2 + ' open on the page', async () => js(`!!document.querySelector('#upnext li[data-item="${c2}"]')`));
+    await Z();
+    await sawFlash(c2 + ' changed since; not undone');
+    ok('UN a refused undo says "<id> changed since; not undone"', stateOf(c2) === 'open' && (await flash()) === c2 + ' changed since; not undone', { state: stateOf(c2), flash: await flash() });
+    await Z();
+    await sawFlash('Undid Start on ' + c1);
+    ok('UN after a refusal the next ⌘Z goes on to the action before', stateOf(c1) === 'open', stateOf(c1));
+
+    // The inverses.
+    const w1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Undo: waiting, not mine', why: 'undo check', urgency: { level: 'today' }, state: 'waiting', waitingOn: 'someone' })).item.id;
+    await openWaiting(w1);
+    await waitFor('card ' + w1, async () => (await card()) === w1);
+    await press('drop');
+    await becomes(w1, 'dropped');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid Not mine on ' + w1 + ': reopened (was waiting)');
+    ok('UN Not mine on a waiting item: reopened only, "reopened (was waiting)"', stateOf(w1) === 'open' && sent().slice(n0).map((r) => r.body.type).join() === 'reopen', sent().slice(n0).map((r) => r.body.type));
+    await SZ();
+    await sawFlash('Redid Not mine on ' + w1);
+    ok('UN ⇧⌘Z after a partial undo does the action again on the item as it is now', (await becomes(w1, 'dropped')) && evs(w1, 'drop').length === 2 && (await flash()) === 'Redid Not mine on ' + w1, { state: stateOf(w1), flash: await flash() });
+
+    const d1 = unAdd('Undo: done while doing');
+    await unOpen(d1);
+    await press('start');
+    await becomes(d1, 'doing');
+    await press('done');
+    await becomes(d1, 'done');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid Done on ' + d1);
+    await becomes(d1, 'doing');
+    ok('UN Done on a doing item: reopened, then started; only the reopen names the Done', stateOf(d1) === 'doing' && sent().slice(n0).map((r) => r.body.type + ':' + ('undoes' in r.body.payload)).join() === 'reopen:true,start:false', sent().slice(n0).map((r) => r.body));
+
+    const q1 = run(['item', 'add'], JSON.stringify({ kind: 'question', title: 'Undo: a decided question', why: 'undo check', urgency: { level: 'today' }, ask: 'Which one?', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] })).item.id;
+    unAdd('Undo: below the question');
+    await unOpen(q1);
+    const q1Rank = unRank(q1);
+    await typeInto('#card .card-composer textarea', 'Take B, it is cheaper');
+    await press('decide');
+    await becomes(q1, 'decided');
+    await Z();
+    await sawFlash('Reopened ' + q1 + '. Your decision had already been sent.');
+    await waitFor(q1 + ' back', async () => stateOf(q1) === 'open' && unRank(q1) === q1Rank);
+    ok('UN Decide: reopened at its old place, "Reopened <id>. Your decision had already been sent.", the box empty', stateOf(q1) === 'open' && unRank(q1) === q1Rank && (await card()) === q1 && (await js(`document.querySelector('#card .card-composer textarea').value`)) === '', { state: stateOf(q1), rank: [unRank(q1), q1Rank] });
+    await SZ();
+    await sawFlash('Redid Decide on ' + q1);
+    await becomes(q1, 'decided');
+    const q1Dec = evs(q1, 'decide');
+    ok('UN ⇧⌘Z decides again with the original words', q1Dec.length === 2 && q1Dec[1].payload.text === 'Take B, it is cheaper', q1Dec.map((e) => e.payload));
+
+    const l1 = unAdd('Undo: later');
+    await unOpen(l1);
+    await press('later');
+    await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
+    await click('#card .later-choices [data-action=later]');
+    await becomes(l1, 'deferred');
+    await Z();
+    await sawFlash('Undid Later on ' + l1);
+    ok('UN Later: put back', await becomes(l1, 'open'), stateOf(l1));
+
+    const p1 = unAdd('Undo: put back from doing');
+    await unOpen(p1);
+    await press('start');
+    await becomes(p1, 'doing');
+    await press('putback');
+    await becomes(p1, 'open');
+    await Z();
+    await sawFlash('Undid Put back on ' + p1);
+    ok('UN Put back from doing: started again', await becomes(p1, 'doing'), stateOf(p1));
+
+    const p2 = unAdd('Undo: put back from later');
+    await unOpen(p2);
+    await press('later');
+    await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
+    await click('#card .later-choices [data-action=later]');
+    await becomes(p2, 'deferred');
+    const p2Until = it(p2).deferUntil;
+    await waitFor('later row ' + p2, async () => js(`(() => { const r = [...document.querySelectorAll('.row.is-later')].find((x) => x.querySelector('.row-id') && x.querySelector('.row-id').innerText === ${JSON.stringify(p2)}); if (r) r.click(); return !!r; })()`));
+    await waitFor('card ' + p2, async () => (await card()) === p2);
+    await press('putback');
+    await becomes(p2, 'open');
+    await Z();
+    await sawFlash('Undid Put back on ' + p2);
+    await becomes(p2, 'deferred');
+    ok('UN Put back from Later: deferred again with the same time', stateOf(p2) === 'deferred' && it(p2).deferUntil === p2Until, { state: stateOf(p2), until: [it(p2).deferUntil, p2Until] });
+
+    // A move (Alt+↑) and a level change (the card's menu): back where they were; the level is
+    // sent only when it changed. ⇧⌘Z: to the place the move went, with its level.
+    const m1 = unAdd('Undo: above the moved one');
+    const m2 = unAdd('Undo: moved up one');
+    await unOpen(m2);
+    const m2Rank = unRank(m2);
+    await key('ArrowUp', 1, up);
+    await waitFor(m2 + ' up', async () => unRank(m2) === m2Rank - 1);
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid the move of ' + m2);
+    await waitFor(m2 + ' back', async () => unRank(m2) === m2Rank);
+    const mStep = sent().slice(n0).map((r) => r.body);
+    ok('UN a move: back to its old place, one rank naming it, no level sent', unRank(m2) === m2Rank && unRank(m1) === m2Rank - 1 && mStep.length === 1 && mStep[0].type === 'rank' && mStep[0].payload.position === m2Rank && !('level' in mStep[0].payload) && !!mStep[0].payload.undoes, mStep);
+    await SZ();
+    await sawFlash('Redid the move of ' + m2);
+    ok('UN ⇧⌘Z moves it again to where the move went', (await waitFor(m2 + ' up again', async () => unRank(m2) === m2Rank - 1)) && evs(m2, 'rank').length === 3 && (await flash()) === 'Redid the move of ' + m2, { rank: unRank(m2), flash: await flash() });
+    const v1 = unAdd('Undo: a level change');
+    await unOpen(v1);
+    const v1Rank = unRank(v1);
+    await click('#card [data-action=level]');
+    await waitFor('level menu', async () => js(`!!document.querySelector('#card .level-menu [data-level=now]')`));
+    await click('#card .level-menu [data-level=now]');
+    await waitFor(v1 + ' now', async () => it(v1).urgency.level === 'now');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid the level change on ' + v1);
+    await waitFor(v1 + ' today', async () => it(v1).urgency.level === 'today' && unRank(v1) === v1Rank);
+    const vStep = sent().slice(n0).map((r) => r.body);
+    ok('UN a level change: back to its old level and place, the level sent', it(v1).urgency.level === 'today' && unRank(v1) === v1Rank && vStep.length === 1 && vStep[0].payload.level === 'today' && vStep[0].payload.position === v1Rank, vStep);
+    await SZ();
+    await sawFlash('Redid the level change on ' + v1);
+    ok('UN ⇧⌘Z sets the level again', (await waitFor(v1 + ' now again', async () => it(v1).urgency.level === 'now')) && evs(v1, 'rank').length === 3 && (await flash()) === 'Redid the level change on ' + v1, { level: it(v1).urgency, flash: await flash() });
+
+    // A follow-up step the hub refuses: the note says where the item ended up.
+    const f1 = unAdd('Undo: the start is refused');
+    await unOpen(f1);
+    await press('start');
+    await becomes(f1, 'doing');
+    await press('done');
+    await becomes(f1, 'done');
+    fakeEvents = { status: 409, body: { refused: true, reason: 'test refusal' }, when: (b) => b && b.type === 'start' };
+    await Z();
+    await sawFlash('Undid Done on ' + f1 + ', but it is in Up next, not back in Doing');
+    fakeEvents = null;
+    ok('UN a refused follow-up: the note says where the item ended up', stateOf(f1) === 'open', stateOf(f1));
+
+    // Redo: several undos are redone in reverse order; a new action ends them; a refusal is
+    // named and dropped; nothing to redo, nothing happens.
+    const g1 = unAdd('Undo: first of two');
+    const g2 = unAdd('Undo: second of two');
+    await unOpen(g1);
+    await press('start');
+    await becomes(g1, 'doing');
+    await unOpen(g2);
+    await press('start');
+    await becomes(g2, 'doing');
+    await Z();
+    await sawFlash('Undid Start on ' + g2);
+    await Z();
+    await sawFlash('Undid Start on ' + g1);
+    await SZ();
+    await sawFlash('Redid Start on ' + g1);
+    await SZ();
+    await sawFlash('Redid Start on ' + g2);
+    ok('UN two ⌘Z, then two ⇧⌘Z: redone in reverse order', stateOf(g1) === 'doing' && stateOf(g2) === 'doing' && evs(g1, 'start').length === 2 && evs(g2, 'start').length === 2 && (await flash()) === 'Redid Start on ' + g2, { states: [stateOf(g1), stateOf(g2)], flash: await flash() });
+    await Z();
+    await sawFlash('Undid Start on ' + g2);
+    await unOpen(g1);
+    await press('putback');
+    await becomes(g1, 'open');
+    n0 = sent().length;
+    const fl0 = await flash();
+    await SZ();
+    ok('UN a new action ends the redos: ⇧⌘Z then does nothing', (await still(n0)) && stateOf(g2) === 'open' && (await flash()) === fl0, { sent: sent().length - n0, flash: await flash() });
+    const h1 = unAdd('Undo: closed by the agent before the redo');
+    await unOpen(h1);
+    await press('done');
+    await becomes(h1, 'done');
+    await Z();
+    await sawFlash('Undid Done on ' + h1);
+    await becomes(h1, 'open');
+    run(['item', 'close', h1], JSON.stringify({ state: 'withdrawn', receipt: 'not needed' }));
+    await waitFor(h1 + ' withdrawn on the page', async () => !(await js(`!!document.querySelector('#upnext li[data-item="${h1}"]')`)));
+    await SZ();
+    await waitFor('not redone', async () => /^Not redone: /.test(await flash()));
+    n0 = sent().length;
+    const fl1 = await flash();
+    await SZ();
+    ok('UN a redo the hub refuses says so, and is dropped', /^Not redone: /.test(fl1) && stateOf(h1) === 'withdrawn' && (await still(n0)) && (await flash()) === fl1, { flash: fl1, state: stateOf(h1) });
+
+    // Not on the phone layout: the keys there are the system's.
+    const k1 = unAdd('Undo: not on the phone');
+    await unOpen(k1);
+    await press('done');
+    await becomes(k1, 'done');
+    await send('Emulation.setDeviceMetricsOverride', { width: 380, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+    n0 = sent().length;
+    await Z();
+    ok('UN on the phone layout ⌘Z undoes nothing', (await still(n0)) && stateOf(k1) === 'done', stateOf(k1));
+    await send('Emulation.clearDeviceMetricsOverride');
+    await sleep(300);
+    await Z();
+    await sawFlash('Undid Done on ' + k1);
+    await becomes(k1, 'open');
+
+    // A reload clears both stacks.
+    await unOpen(k1);
+    await press('done');
+    await becomes(k1, 'done');
+    await Z();
+    await sawFlash('Undid Done on ' + k1);
+    await becomes(k1, 'open');
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after the reload', async () => (await connTone()) === 'ok');
+    await sleep(500);
+    n0 = sent().length;
+    await SZ();
+    await Z();
+    ok('UN after a reload, ⇧⌘Z and ⌘Z do nothing', (await still(n0)) && stateOf(k1) === 'open', { sent: sent().length - n0, state: stateOf(k1) });
     await toNext();
   }
 

@@ -1518,6 +1518,15 @@
     const mod = e.metaKey || e.ctrlKey;
     const t = e.target;
     const typing = t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable);
+    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
+    // is (a reply box, search, Add's title): never the browser's text undo. Not on the phone
+    // layout, where the keys stay the system's.
+    if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z') && !narrow()) {
+      e.preventDefault();
+      if (e.shiftKey) undo.redo();
+      else undo.undo();
+      return;
+    }
     if (docView.isOpen() && docKey(e, mod, typing)) return;
     // ⌘J / ⌘K: the next or previous row shown, across the sections. ⌘G: General. ⌘R: reload (the window app
     // has no reload of its own). All work from anywhere, a text box included.
@@ -2201,13 +2210,164 @@
     return !item || view.closed || !CLOSED.includes(item.state) || item.state === undefined;
   }
 
+  // ---------------------------------------------------------------------------------------
+  // ⌘Z and ⇧⌘Z (focus-undo part B; the Mac page and window). A stack, for this window and
+  // until a reload, of every action it sent. ⌘Z takes the newest: an undoable action is undone
+  // (the first step names it in `payload.undoes`, which the hub checks against the item's
+  // state instead of seenVersion), its card opens and a note says what happened; anything
+  // else is a named stop, dropped, so the next ⌘Z goes on to the one before. Never skipped
+  // silently. ⇧⌘Z sends again, as a new ordinary action, what the last ⌘Z undid.
+  const undo = {
+    done: [], // {type, itemId, eventId, payload (as sent), event (as saved), was}
+    redone: [], // the entries the ⌘Z presses undid, newest last
+    running: false,
+    STOPS: {
+      message: 'A sent message can\'t be undone',
+      add: 'Add can\'t be undone',
+      reopen: 'Reopen can\'t be undone',
+      bring: 'Bring to queue can\'t be undone',
+    },
+    snapshot(x) {
+      return { state: x.state, rank: x.rank, level: x.urgency ? x.urgency.level : null, until: x.deferUntil || null };
+    },
+    record(type, body, event, was) {
+      undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
+    },
+    // The action's name in a note: "Done", or "the move of" / "the level change on" for a move.
+    what(e, verb) {
+      if (e.type !== 'rank') return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
+      const level = e.event && e.event.payload && e.event.payload.levelFrom;
+      return verb + (level ? ' the level change on ' : ' the move of ') + e.itemId;
+    },
+    show(id, text, tone) {
+      if (id && findItem(id)) {
+        app.screen = 'next';
+        openCard(id, !visible().some((x) => x.id === id));
+      }
+      app.flash = { text: text, tone: tone };
+      render();
+    },
+    async undo() {
+      if (app.busy || undo.running) return;
+      const e = undo.done.pop();
+      if (!e) return;
+      if (undo.STOPS[e.type]) {
+        undo.show(null, undo.STOPS[e.type], 'warn');
+        return;
+      }
+      undo.running = true;
+      try {
+        const r = await undo.back(e);
+        if (r.undone) undo.redone.push(e);
+        undo.show(e.itemId, r.note, r.tone);
+      } finally {
+        undo.running = false;
+      }
+    },
+    // One step of an undo or a redo: `act` with its answer kept.
+    async step(type, it, payload, opts) {
+      const result = {};
+      const ok = await act(type, it, payload, Object.assign({ result: result }, opts));
+      return { ok: ok, status: result.status, body: result.body || {} };
+    },
+    // Undoes `e`. {undone, note, tone}.
+    async back(e) {
+      const id = e.itemId;
+      const it = findItem(id) || { id: id, contentRev: 1 };
+      const was = e.was || {};
+      const first = { undoes: e.eventId };
+      const quiet = { undoing: true, seenVersion: it.contentRev || 1 };
+      let r;
+      if (e.type === 'rank') {
+        const p = (e.event && e.event.payload) || {};
+        if (findItem(id) && findItem(id).rank === p.from && (!p.levelFrom || findItem(id).urgency.level === p.levelFrom)) {
+          return { undone: true, note: undo.what(e, 'Undid'), tone: 'ok' };
+        }
+        const result = {};
+        const ok = await moveTo(it, p.from, p.levelFrom || null, Object.assign({ extra: first, result: result }, quiet));
+        // Nothing sent: already where it was (inside its level), so nothing to move.
+        if (!ok && result.status === undefined) {
+          const now = findItem(id);
+          if (now && canMove(now)) return { undone: true, note: undo.what(e, 'Undid'), tone: 'ok' };
+          return { undone: false, note: id + ' changed since; not undone', tone: 'error' };
+        }
+        r = { ok: ok, status: result.status, body: result.body || {} };
+      } else if (['done', 'drop', 'decide'].includes(e.type)) {
+        r = await undo.step('reopen', it, first, quiet);
+      } else if (e.type === 'later' || e.type === 'start') {
+        r = await undo.step('putback', it, first, quiet);
+      } else if (e.type === 'putback') {
+        r = was.state === 'deferred' && was.until ? await undo.step('later', it, Object.assign({ until: was.until }, first), quiet) : await undo.step('start', it, first, quiet);
+      } else {
+        return { undone: false, note: 'Nothing to undo', tone: 'warn' };
+      }
+      if (!r.ok) {
+        const note = r.status === 409 && r.body.changed ? id + ' changed since; not undone' : 'Not undone: ' + (r.body.reason || r.body.error || 'the hub did not answer');
+        return { undone: false, note: note, tone: 'error' };
+      }
+      const decided = e.type === 'decide';
+      const lead = decided ? 'Reopened ' + id : undo.what(e, 'Undid');
+      const tail = decided ? '. Your decision had already been sent.' : '';
+      // Done or Not mine on an item that was waiting or deferred: back to the queue only.
+      if (!decided && (was.state === 'waiting' || was.state === 'deferred') && ['done', 'drop'].includes(e.type)) {
+        return { undone: true, note: lead + ': reopened (was ' + (was.state === 'waiting' ? 'waiting' : 'later') + ')', tone: 'ok' };
+      }
+      if (['done', 'drop'].includes(e.type) && was.state === 'doing') {
+        const s = await undo.step('start', findItem(id) || it, {}, { undoing: true });
+        if (!s.ok) return { undone: true, note: lead + ', but it is in Up next, not back in Doing', tone: 'warn' };
+        return { undone: true, note: lead, tone: 'ok' };
+      }
+      if (['done', 'drop', 'decide'].includes(e.type) && was.rank) {
+        const now = findItem(id);
+        if (now && (now.rank !== was.rank || (was.level && now.urgency.level !== was.level))) {
+          const ok = await moveTo(now, was.rank, was.level, { undoing: true });
+          const after = findItem(id);
+          if (!ok && after && after.rank !== was.rank) {
+            const where = 'at the top of ' + LEVEL_NAME[after.urgency.level] + ', not back in its place';
+            return { undone: true, note: (decided ? lead + ' ' + where + tail : lead + ', but it is ' + where), tone: 'warn' };
+          }
+        }
+      }
+      return { undone: true, note: lead + tail, tone: 'ok' };
+    },
+    // ⇧⌘Z: the last undone action again, as a new ordinary action on the item as it is now.
+    async redo() {
+      if (app.busy || undo.running) return;
+      const e = undo.redone.pop();
+      if (!e) return;
+      undo.running = true;
+      try {
+        const it = findItem(e.itemId);
+        let r;
+        if (!it) {
+          r = { ok: false, body: { reason: e.itemId + ' is not on the page' } };
+        } else if (e.type === 'rank') {
+          const p = (e.event && e.event.payload) || {};
+          const result = {};
+          const ok = await moveTo(it, e.payload.position != null ? p.to : null, e.payload.level || null, { redo: true, result: result, seenVersion: it.contentRev });
+          r = { ok: ok, status: result.status, body: result.body || { reason: 'it is there already' } };
+        } else {
+          const payload = Object.assign({}, e.payload);
+          r = await undo.step(e.type, it, payload, { redo: true, seenVersion: it.contentRev });
+        }
+        if (r.ok) undo.show(e.itemId, undo.what(e, 'Redid'), 'ok');
+        else undo.show(e.itemId, 'Not redone: ' + (r.body.reason || r.body.error || 'the hub did not answer'), 'error');
+      } finally {
+        undo.running = false;
+      }
+    },
+  };
+
   async function actSend(type, it, payload, opts, view) {
     // Text left in the item's reply box goes first, as a Reply, so a note typed before Done
     // (or Later, Not mine, Start, Put back, Reopen) is never left behind. If it is not saved,
     // the action is not sent either: both stay as they are.
     // A move leaves the draft where it is: it changes only the item's place.
-    if (STATE_ACTIONS.includes(type) && type !== 'rank' && it && !opts.body && !(await replyFirst(it))) return false;
+    // An undo or redo leaves the box as it is (focus-undo part B).
+    if (STATE_ACTIONS.includes(type) && type !== 'rank' && it && !opts.body && !opts.undoing && !opts.redo && !(await replyFirst(it))) return false;
     const before = visible();
+    // The item as the page had it, for ⌘Z: where it was and in what state.
+    const was = it ? undo.snapshot(findItem(it.id) || it) : null;
     let body = opts.body;
     if (!body) {
       body = { id: newEventId(), type: type, payload: payload || {} };
@@ -2215,6 +2375,8 @@
       // Decide binds to the question as the user read it; a state action to the item as shown.
       if (type === 'decide') body.seenVersion = seenRev(it);
       else if (STATE_ACTIONS.includes(type)) body.seenVersion = it.contentRev;
+      // A redo takes the contentRev the page has now; an undo is checked by its state.
+      if (opts.seenVersion != null) body.seenVersion = opts.seenVersion;
     }
     const keep = 'pending:' + body.id;
     store(keep, JSON.stringify({ body: body, draft: opts.draft || null, sent: opts.sent || null }));
@@ -2259,8 +2421,18 @@
       return false;
     }
     store(keep, '');
+    if (opts.result) {
+      opts.result.status = res.status;
+      opts.result.body = res.body;
+    }
     if (res.status === 200) {
       const item = res.body.item;
+      // ⌘Z keeps each action this window sent (not a resend after a reload, nor an undo's own
+      // steps); any new one but a redo ends what ⇧⌘Z could redo.
+      if (!opts.body && !opts.undoing) {
+        undo.record(type, body, res.body.event, was);
+        if (!opts.redo) undo.redone = [];
+      }
       if (opts.draft) {
         clearSent(opts.draft, opts.sent, (body.payload && body.payload.images) || []);
         threads.load(opts.draft);
@@ -2412,7 +2584,7 @@
   // Moves `it` to `position` (and `level`, for a drop under another header or the level menu)
   // at once, as the hub will (ranks stay 1..n), then sends the move. The card on screen stays
   // the one it was. Not saved: the old order and level come back.
-  async function moveTo(it, position, level) {
+  async function moveTo(it, position, level, opts) {
     const s = app.state;
     // The state may have been replaced since the row was drawn: move the item as it is now.
     it = it && findItem(it.id);
@@ -2429,10 +2601,10 @@
     // A state pushed while the move is on its way (saved before it) would show the old order:
     // the move is laid over each one until the hub answers.
     app.moving = { id: it.id, position: position, level: to };
-    const payload = {};
+    const payload = Object.assign({}, (opts && opts.extra) || {});
     if (position != null) payload.position = position;
     if (to) payload.level = to;
-    const ok = await act('rank', it, payload);
+    const ok = await act('rank', it, payload, opts);
     app.moving = null;
     if (!ok) {
       const now = app.state;

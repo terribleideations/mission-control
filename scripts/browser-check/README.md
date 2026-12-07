@@ -102,6 +102,16 @@ The numbers are Codex review 3 findings.
   - A pushed update (a new item) leaves the cursor in search, and in Add (opened with the + button). The Add case is a regression guard: it passes without the change too.
   - With Later's choices open the Later button does not keep the focus; after a clicked choice the next card's box has it, and Space then presses nothing. The Later button and Space cases are regression guards: they pass without the change too.
   - A closed card opened with the pointer from Recently closed leaves nothing focused, not even the row.
+- **UN, ⌘Z undo and ⇧⌘Z redo** (focus-undo part B; real key presses, the hub's events and items say what happened):
+  - Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"; only the reopen names the Done (`undoes`), and the rank back sends no level.
+  - ⇧⌘Z does the Done again as a new event ("Redid Done on <id>"), and ⌘Z undoes the redone one.
+  - ⌘Z with words typed in a reply box, in search, or in Add's title undoes the last action and leaves the words.
+  - A sent message, Add, Reopen and Bring to queue are named stops that send nothing; after the message, the next ⌘Z undoes the Start before it.
+  - The agent reopened the item since: "<id> changed since; not undone", and the next ⌘Z goes on to the action before.
+  - The inverses: Not mine on a waiting item (reopen only, "reopened (was waiting)"), Done on a doing item (reopen, then start), Decide ("Reopened <id>. Your decision had already been sent.", back in place, the box empty), Later, Put back from doing and from Later (the same time), a move (one rank back, no level), a level change (back with its level).
+  - A refused follow-up (the start, faked as a 409): "…, but it is in Up next, not back in Doing".
+  - Redo: after a partial undo, of a Decide (the same words), of a move (to where it went) and of a level change; two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
+  - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
 - **P, chat panes and paged history** (120 general messages, seeded with `sqlite3`, then a reload):
   - With General open, the page is no taller than the window.
   - The general pane opens at the newest message with one page (50) loaded.

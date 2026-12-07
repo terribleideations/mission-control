@@ -425,7 +425,8 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
     /// message `{text}`, later `{until}`, decide `{optionId}` or `{text}`, add `{title, note?}`,
-    /// otherwise `{}`.
+    /// rank as `move_in_queue` saves it, otherwise `{}`. A reopen, putback, start, later or rank
+    /// that undoes a user action (⌘Z) also carries `undoes`, that action's event id.
     #[serde(default = "empty_object")]
     pub payload: Value,
     pub status: EventStatus,
@@ -515,10 +516,13 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
         v.as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
     });
+    // ⌘Z (focus-undo part B): the event a reopen, putback, start, later or rank undoes.
+    let undoes_ok = obj.get("undoes").is_none_or(Value::is_string);
     let ok = match t {
         EventType::Message => is_str("text") && only(&["text", "images"]) && images_ok,
         EventType::Later => {
-            only(&["until"])
+            only(&["until", "undoes"])
+                && undoes_ok
                 && obj
                     .get("until")
                     .and_then(Value::as_str)
@@ -547,19 +551,24 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                     "position",
                     "level",
                     "levelFrom",
+                    "levelTo",
                     "from",
                     "to",
                     "above",
                     "below",
+                    "undoes",
                 ])
+                && undoes_ok
                 && obj.get("position").is_none_or(|_| pos("position"))
                 && level("level")
                 && level("levelFrom")
+                && level("levelTo")
                 && obj.get("from").is_none_or(|_| pos("from"))
                 && obj.get("to").is_none_or(|_| pos("to"))
                 && id_or_null("above")
                 && id_or_null("below")
         }
+        EventType::Start | EventType::Putback | EventType::Reopen => only(&["undoes"]) && undoes_ok,
         _ => obj.is_empty(),
     };
     (!ok).then(|| format!("payload does not fit type {t}"))
