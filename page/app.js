@@ -992,7 +992,7 @@
     badge.hidden = !n;
     badge.title = n ? 'New from ' + AGENT : '';
     const last = app.state && app.state.general;
-    const preview = last ? (last.from === 'user' ? 'You: ' : '') + last.text.replace(/\s+/g, ' ').trim() : 'No messages yet.';
+    const preview = last ? (last.from === 'user' ? 'You: ' : '') + messagePreview(last.text) : 'No messages yet.';
     byId('general-preview').textContent = preview;
     byId('general-row').setAttribute(
       'aria-label',
@@ -1685,7 +1685,7 @@
           ? el('span', { cls: 'delivery delivery-' + m.delivery, text: DELIVERY[m.delivery] || m.delivery })
           : null,
       ]),
-      m.text ? el('p', { cls: 'msg-text' }, linkedText(m.text)) : null,
+      m.text ? el('div', { cls: 'msg-text' }, messageBody(m.text)) : null,
       messagePictures(m),
       mine && m.delivery === 'unknown'
         ? el('p', { cls: 'unknown' }, [
@@ -3187,12 +3187,110 @@
     return out;
   }
 
-  // docs::ALLOWED_TAGS, less a and img (their own rules below): no attributes but ol's start.
+  // Code in a message (code blocks): the stored text is untouched; only the page reads it.
+  // - A line of ``` (up to 3 spaces before it, optionally a language after it, no other
+  //   backtick on the line) opens a code block; a line of ``` alone closes it. With no
+  //   closing line the block runs to the end of the message.
+  // - A language hljs knows (hljs.getLanguage, lower-cased, so its aliases work) is
+  //   highlighted; none, or one it doesn't know, is plain monospace. Never auto-detected.
+  // - Outside blocks, a pair of single backticks on one line is inline code, not highlighted.
+  //   A lone backtick stays as typed.
+  // - Nothing inside code is a link; the rest is linkedText. Built with DOM calls and text
+  //   nodes; the one HTML string the page sets is hljs's own output, on the <code>, from text given here.
+  const FENCE_OPEN = /^ {0,3}```([^`]*)$/;
+  const FENCE_CLOSE = /^ {0,3}```\s*$/;
+  function messageParts(text) {
+    const s = typeof text === 'string' ? text : '';
+    const parts = [];
+    let words = [];
+    let code = null;
+    const flush = () => {
+      if (words.length) parts.push({ code: false, text: words.join('\n') });
+      words = [];
+    };
+    for (const line of s.split('\n')) {
+      if (code) {
+        if (FENCE_CLOSE.test(line)) {
+          parts.push(code);
+          code = null;
+        } else code.lines.push(line);
+        continue;
+      }
+      const m = FENCE_OPEN.exec(line);
+      if (m) {
+        flush();
+        code = { code: true, lang: (m[1].trim().split(/\s+/)[0] || '').toLowerCase(), lines: [] };
+      } else words.push(line);
+    }
+    if (code) parts.push(code);
+    flush();
+    return parts;
+  }
+  // The language's name as hljs knows it, or null.
+  function codeLanguage(lang) {
+    const name = typeof lang === 'string' ? lang.toLowerCase() : '';
+    return name && window.hljs && window.hljs.getLanguage(name) ? name : null;
+  }
+  // `code`'s text, highlighted as `lang` when hljs knows it, else as plain text.
+  function fillCode(code, text, lang) {
+    const name = codeLanguage(lang);
+    if (name) {
+      try {
+        code.innerHTML = window.hljs.highlight(text, { language: name, ignoreIllegals: true }).value;
+        return;
+      } catch (e) {
+        // Plain text below.
+      }
+    }
+    code.textContent = text;
+  }
+  function codeBlockEl(text, lang) {
+    const code = document.createElement('code');
+    fillCode(code, text, lang);
+    return el('pre', { cls: 'code-block' }, [code]);
+  }
+  // Text outside blocks: inline code between a pair of single backticks on one line, links in
+  // the rest.
+  const INLINE_CODE = /(^|[^`])`([^`\n]+)`(?!`)/g;
+  function inlineParts(text) {
+    const out = [];
+    let at = 0;
+    let m;
+    INLINE_CODE.lastIndex = 0;
+    while ((m = INLINE_CODE.exec(text))) {
+      const start = m.index + m[1].length;
+      if (start > at) out.push(...linkedText(text.slice(at, start)));
+      out.push(el('code', { cls: 'inline-code', text: m[2] }));
+      at = start + m[2].length + 2;
+      INLINE_CODE.lastIndex = at;
+    }
+    if (at < text.length) out.push(...linkedText(text.slice(at)));
+    return out;
+  }
+  function messageBody(text) {
+    return messageParts(text).map((p) => (p.code ? codeBlockEl(p.lines.join('\n'), p.lang) : el('span', { cls: 'msg-words' }, inlineParts(p.text))));
+  }
+  // A message on one line, for a row: its words, never a fence line; a message that is only
+  // code shows its code's first non-empty line.
+  function messagePreview(text) {
+    const parts = messageParts(text);
+    const words = parts.filter((p) => !p.code).map((p) => p.text).join(' ').replace(/\s+/g, ' ').trim();
+    if (words) return words;
+    for (const p of parts) {
+      const first = p.code ? p.lines.find((l) => l.trim()) : null;
+      if (first) return first.trim();
+    }
+    return '';
+  }
+
+  // docs::ALLOWED_TAGS, less a and img (their own rules below): no attributes but ol's start
+  // and code's language class (docs::code_language's pattern).
   const DOC_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'em', 'strong', 'del', 'hr', 'br']);
   const DOC_IMG = /^\/docs\/([^/]+)\/img\/([0-9a-f]{16}-\d{1,6}\.(?:png|jpg|jpeg|gif|webp))$/;
   const DOC_IMG_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
   const DOC_IMG_MAX = 5 * 1024 * 1024;
   const DOC_DEPTH_MAX = 64;
+  const DOC_CODE_CLASS = /^language-([a-z0-9_+#-]{1,32})$/;
 
   // The hub's HTML, parsed inert (DOMParser runs nothing and loads nothing) and copied node by
   // node: allowed tags as new elements, text as text, anything else as its text only.
@@ -3221,7 +3319,12 @@
         const node = document.createElement(tag);
         const start = tag === 'ol' ? n.getAttribute('start') : null;
         if (start && /^\d{1,9}$/.test(start)) node.setAttribute('start', start);
-        copyDocNodes(n, node, name, depth + 1);
+        // A fenced block's code: its one language class, highlighted if hljs knows it.
+        const lang = tag === 'code' && n.parentNode && n.parentNode.nodeName === 'PRE' ? DOC_CODE_CLASS.exec(n.getAttribute('class') || '') : null;
+        if (lang) {
+          node.className = 'language-' + lang[1];
+          fillCode(node, n.textContent, lang[1]);
+        } else copyDocNodes(n, node, name, depth + 1);
         to.appendChild(node);
       } else {
         copyDocNodes(n, to, name, depth + 1);

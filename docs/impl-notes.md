@@ -16,6 +16,8 @@ Allowed: tokio, axum, serde, serde_json, rusqlite (feature `bundled`), regex, cl
 
 `hyper` (features `client`, `http1`), `hyper-util` (feature `tokio`) and `http-body-util` (step 5): the adapter's HTTP client to the hub, one hyper client connection per request over tokio's `UnixStream`. All three were already in the tree through axum. tokio gains the features `process` (the agent status command) and `io-std` (the adapter's stdio).
 
+Vendored (code blocks): highlight.js 11.12.0, the official "common" build (`highlight.min.js` from the npm package `@highlightjs/cdn-assets` 11.12.0, registry integrity checked), unmodified in `page/vendor/highlight-11.12.0/` with its LICENSE (BSD-3-Clause). SHA-256 `8ab71eb09c51f501e5e25157d9cff100e46cc29bcbfc744d0b746d451fca7f53`; `hub::page` tests it. To update: fetch the newest release the same way, replace the folder, and change the path in `hub::page::HL_JS`, the hash here and in the test.
+
 ## State folder
 
 - The state folder is the settings' `state_dir` (`MC_STATE_DIR` over the file). Default since the second copy: `~/.local/share/mission-control`; the work Mac's settings file names its live store. Before, the default was the live store's path.
@@ -934,3 +936,20 @@ Part C of focus-undo, signed off by the design session. Decide no longer needs t
 ## 24-hour clock times
 
 Signed off by the design session. `when()` in app.js, the only place the page formats a clock time (thread messages, Later, Deadline, Check, waiting since, shared docs and pictures, the verified tooltip), passes `hourCycle: 'h23'`, so every time shows as 24-hour (14:05, 00:07) whatever the locale. No setting. The Later choices' labels were already "09:00"; the hub and the Mac app format no clock times. Browser check TF: in an en-US locale and New York's time zone, a deadline at 14:05 and one at 00:07.
+
+## Code blocks
+
+Signed off by the design session and approved. Messages are page only: the stored text, the events and what the agent is sent are unchanged.
+
+- **Messages** (`messageParts`, `messageBody` in app.js), in an item's thread and General, the user's and the agent's alike:
+  - A line of ``` (up to three spaces before it; a language after it; no other backtick on the line) opens a code block, and a line of ``` alone closes it. With no closing line the block runs to the end of the message. The fence lines are not shown.
+  - A language is the info's first word, lower-cased, looked up with `hljs.getLanguage`, so hljs's aliases work (ts, js, sh, yml, py). Known: highlighted with `hljs.highlight(text, {language, ignoreIllegals: true})`. None or unknown: plain monospace. Never auto-detected.
+  - Outside blocks, a pair of single backticks on one line is inline code (`code.inline-code`), not highlighted; a lone backtick stays as typed. Inside code nothing is a link; the rest is `linkedText` as before. No other markdown.
+  - Everything is built with DOM calls and text nodes. The one `innerHTML` is hljs's output, set on the `<code>`, from text the page passed it (`fillCode`); tests/hub.rs allows exactly that one.
+  - `.msg-text` is now a `div` holding `span.msg-words` and `pre.code-block`.
+  - A row's preview (`messagePreview`, the General row): the words outside blocks, never a fence line; a message that is only code previews as its first non-empty code line.
+- **Docs**: `docs::render_doc` writes `class="language-<name>"` on a fenced block's `<code>` only, the name from `docs::code_language` (the info's first word, lower-cased, 1 to 32 of `[a-z0-9_+#-]`); anything else, an indented block and an HTML block get plain `<pre><code>`. `ALLOWED_TAGS` has `class` on `code`. The page's copier keeps only that class, on a `code` inside a `pre`, with the same pattern, and highlights it when hljs knows the language.
+- **Library**: highlight.js (see Crates, vendored), served as `/hl.js` (`hub::page::HL_JS`, in `PATHS` and the window's `route::FILES`) and loaded by index.html with `defer` before app.js. The CSP is unchanged: hljs writes classes, not styles.
+- **Style** (app.css): one rule for docs and messages. Inline code: the docs' style (sub-surface, ink, 4px radius, 0.9em). Blocks: `white-space: pre`, sideways scroll, never wrapping, on the Mac and the phone. The background is `--code-bg`: `--sub` in docs, `--bg` inside a message bubble, because the agent's bubble is `--sub` itself (raised with the orchestrator). Token colours are our own (`--tok-*`: comment, string, keyword, number, title, diff addition and deletion; no hljs theme), each at least 4.5:1 on both code backgrounds, and none is the red, the amber or the question blue. The page is dark only.
+- **Agent skill**: "Showing things" says code, commands and output go in a fenced block with its language.
+- Tests: tests/docs.rs (the class for a fenced block, aliases kept as written, bad names and HTML blocks plain), hub::page (the vendored file's SHA-256), route.rs (FILES is PATHS), tests/hub.rs (the one innerHTML). Browser check CB, including each token colour on both `--sub` and `--bg`, and code's background differing from the bubble's in both bubbles under two accents. No token style depends on the `hljs` class: the page never adds it, and the rules use only the `hljs-*` span classes.

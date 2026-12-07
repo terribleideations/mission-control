@@ -9,6 +9,7 @@ const FILES: &[&str] = &[
     "/",
     "/app.js",
     "/app.css",
+    "/hl.js",
     "/theme.css",
     "/manifest.webmanifest",
     // The avatar (also the favicon), the empty-screen picture and the manifest's icons.

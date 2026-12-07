@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 pub const INDEX_HTML: &str = include_str!("../../page/index.html");
 pub const APP_JS: &str = include_str!("../../page/app.js");
 pub const APP_CSS: &str = include_str!("../../page/app.css");
+/// highlight.js, the official "common" build, vendored unmodified (docs/impl-notes.md, Crates).
+pub const HL_JS: &str = include_str!("../../page/vendor/highlight-11.12.0/highlight.min.js");
 /// What the phone host shows instead of the page when the request is not from the user's own
 /// tailnet login: plain words, no script, no style (the shell's assets are refused too).
 pub const FORBIDDEN_HTML: &str = include_str!("../../page/forbidden.html");
@@ -33,6 +35,8 @@ const MARK_MASKABLE_512: &[u8] = include_bytes!("../../page/img/mark-maskable-51
 pub const PATHS: &[&str] = &[
     "/app.js",
     "/app.css",
+    // highlight.js, for code blocks in messages and docs.
+    "/hl.js",
     "/theme.css",
     "/manifest.webmanifest",
     // The avatar: the face, or the mark in the accent. Also the favicon.
@@ -275,6 +279,10 @@ pub(super) async fn app_js() -> Response {
     page_file("text/javascript; charset=utf-8", "app.js", APP_JS)
 }
 
+pub(super) async fn hl_js() -> Response {
+    asset("text/javascript; charset=utf-8", HL_JS)
+}
+
 pub(super) async fn app_css() -> Response {
     page_file("text/css; charset=utf-8", "app.css", APP_CSS)
 }
@@ -290,6 +298,22 @@ pub(super) fn shell_file(hub: &Hub, path: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vendored highlight.js is the release file as published, byte for byte
+    /// (docs/impl-notes.md, Crates: the version and its SHA-256).
+    #[test]
+    fn the_vendored_highlighter_is_the_published_file() {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(HL_JS.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "8ab71eb09c51f501e5e25157d9cff100e46cc29bcbfc744d0b746d451fca7f53"
+        );
+        assert!(HL_JS.starts_with("/*!\n  Highlight.js v11.12.0 "));
+    }
 
     #[test]
     fn the_shell_fills_in_the_names_escaped() {

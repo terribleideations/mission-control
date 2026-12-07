@@ -30,7 +30,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -74,7 +74,8 @@ pub const ALLOWED_TAGS: &[(&str, &[&str])] = &[
     ("h6", &[]),
     ("blockquote", &[]),
     ("pre", &[]),
-    ("code", &[]),
+    // Only `language-<name>`, on a fenced block's code ([`code_language`]).
+    ("code", &["class"]),
     ("ul", &[]),
     ("ol", &["start"]),
     ("li", &[]),
@@ -990,6 +991,18 @@ pub fn render(text: &str) -> String {
     render_doc(text, "", &BTreeMap::new())
 }
 
+/// A fenced block's language, for the page's highlighting: the info string's first word,
+/// lower-cased, when it is 1 to 32 of `[a-z0-9_+#-]`. Anything else is no language. Written
+/// as is into `class="language-<name>"`, so nothing outside that set ever reaches the HTML.
+pub fn code_language(info: &str) -> Option<String> {
+    let word = info.split_whitespace().next()?.to_lowercase();
+    let ok = (1..=32).contains(&word.len())
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_+#-".contains(&b));
+    ok.then_some(word)
+}
+
 /// [`render`], with the images `images` (from the doc's manifest) has a copy of as
 /// `<img src="/docs/<name>/img/<file>" alt="...">`. Any other image is its alt text.
 pub fn render_doc(text: &str, name: &str, images: &BTreeMap<String, String>) -> String {
@@ -1047,6 +1060,14 @@ pub fn render_doc(text: &str, name: &str, images: &BTreeMap<String, String>) -> 
                     out.push('>');
                 }
                 Tag::BlockQuote(_) => out.push_str("<blockquote>"),
+                Tag::CodeBlock(CodeBlockKind::Fenced(info)) => match code_language(&info) {
+                    Some(lang) => {
+                        out.push_str("<pre><code class=\"language-");
+                        out.push_str(&lang);
+                        out.push_str("\">");
+                    }
+                    None => out.push_str("<pre><code>"),
+                },
                 Tag::CodeBlock(_) | Tag::HtmlBlock => out.push_str("<pre><code>"),
                 Tag::List(Some(start)) if start != 1 => {
                     out.push_str(&format!("<ol start=\"{start}\">"))

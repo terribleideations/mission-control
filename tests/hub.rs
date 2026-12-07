@@ -372,6 +372,7 @@ async fn security_headers_on_every_response_and_no_inline_code() {
         ("shell", hub.get("/", None).await),
         ("js", hub.get("/app.js", None).await),
         ("css", hub.get("/app.css", None).await),
+        ("hl", hub.get("/hl.js", None).await),
         ("state", hub.get("/state", Some(&token)).await),
         ("401", hub.get("/state", None).await),
         (
@@ -428,15 +429,15 @@ async fn security_headers_on_every_response_and_no_inline_code() {
     let on_attr = regex::Regex::new(r"\son[a-z]+\s*=").unwrap();
     assert!(!on_attr.is_match(&html), "inline event handler");
     assert!(!html.contains("javascript:"));
-    // The page never parses hub data as HTML.
+    // The page never parses hub data as HTML. The one innerHTML is highlight.js's own output,
+    // set on a code element from text the page gave it (code blocks).
     let js = &responses[1].1.body;
-    for bad in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-        "eval(",
-    ] {
+    assert_eq!(js.matches("innerHTML").count(), 1, "app.js uses innerHTML");
+    assert!(
+        js.contains("code.innerHTML = window.hljs.highlight(text, { language: name, ignoreIllegals: true }).value;"),
+        "the one innerHTML is not hljs's output"
+    );
+    for bad in ["outerHTML", "insertAdjacentHTML", "document.write", "eval("] {
         assert!(!js.contains(bad), "app.js uses {bad}");
     }
 }
@@ -812,8 +813,10 @@ async fn a_revoke_ends_the_stream_promptly_and_sends_nothing_more() {
     // but before the revoke commits, is rightly sent, and would read as one sent after it.
     st.state_where(Duration::from_secs(5), |v| v["agent"].is_object())
         .await;
-    let t = std::time::Instant::now();
     assert_eq!(mc(&hub.dir, &["auth", "revoke", &sid]).0, 0);
+    // Timed from the revoke's return, when it has committed: launching `mc` itself can take
+    // a few tenths of a second on a busy machine, and that is not the hub's to answer for.
+    let t = std::time::Instant::now();
     // A change right after the revoke must not reach the revoked stream.
     let mut store = hub.store();
     store
