@@ -117,7 +117,7 @@ The numbers are Codex review 3 findings.
 - **CB, code blocks** (16 checks; one item's thread, General, a shared doc):
   - An agent message with fenced blocks: rust is highlighted (keyword, string, number, comment, title); no language and an unknown one (`nosuchlang`) are plain monospace; `TS` is highlighted through hljs's alias lookup; every block keeps `white-space: pre`, scrolls sideways and has its own background, not the bubble's; the fence lines are not shown.
   - Inside code a URL is not a link; outside it still is. A pair of backticks is inline code, not highlighted; a lone backtick stays as typed. An unclosed fence runs to the end of the message.
-  - A script tag and an `onerror` attribute, inside and outside a block, are shown as text and nothing runs.
+  - A script tag and an `onerror` attribute, inside and outside a block, are shown as text and nothing runs. A regression guard: message text was always text, so it passes on the page before code blocks too.
   - The user's own message (typed and sent) and the same text from the agent render the same HTML.
   - The General row's preview: the words of a message with a block ("See this:"); a message that is all code shows its first non-empty line.
   - At 380 px a 300-character code line scrolls inside its block and the page does not scroll sideways.
