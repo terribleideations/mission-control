@@ -40,6 +40,19 @@
   --kind-review-tint: #123a2c;
   --kind-do-tint: #22343a;
   --radius: 10px;
+  /* Code (docs and messages): the block's and inline code's background. A message bubble sets
+     its own, since the agent's bubble is --sub itself. */
+  --code-bg: var(--sub);
+  /* Code tokens (highlight.js classes, our own colours, no hljs theme): each at least 4.5:1
+     on every --code-bg in use (the browser check computes it). None is the urgency red, the
+     amber or the question blue. */
+  --tok-comment: #86a3a3;
+  --tok-string: #a6dba0;
+  --tok-keyword: #c3a6ff;
+  --tok-number: #f0b8e0;
+  --tok-title: #7fd6e8;
+  --tok-addition: #8fe3b0;
+  --tok-deletion: #f5a3a3;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   color: var(--ink);
   background: var(--bg);
@@ -360,6 +373,7 @@ hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .bubble { border-radius: 10px; padding: 6px 10px; min-width: 0; }
 .from-user .bubble { background: var(--accent-tint); }
 .from-agent .bubble { background: var(--sub); }
+.bubble { --code-bg: var(--bg); }
 .msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 0.78rem; flex-wrap: wrap; color: var(--muted); }
 .msg-from { font-weight: 600; color: var(--ink); }
 .msg-text { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
@@ -421,9 +435,19 @@ hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .doc-text h4, .doc-text h5, .doc-text h6 { font-size: 1rem; }
 .doc-text p, .doc-text ul, .doc-text ol, .doc-text blockquote, .doc-text pre, .doc-text table { margin: 0 0 0.9em; }
 .doc-text blockquote { border-left: 3px solid var(--edge); padding-left: 12px; margin-left: 0; }
-.doc-text code { background: var(--sub); color: var(--ink); border-radius: 4px; padding: 1px 4px; font-size: 0.9em; }
-.doc-text pre { background: var(--sub); border-radius: 6px; padding: 10px 12px; overflow-x: auto; overflow-wrap: normal; }
-.doc-text pre code { background: none; padding: 0; white-space: pre; }
+/* Code, one rule for docs and messages: inline code, and a block that scrolls sideways and
+   never wraps. */
+.doc-text code, .inline-code { background: var(--code-bg); color: var(--ink); border-radius: 4px; padding: 1px 4px; font-size: 0.9em; }
+.doc-text pre, .code-block { background: var(--code-bg); border-radius: 6px; padding: 10px 12px; overflow-x: auto; overflow-wrap: normal; }
+.doc-text pre code, .code-block code { background: none; padding: 0; white-space: pre; overflow-wrap: normal; }
+.code-block { display: block; max-width: 100%; box-sizing: border-box; margin: 4px 0; }
+.hljs-comment, .hljs-quote { color: var(--tok-comment); font-style: italic; }
+.hljs-string, .hljs-regexp { color: var(--tok-string); }
+.hljs-keyword, .hljs-built_in, .hljs-literal { color: var(--tok-keyword); }
+.hljs-number { color: var(--tok-number); }
+.hljs-title { color: var(--tok-title); }
+.hljs-addition { color: var(--tok-addition); }
+.hljs-deletion { color: var(--tok-deletion); }
 .doc-text table { border-collapse: collapse; display: block; max-width: 100%; overflow-x: auto; }
 .doc-text th, .doc-text td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
 .doc-text th { color: var(--ink); }

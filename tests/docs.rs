@@ -303,6 +303,16 @@ fn assert_safe(html: &str) {
             .unwrap_or_else(|| panic!("tag <{name}> in {html}"));
         for (k, v) in attrs {
             assert!(allowed.1.contains(&k.as_str()), "<{name} {k}> in {html}");
+            if k == "class" {
+                let lang = v
+                    .strip_prefix("language-")
+                    .unwrap_or_else(|| panic!("class {v}"));
+                assert_eq!(
+                    mc::docs::code_language(lang).as_deref(),
+                    Some(lang),
+                    "{html}"
+                );
+            }
             if k == "href" {
                 let v = v.replace("&amp;", "&");
                 assert!(
@@ -346,7 +356,7 @@ fn raw_html_and_scripts_render_as_text() {
         ),
         (
             "```html\n<script>alert(1)</script>\n```",
-            "<pre><code>&lt;script&gt;",
+            "<pre><code class=\"language-html\">&lt;script&gt;",
         ),
         ("`<script>`", "<code>&lt;script&gt;</code>"),
         (
@@ -453,6 +463,59 @@ fn only_allowed_links_become_anchors() {
 }
 
 #[test]
+fn a_fenced_blocks_language_is_its_codes_class_and_nothing_else_is() {
+    // A fenced block with a language: its name, lower-cased, as the code's one class.
+    for (md, want) in [
+        (
+            "```rust\nfn main() {}\n```",
+            "<pre><code class=\"language-rust\">fn main() {}\n",
+        ),
+        (
+            "```TS extra words\nlet a = 1;\n```",
+            "<pre><code class=\"language-ts\">",
+        ),
+        ("```c++\nint a;\n```", "<pre><code class=\"language-c++\">"),
+        ("```c#\nint a;\n```", "<pre><code class=\"language-c#\">"),
+        (
+            "~~~objective-c_2\nx\n~~~",
+            "<pre><code class=\"language-objective-c_2\">",
+        ),
+    ] {
+        let html = render(md);
+        assert_safe(&html);
+        assert!(html.contains(want), "{md:?} -> {html}");
+    }
+    // No language, or a name outside [a-z0-9_+#-]{1,32}: plain code, no class at all.
+    for md in [
+        "```\nplain\n```",
+        "```\"><script>alert(1)</script>\nx\n```",
+        "```rust\"onmouseover=\"x\nx\n```",
+        "```a.b\nx\n```",
+        "```{rust}\nx\n```",
+        "```l\u{e1}ng extra\nx\n```",
+        "```\u{e9}t\u{e9}\nx\n```",
+        "```aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nx\n```",
+    ] {
+        let html = render(md);
+        assert_safe(&html);
+        assert!(html.starts_with("<pre><code>"), "{md:?} -> {html}");
+        assert!(!html.contains("class"), "{md:?} -> {html}");
+    }
+    assert_eq!(
+        mc::docs::code_language(&"a".repeat(32)),
+        Some("a".repeat(32))
+    );
+    // An indented block and raw HTML stay plain <pre><code>.
+    let html = render("text\n\n    indented code\n");
+    assert!(html.contains("<pre><code>indented code"), "{html}");
+    assert!(!html.contains("class"), "{html}");
+    let html = render("<div class=\"language-rust\">\nx\n</div>\n");
+    assert_safe(&html);
+    assert!(html.starts_with("<pre><code>&lt;div class="), "{html}");
+    assert!(!html.contains("<code class"), "{html}");
+}
+
+#[test]
 fn markdown_renders_with_tables_strikethrough_and_tasks() {
     let md = "# Title\n\n## Sub\n\nSome *em*, **strong**, ~~gone~~ and `code`.  \nNext line.\n\n\
               > quoted\n\n3. three\n4. four\n\n- [ ] open\n- [x] done\n\n\
@@ -473,7 +536,7 @@ fn markdown_renders_with_tables_strikethrough_and_tasks() {
         "<li>[x] done</li>",
         "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>",
         "<hr>",
-        "<pre><code>fn main() {}\n</code></pre>",
+        "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>",
     ] {
         assert!(html.contains(want), "{want} not in {html}");
     }

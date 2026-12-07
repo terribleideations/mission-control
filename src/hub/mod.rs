@@ -604,9 +604,10 @@ fn shell_routes(r: Router<Arc<Hub>>) -> Router<Arc<Hub>> {
     let mut r = r
         .route("/", get(page::index))
         .route("/app.js", get(page::app_js))
-        .route("/app.css", get(page::app_css));
+        .route("/app.css", get(page::app_css))
+        .route("/hl.js", get(page::hl_js));
     for path in page::PATHS {
-        if matches!(*path, "/app.js" | "/app.css") {
+        if matches!(*path, "/app.js" | "/app.css" | "/hl.js") {
             continue;
         }
         r = r.route(

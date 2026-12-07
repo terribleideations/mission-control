@@ -1390,6 +1390,168 @@ try {
     await toNext();
   }
 
+  // --- CB: code blocks and inline code in messages and docs (highlight.js, served as /hl.js).
+  // Messages are read by the page only: fences, a language, inline code, no links inside code,
+  // nothing run from the text; docs carry the hub's language class. ---
+  {
+    const F = '```';
+    const cbItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Code in the thread', why: 'code blocks', urgency: { level: 'today' }, position: 1 })).item.id;
+    const fenced = [
+      'Before the code, see https://github.com/acme/out for more.',
+      F + 'rust',
+      '// a comment',
+      'fn main() { let n = 42; let s = "https://github.com/acme/in"; }',
+      F,
+      F,
+      'no language https://github.com/acme/plain',
+      F,
+      F + 'nosuchlang',
+      'let a = 1;',
+      F,
+      F + 'TS',
+      'const n: number = 1;',
+      F,
+      F + 'diff',
+      '+added line',
+      '-removed line',
+      F,
+      'Run `cargo test` first, and a lone ` backtick stays.',
+    ].join('\n');
+    run(['say'], JSON.stringify({ itemId: cbItem, text: fenced }));
+    await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+    await toNext();
+    await click('#filters [data-filter="all"]');
+    await waitFor('row ' + cbItem, async () => rowClick(cbItem));
+    await waitFor('card ' + cbItem, async () => (await card()) === cbItem && js(`!!document.querySelector('#card .msg.from-agent .msg-text')`), 6000);
+    const lastOf = (who) => `[...document.querySelectorAll('#card .msg.from-${who}')].pop().querySelector('.msg-text')`;
+    const blocks = await js(`(() => {
+      const t = ${lastOf('agent')};
+      const pres = [...t.querySelectorAll('pre.code-block')];
+      return {
+        hl: typeof window.hljs === 'object',
+        n: pres.length,
+        blocks: pres.map((p) => { const c = p.querySelector('code'); return { text: c.textContent, spans: [...new Set([...c.querySelectorAll('span')].map((s) => s.className))], ws: getComputedStyle(c).whiteSpace, ox: getComputedStyle(p).overflowX, mono: /mono|menlo|courier/i.test(getComputedStyle(c).fontFamily), bg: getComputedStyle(p).backgroundColor, links: p.querySelectorAll('a').length }; }),
+        fences: t.textContent.includes('${F}'),
+        out: [...t.querySelectorAll('a')].map((a) => a.getAttribute('href')),
+        inline: [...t.querySelectorAll('code.inline-code')].map((c) => c.textContent),
+        lone: t.textContent.includes('a lone \` backtick stays.'),
+        bubble: getComputedStyle(t.closest('.bubble')).backgroundColor,
+      };
+    })()`);
+    const b = blocks.blocks;
+    // Any block missing (an older page) reads as an empty one, so each case fails on its own.
+    const B = (i) => b[i] || { spans: [], text: null, mono: false, ws: '', ox: '', bg: '', links: 0 };
+    ok('CB a fenced block with a language is highlighted (rust: keywords, a string, a number, a comment, a title)', blocks.hl && blocks.n === 5 && ['hljs-keyword', 'hljs-string', 'hljs-number', 'hljs-comment'].every((c) => B(0).spans.includes(c)) && B(0).spans.some((c) => c.startsWith('hljs-title')) && B(0).text === '// a comment\nfn main() { let n = 42; let s = "https://github.com/acme/in"; }', blocks);
+    ok('CB a block with no language, and one hljs does not know, is plain monospace', B(1).spans.length === 0 && B(1).text === 'no language https://github.com/acme/plain' && B(2).spans.length === 0 && B(2).text === 'let a = 1;' && b.length === 5 && b.every((x) => x.mono), b);
+    ok('CB an alias (TS) is highlighted through hljs\'s own lookup', B(3).spans.includes('hljs-keyword'), B(3));
+    ok('CB a block does not wrap and scrolls sideways, on its own background (not the bubble\'s)', b.length === 5 && b.every((x) => x.ws === 'pre' && x.ox === 'auto' && x.bg !== blocks.bubble), { b, bubble: blocks.bubble });
+    ok('CB the fence lines are not shown', !blocks.fences, blocks);
+    ok('CB inside code nothing is a link; outside, a URL still is', b.length === 5 && b.every((x) => x.links === 0) && blocks.out.length === 1 && blocks.out[0] === 'https://github.com/acme/out', blocks.out);
+    ok('CB a pair of backticks is inline code, unhighlighted; a lone backtick stays as typed', blocks.inline.length === 1 && blocks.inline[0] === 'cargo test' && blocks.lone, blocks);
+
+    // An opening fence with no closing one runs to the end.
+    run(['say'], JSON.stringify({ itemId: cbItem, text: 'Run this:\n' + F + 'sh\necho one\necho two' }));
+    await waitFor('the unclosed fence', async () => js(`${lastOf('agent')}.textContent.startsWith('Run this:')`), 6000);
+    const open = await js(`(() => { const t = ${lastOf('agent')}; const p = [...t.querySelectorAll('pre.code-block')]; return { n: p.length, text: p.length ? p[0].textContent : null, last: t.lastElementChild === p[0], words: t.textContent }; })()`);
+    ok('CB an unclosed fence runs to the end of the message', open.n === 1 && open.text === 'echo one\necho two' && open.last, open);
+
+    // Untrusted text, inside and outside a block: shown as text, nothing runs.
+    const evil = '<script>window.__cbPwned = 1</script> <img src=x onerror="window.__cbPwned = 2">\n' + F + 'html\n<script>window.__cbPwned = 3</script><img src=x onerror="window.__cbPwned = 4">\n' + F;
+    run(['say'], JSON.stringify({ itemId: cbItem, text: evil }));
+    await waitFor('the injection message', async () => js(`${lastOf('agent')}.textContent.includes('__cbPwned = 4')`), 6000);
+    await sleep(500);
+    const inj = await js(`(() => { const t = ${lastOf('agent')}; return { pwned: window.__cbPwned === undefined ? null : window.__cbPwned, tags: [...t.querySelectorAll('*')].map((n) => n.tagName.toLowerCase()).filter((n) => !['span', 'pre', 'code'].includes(n)), text: t.textContent.includes('<script>window.__cbPwned = 1</script>') && t.textContent.includes('<img src=x onerror="window.__cbPwned = 4">') }; })()`);
+    ok('CB a script tag and an onerror attribute, inside and outside a block, are text and run nothing', inj.pwned === null && inj.tags.length === 0 && inj.text, inj);
+
+    // The user's own message renders as the agent's.
+    const same = 'Mine: `inline` and\n' + F + 'rust\nfn main() { let n = 1; }\n' + F + '\nafter https://github.com/acme/after';
+    await typeInto('#card .card-composer textarea', same);
+    await click('#card .card-composer [data-action=reply]');
+    await waitFor('my code message', async () => js(`(() => { const m = [...document.querySelectorAll('#card .msg.from-user')].pop(); return !!m && !!m.querySelector('.msg-text pre.code-block'); })()`), 8000);
+    run(['say'], JSON.stringify({ itemId: cbItem, text: same }));
+    await waitFor('the agent\'s copy', async () => js(`${lastOf('agent')}.textContent.startsWith('Mine:')`), 6000);
+    const both = await js(`({ user: ${lastOf('user')}.innerHTML, agent: ${lastOf('agent')}.innerHTML })`);
+    ok('CB code blocks and inline code render the same in the user\'s messages as in the agent\'s', both.user === both.agent && both.user.includes('hljs-keyword') && both.user.includes('inline-code'), both);
+
+    // Token colours: 4.5:1 on what is behind them, and none the urgency red, the amber or the
+    // question blue. In a bubble here, in a doc below.
+    const tokens = (scope) => js(`(() => {
+      const parse = (c) => { const m = c && c.match(/rgba?\\(([^)]+)\\)/); if (!m) return null; const p = m[1].split(/[\\s,/]+/).filter(Boolean).map(Number); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }; };
+      const lum = (c) => [c.r, c.g, c.b].map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+      const bgOf = (n) => { for (; n; n = n.parentElement) { const c = parse(getComputedStyle(n).backgroundColor); if (c && c.a > 0.5) return c; } return parse(getComputedStyle(document.body).backgroundColor); };
+      const probe = document.createElement('i'); document.body.appendChild(probe);
+      const banned = ['--red', '--amber', '--kind-question'].map((v) => { probe.style.color = 'var(' + v + ')'; return getComputedStyle(probe).color; });
+      probe.remove();
+      const seen = {};
+      for (const s of document.querySelectorAll(${JSON.stringify(scope)} + ' pre code span[class^="hljs-"]')) {
+        if (!s.getClientRects().length) continue;
+        const c = getComputedStyle(s).color;
+        const r = Math.round(ratio(parse(c), bgOf(s)) * 100) / 100;
+        const k = s.className.split(' ')[0];
+        if (!seen[k] || r < seen[k].r) seen[k] = { color: c, r, banned: banned.includes(c) };
+      }
+      return seen;
+    })()`);
+    const want = ['hljs-comment', 'hljs-string', 'hljs-keyword', 'hljs-number', 'hljs-title', 'hljs-addition', 'hljs-deletion'];
+    const tokBubble = await tokens('#card');
+    ok('CB each token colour in a message is 4.5:1 or more on the code background, and none is red, amber or question blue', want.every((k) => tokBubble[k] && tokBubble[k].r >= 4.5 && !tokBubble[k].banned) && Object.values(tokBubble).every((t) => t.r >= 4.5 && !t.banned), tokBubble);
+
+    // The row's preview (General's): words, never a fence; all code shows its first line.
+    run(['say'], JSON.stringify({ text: 'See this:\n' + F + 'sh\ngit log\n' + F }));
+    await waitFor('the mixed preview', async () => (await js(`document.getElementById('general-preview').textContent`)) === 'See this:', 6000);
+    const mixed = await js(`document.getElementById('general-preview').textContent`);
+    run(['say'], JSON.stringify({ text: F + 'sh\n\n   git status --short\nmore\n' + F }));
+    await waitFor('the all-code preview', async () => (await js(`document.getElementById('general-preview').textContent`)) !== mixed, 6000);
+    const allCode = await js(`document.getElementById('general-preview').textContent`);
+    ok('CB a row\'s preview shows words, never a fence; all code previews as its first non-empty line', mixed === 'See this:' && allCode === 'git status --short', { mixed, allCode });
+
+    // Phone width: a long line scrolls inside its block; the page does not scroll sideways.
+    run(['say'], JSON.stringify({ itemId: cbItem, text: F + '\n' + 'x'.repeat(300) + '\n' + F }));
+    await waitFor('the long line', async () => js(`${lastOf('agent')}.textContent.startsWith('xxxx')`), 6000);
+    await send('Emulation.setDeviceMetricsOverride', { width: 380, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(400);
+    await waitFor('row ' + cbItem + ' on the phone', async () => rowClick(cbItem));
+    await waitFor('the long block on the phone', async () => js(`(() => { const t = ${lastOf('agent')}; const p = t && t.querySelector('pre.code-block'); return !!p && p.clientWidth > 0; })()`), 6000);
+    const phone = await js(`(() => { const p = ${lastOf('agent')}.querySelector('pre.code-block') || { clientWidth: 0, scrollWidth: 0, getBoundingClientRect: () => ({ right: 0 }) }; return { inner: innerWidth, page: document.documentElement.scrollWidth, pre: p.clientWidth, scroll: p.scrollWidth, right: Math.round(p.getBoundingClientRect().right) }; })()`);
+    ok('CB at phone width a long code line scrolls sideways in its block, and the page does not overflow', phone.scroll > phone.pre && phone.page <= phone.inner && phone.right <= phone.inner, phone);
+    await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+
+    // A doc: the hub's language class, highlighted; a bad name dropped; inline code the same
+    // rule as a message's.
+    const cbSrc = path.join(tmp, 'cbdocs');
+    fs.mkdirSync(cbSrc, { recursive: true });
+    fs.writeFileSync(path.join(cbSrc, 'code.md'), '# Code\n\nInline `mc check` here.\n\n' + F + 'rust\n// note\nfn main() { let n = 7; let s = "x"; }\n' + F + '\n\n' + F + 'bad.name\nlet a = 1;\n' + F + '\n\n' + F + 'diff\n+in\n-out\n' + F + '\n');
+    run(['doc', 'share', path.join(cbSrc, 'code.md')]);
+    run(['say'], JSON.stringify({ itemId: cbItem, text: 'The code is in /docs/code.md.' }));
+    await toNext();
+    await waitFor('row ' + cbItem, async () => rowClick(cbItem));
+    await waitFor('the doc link', async () => js(`!!document.querySelector('#card .msg-text [data-doc-link="code.md"]')`), 6000);
+    await click('#card .msg-text [data-doc-link="code.md"]');
+    await waitFor('the doc', async () => js(`!!document.querySelector('#docs .doc-text pre code')`), 6000);
+    const doc = await js(`(() => {
+      const codes = [...document.querySelectorAll('#docs .doc-text pre code')];
+      const st = (n) => { const c = getComputedStyle(n); return [c.fontFamily, c.fontSize, c.color, c.borderRadius, c.padding].join('|'); };
+      const docInline = document.querySelector('#docs .doc-text p code');
+      return {
+        codes: codes.map((c) => ({ cls: c.getAttribute('class'), spans: [...new Set([...c.querySelectorAll('span')].map((s) => s.className))] })),
+        inline: docInline ? st(docInline) : null,
+      };
+    })()`);
+    ok('CB a doc\'s fenced block keeps its language class and is highlighted; a bad name is dropped', doc.codes.length === 3 && doc.codes[0].cls === 'language-rust' && doc.codes[0].spans.includes('hljs-keyword') && doc.codes[1].cls === null && doc.codes[1].spans.length === 0 && doc.codes[2].cls === 'language-diff', doc.codes);
+    const tokDoc = await tokens('#docs .doc-text');
+    ok('CB each token colour in a doc is 4.5:1 or more on the code background, and none is red, amber or question blue', want.every((k) => tokDoc[k] && tokDoc[k].r >= 4.5 && !tokDoc[k].banned) && Object.values(tokDoc).every((t) => t.r >= 4.5 && !t.banned), tokDoc);
+    await js('history.back()');
+    await waitFor('the doc closed', async () => js(`document.getElementById('docs').hidden`), 6000);
+    const msgInline = await js(`(() => { const n = document.querySelector('#card .msg-text code.inline-code'); if (!n) return null; const c = getComputedStyle(n); return [c.fontFamily, c.fontSize, c.color, c.borderRadius, c.padding].join('|'); })()`);
+    ok('CB inline code in a message is styled as a doc\'s (one shared rule)', !!doc.inline && doc.inline === msgInline, { doc: doc.inline, msg: msgInline });
+    // The docs block (DV) expects only its own two docs.
+    fs.rmSync(path.join(state, 'docs', 'code.md'));
+    run(['item', 'close', cbItem], JSON.stringify({ state: 'done', receipt: 'code check' }));
+    await toNext();
+  }
+
   // --- P: the chat fits the window, threads scroll in their own panes and load in pages -------
   // 119 general messages straight into the store (in the last two seconds, after every earlier
   // one), then one from mc, then a reload so the Chat screen loads the thread fresh.
@@ -3395,7 +3557,8 @@ try {
       ['https://x.example/y?a=1,', 'https://x.example/y?a=1', ','],
       ['https://x.example/y.', 'https://x.example/y', '.'],
       ['https://x.example/y...', 'https://x.example/y', '...'],
-      ['`https://x.example/y`', 'https://x.example/y', '`'],
+      // One backtick (a pair is inline code now, where nothing is a link: block CB).
+      ['https://x.example/y`', 'https://x.example/y', '`'],
       ['codex://threads/abc.', 'codex://threads/abc', '.'],
       ['https://x.example/z!?;\'"*>]).', 'https://x.example/z', '!?;\'"*>]).'],
       ['/docs/notes.md: read it', '/docs/notes.md', ': read it'],

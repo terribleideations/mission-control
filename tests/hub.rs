@@ -372,6 +372,7 @@ async fn security_headers_on_every_response_and_no_inline_code() {
         ("shell", hub.get("/", None).await),
         ("js", hub.get("/app.js", None).await),
         ("css", hub.get("/app.css", None).await),
+        ("hl", hub.get("/hl.js", None).await),
         ("state", hub.get("/state", Some(&token)).await),
         ("401", hub.get("/state", None).await),
         (
@@ -428,15 +429,15 @@ async fn security_headers_on_every_response_and_no_inline_code() {
     let on_attr = regex::Regex::new(r"\son[a-z]+\s*=").unwrap();
     assert!(!on_attr.is_match(&html), "inline event handler");
     assert!(!html.contains("javascript:"));
-    // The page never parses hub data as HTML.
+    // The page never parses hub data as HTML. The one innerHTML is highlight.js's own output,
+    // set on a code element from text the page gave it (code blocks).
     let js = &responses[1].1.body;
-    for bad in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-        "eval(",
-    ] {
+    assert_eq!(js.matches("innerHTML").count(), 1, "app.js uses innerHTML");
+    assert!(
+        js.contains("code.innerHTML = window.hljs.highlight(text, { language: name, ignoreIllegals: true }).value;"),
+        "the one innerHTML is not hljs's output"
+    );
+    for bad in ["outerHTML", "insertAdjacentHTML", "document.write", "eval("] {
         assert!(!js.contains(bad), "app.js uses {bad}");
     }
 }
