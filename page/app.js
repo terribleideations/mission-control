@@ -1510,9 +1510,9 @@
   // - ⌘/Ctrl+Enter outside a text field or in the card's own box is the card's final action
   //   (finalShortcut): Decide with the box's words and pictures on an open question, Done on
   //   any other card, nothing on General. ⌘⇧↩ does nothing.
-  // - Outside a text field, / is search and + (or =) is Add. There are no other one-letter
-  //   keys: opening a card puts the cursor in its reply box (landFocus), so a letter typed
-  //   right after ⌘J or ⌘G is always text, never a page key.
+  // - No key without ⌘ is a page key (Esc, which closes things, aside): every shortcut uses ⌘.
+  //   Opening a card puts the cursor in its reply box (landFocus), so a letter typed right
+  //   after ⌘J or ⌘G is always text. Search is ⌘F; Add is the + button, and ⌘N in the window.
   function onKey(e) {
     if (e.isComposing || e.keyCode === 229 || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
@@ -1536,6 +1536,14 @@
       if (k === 'r' && location.protocol === 'mc:') {
         e.preventDefault();
         location.reload();
+        return;
+      }
+      // ⌘N: Add, in the window only (in a browser it stays the browser's), from anywhere, a
+      // reply box included (its draft stays). Add already open: the cursor goes to its title.
+      if (k === 'n' && location.protocol === 'mc:') {
+        e.preventDefault();
+        if (app.adding) byId('add-title').focus();
+        else openAdd();
         return;
       }
     }
@@ -1592,24 +1600,14 @@
       focusSearch();
       return;
     }
-    if (!typing && !mod && !e.altKey && (e.key === '+' || e.key === '=')) {
-      e.preventDefault();
-      openAdd();
-      return;
-    }
-    if (typing || mod || e.altKey || e.shiftKey) return;
-    if (e.key === '/') {
-      e.preventDefault();
-      focusSearch();
-    }
   }
 
-  // A doc on screen: the card's keys (Done, Decide, moves, the next card, General) do nothing,
+  // A doc on screen: the card's keys (Done, Decide, moves, the next card, General, Add) do nothing,
   // and Esc is Back (after what Esc closes first: the sheet, Add, a menu, pairing, the search
   // box's text). True when the key is used up here.
   function docKey(e, mod, typing) {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (mod && !e.altKey && !e.shiftKey && (k === 'j' || k === 'k' || k === 'g')) return true;
+    if (mod && !e.altKey && !e.shiftKey && (k === 'j' || k === 'k' || k === 'g' || k === 'n')) return true;
     if (k === 'Enter' && mod) return true;
     if (e.altKey && (k === 'ArrowUp' || k === 'ArrowDown')) return true;
     if (k === 'Escape' && !typing && !app.sheet && !app.adding && !app.menuFor && !app.levelFor && byId('pair-phone').hidden && !drag.on) {
@@ -4915,6 +4913,8 @@
         render();
       }
     });
+    // ⌘N is Add in the window only (onKey); in a browser it stays the browser's.
+    if (location.protocol === 'mc:') byId('add-fab').title = 'Add my own item (⌘N)';
     byId('add-fab').addEventListener('click', () => {
       if (app.adding) {
         app.adding = false;
@@ -4966,6 +4966,7 @@
         input.value = '';
         app.adding = false;
         render();
+        landFocus(true);
       }
     });
     byId('pair-phone-btn').addEventListener('click', () => phone.open());

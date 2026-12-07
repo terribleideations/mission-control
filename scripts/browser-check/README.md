@@ -78,7 +78,7 @@ The numbers are Codex review 3 findings.
   - Enter sends the Reply with the words as typed, and the box has the focus again, empty. Shift+Enter is a new line and sends nothing.
   - Enter in an empty box does nothing, not even a new line. Enter while an input method composes (`isComposing`, or key code 229) sends nothing.
   - Reply shows ↩ and Done shows ⌘↩, on the buttons and in their titles.
-  - A pointer click on Done is Done; the next card's box has the focus.
+  - A pointer click on Done is Done; the next card's box has the focus (a regression guard: it passes without the change too).
   - Ctrl+Shift+Enter does nothing. Ctrl+Enter in the box is Done, and the words in the box go first as a Reply (as for the Done button).
 - **PF** adds: on the phone layout Enter is a new line and sends nothing, and no button shows a key. On the Mac the box a row click focused folds the card at the first keystroke or press in it, not at the focus.
 - **F, ⌘↩ is the card's final action** (a question with options, a do item, General):
@@ -96,10 +96,11 @@ The numbers are Codex review 3 findings.
   - The General row's tooltip names ⌘G; Up next's names no one-letter key.
 - **FO, the reply box takes the focus** (focus-undo part A; pointer clicks are real mouse events, so Chrome focuses the button as it does for a person):
   - A row click, a person's click on a row, ⌘J, ⌘K and ⌘G each put the cursor in the reply box of what opened.
-  - D, N, G and C typed right after ⌘J go into the box; nothing is sent and nothing else opens. A draft is still there after ⌘K and ⌘J back.
+  - With no field focused, D, N, G, C, /, + and = do nothing: nothing is sent, the card, the screen and the focus stay, search stays empty and Add stays closed.
+  - The same keys typed right after ⌘J go into the box; nothing is sent and nothing else opens. A draft is still there after ⌘K and ⌘J back.
   - Opening a card from search takes the cursor from the search field. Esc in search, and Esc closing Add, put it back in the box.
-  - A pushed update (a new item) leaves the cursor in search, and in Add.
-  - With Later's choices open the Later button does not keep the focus; after a clicked choice the next card's box has it, and Space then presses nothing.
+  - A pushed update (a new item) leaves the cursor in search, and in Add (opened with the + button). The Add case is a regression guard: it passes without the change too.
+  - With Later's choices open the Later button does not keep the focus; after a clicked choice the next card's box has it, and Space then presses nothing. The Later button and Space cases are regression guards: they pass without the change too.
   - A closed card opened with the pointer from Recently closed leaves nothing focused, not even the row.
 - **P, chat panes and paged history** (120 general messages, seeded with `sqlite3`, then a reload):
   - With General open, the page is no taller than the window.

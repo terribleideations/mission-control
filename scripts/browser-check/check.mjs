@@ -837,8 +837,8 @@ try {
 
   // --- FO: the reply box takes the focus. Opening a card or General puts the cursor in its box;
   // a closed card leaves nothing focused; after a clicked action the box has it again, so Space
-  // never presses a button; a push never moves it; D, N, G and C are text; a draft survives a
-  // switch. -----------------------------------------------------------------------------------
+  // never presses a button; a push never moves it; D, N, G, C, /, + and = are text, and outside
+  // a field do nothing; a draft survives a switch. -----------------------------------------------------------------------------------
   {
     const foEvents = () => requests.filter((r) => r.path === '/events').length;
     const add = (title) => run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'focus', urgency: { level: 'today' } })).item.id;
@@ -847,6 +847,12 @@ try {
     const foC = add('Focus test closed');
     run(['item', 'close', foC], JSON.stringify({ state: 'done', receipt: 'closed for the focus test' }));
     const foBox = (id) => async () => (await focused()) === 'card:' + id;
+    // The keys that were page keys before (D, N, G, C, /, + and =), as a person types them.
+    const foKeys = ['d', 'n', 'g', 'c', '/', '+', '='];
+    const foChar = (ch) => {
+      const k = { '/': ['Slash', 191, 0], '+': ['Equal', 187, 8], '=': ['Equal', 187, 0] }[ch] || ['Key' + ch.toUpperCase(), ch.toUpperCase().charCodeAt(0), 0];
+      return key(ch, k[2], { code: k[0], text: ch, windowsVirtualKeyCode: k[1] });
+    };
     await toNext();
     await waitFor('focus rows', async () => (await rowBadge(foA)) !== null && (await rowBadge(foB)) !== null);
     // A row click (a script's click, as the window's code would make it) and a person's click.
@@ -857,17 +863,25 @@ try {
     await pointerClick(`#upnext li[data-item="${foB}"] .row`);
     await waitFor('card ' + foB, async () => (await card()) === foB);
     ok('FO a clicked row (the pointer) puts the cursor in the card\'s reply box, not on the row', await waitFor('box ' + foB, foBox(foB), 2000), await focused());
-    // ⌘J and ⌘K: the next card's box. D, N, G and C typed right after are text in it.
+    // With no field focused, none of them does anything: no action, no screen change, the
+    // focus where it was. (First the click's own landing, a task after the click, has run.)
+    await sleep(200);
     await js('document.activeElement && document.activeElement.blur()');
+    const foEv0 = foEvents();
+    for (const ch of foKeys) await foChar(ch);
+    await sleep(800);
+    const foNone = { sent: foEvents() - foEv0, card: await card(), general: await onGeneral(), focus: await focused(), search: await js(`document.getElementById('search').value`), adding: await js(`document.body.classList.contains('m-adding')`), state: stateOf(foB) };
+    ok('FO with no field focused, D, N, G, C, /, + and = do nothing', foNone.sent === 0 && foNone.card === foB && !foNone.general && foNone.focus === 'body' && foNone.search === '' && !foNone.adding && foNone.state === 'open', foNone);
+    // ⌘J and ⌘K: the next card's box. The same keys typed right after are text in it.
     await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
     await waitFor('moved by ⌘J', async () => (await card()) !== foB);
     const foJ = await card();
     ok('FO ⌘J puts the cursor in the next card\'s reply box', await waitFor('box ' + foJ, foBox(foJ), 2000), { card: foJ, focus: await focused() });
     const foEv = foEvents();
-    for (const ch of ['d', 'n', 'g', 'c']) await typeKey(ch);
+    for (const ch of foKeys) await foChar(ch);
     await sleep(800);
     const foTyped = await js(`document.querySelector('#card .card-composer textarea').value`);
-    ok('FO D, N, G and C typed after ⌘J go into the box and do nothing else', foTyped.endsWith('dngc') && (await card()) === foJ && !(await onGeneral()) && foEvents() === foEv && stateOf(foJ) === 'open', { typed: foTyped, card: await card(), general: await onGeneral(), sent: foEvents() - foEv });
+    ok('FO D, N, G, C, /, + and = typed after ⌘J go into the box and do nothing else', foTyped.endsWith('dngc/+=') && (await card()) === foJ && !(await onGeneral()) && foEvents() === foEv && stateOf(foJ) === 'open', { typed: foTyped, card: await card(), general: await onGeneral(), sent: foEvents() - foEv });
     // The draft stays with its card across a switch, and the box has the cursor again.
     await key('k', 4, { code: 'KeyK', windowsVirtualKeyCode: 75 });
     await waitFor('back by ⌘K', async () => (await card()) !== foJ);
@@ -899,8 +913,7 @@ try {
     ok('FO a pushed update leaves the cursor in search', (await focused()) === 'INPUT#search', await focused());
     await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
     await waitFor('box after search', foBox(foA), 2000);
-    await js('document.activeElement && document.activeElement.blur()');
-    await key('+', 0, { code: 'Equal', text: '+', windowsVirtualKeyCode: 187 });
+    await pointerClick('#add-fab');
     await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
     const foPush2 = add('Focus test pushed while adding');
     await waitFor('pushed row 2', async () => (await rowBadge(foPush2)) !== null);

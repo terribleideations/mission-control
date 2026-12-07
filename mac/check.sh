@@ -36,7 +36,10 @@
 #      .command file in Finder and never runs it, and says when a file is missing; http, a
 #      user name in the URL and markdown link syntax stay text;
 #  17. the settings file (MC_CONFIG, written here): the window takes its title from app_name
-#      and an item link's hosts from link_hosts (one of the defaults outside them is refused).
+#      and an item link's hosts from link_hosts (one of the defaults outside them is refused);
+#  18. ⌘N opens Add with the cursor in its title, from the reply box (the draft stays); with
+#      Add open it puts the cursor back in the title; Esc and adding put it back in the box; in
+#      a doc it does nothing.
 #
 #   mac/check.sh            (from the repo, after `cargo build` of both crates)
 #
@@ -364,6 +367,23 @@ wait_for "^host rules " 5
 grep -qxF "host rules example.org ok, linear.app refused" "$log" || fail "the window's link hosts: $(grep '^host rules ' "$log")"
 grep -qxF "open_link https://docs.example.org/a" "$log" || fail "the configured host's link did not go to open_link"
 
+# 18. ⌘N is Add in the window: from the card's reply box (its draft stays), Add opens with the
+# cursor in the title; ⌘N with Add open puts the cursor back in the title; Esc, and adding,
+# put it back in the card's box. In a doc it does nothing. The + button's title names it.
+cmdn="const cmdN = (t) => t.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', code: 'KeyN', metaKey: true, bubbles: true, cancelable: true })); const box = () => document.querySelector('#card .card-composer textarea'); const where = () => { const a = document.activeElement; return a === box() ? 'box' : a && a.id ? a.id : a ? a.tagName : '-'; }; const adding = () => document.body.classList.contains('m-adding');"
+page "{ $cmdn Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-id').textContent === 'D-1').click(); setTimeout(() => { const b = box(); b.value = 'a draft'; b.dispatchEvent(new Event('input')); b.focus(); cmdN(b); setTimeout(() => { const r1 = where() + ' ' + adding() + ' ' + box().value; box().focus(); cmdN(box()); setTimeout(() => { const r2 = where() + ' ' + adding(); document.getElementById('add-title').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })); setTimeout(() => { const r3 = where() + ' ' + adding() + ' ' + box().value; ($report)('cmd-n ' + r1 + ' | ' + r2 + ' | ' + r3 + ' | ' + document.getElementById('add-fab').title); }, 300); }, 300); }, 300); }, 500); }"
+wait_for "^cmd-n " 5
+grep -qxF "cmd-n add-title true a draft | add-title true | box false a draft | Add my own item (⌘N)" "$log" || fail "⌘N opens Add: $(grep '^cmd-n ' "$log")"
+page "{ $cmdn cmdN(box()); setTimeout(() => { const t = document.getElementById('add-title'); t.value = 'Added with cmd N'; document.getElementById('add').requestSubmit(); (function w(n) { if (!adding() || n > 30) ($report)('cmd-n added ' + where() + ' ' + adding() + ' ' + box().value); else setTimeout(() => w(n + 1), 100); })(0); }, 300); }"
+wait_for "^cmd-n added " 5
+grep -qxF "cmd-n added box false a draft" "$log" || fail "after adding with ⌘N: $(grep '^cmd-n added ' "$log")"
+"$mc" export | grep -q '"title": *"Added with cmd N"' || fail "⌘N's Add did not reach the hub"
+page "{ $cmdn Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-title').textContent === 'Read the window plan').click(); setTimeout(() => { document.querySelector('#card a[data-doc-link=\"plan.md\"]').click(); setTimeout(() => { const open = !document.getElementById('docs').hidden; cmdN(document.body); setTimeout(() => { ($report)('cmd-n in doc ' + open + ' ' + adding()); history.back(); }, 300); }, 500); }, 500); }"
+wait_for "^cmd-n in doc " 5
+grep -qxF "cmd-n in doc true false" "$log" || fail "⌘N in a doc: $(grep '^cmd-n in doc ' "$log")"
+page "($report)('cmd-n draft cleanup'); const b = document.querySelector('#card .card-composer textarea'); if (b) { b.value = ''; b.dispatchEvent(new Event('input')); }"
+wait_for "^cmd-n draft cleanup" 5
+
 # 10. A stream asked for while the hub is not answering (stopped: it accepts, never replies)
 # is registered at once, so a page load ends it; once the hub answers the page has one stream.
 # (A reload would not do here: its own GET / waits on the stopped hub.)
@@ -446,4 +466,4 @@ page "window.__TAURI_INTERNALS__.invoke('take_pending_open').then((p) => ($repor
 wait_for "^left after the stall " 5
 grep -q "^left after the stall null\$" "$log" || fail "the click is still pending after it opened: $(grep '^left after the stall ' "$log")"
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing"
