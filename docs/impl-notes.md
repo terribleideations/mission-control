@@ -953,3 +953,15 @@ Signed off by the design session and approved. Messages are page only: the store
 - **Style** (app.css): one rule for docs and messages. Inline code: the docs' style (sub-surface, ink, 4px radius, 0.9em). Blocks: `white-space: pre`, sideways scroll, never wrapping, on the Mac and the phone. The background is `--code-bg`: `--sub` in docs, `--bg` inside a message bubble, because the agent's bubble is `--sub` itself (raised with the orchestrator). Token colours are our own (`--tok-*`: comment, string, keyword, number, title, diff addition and deletion; no hljs theme), each at least 4.5:1 on both code backgrounds, and none is the red, the amber or the question blue. The page is dark only.
 - **Agent skill**: "Showing things" says code, commands and output go in a fenced block with its language.
 - Tests: tests/docs.rs (the class for a fenced block, aliases kept as written, bad names and HTML blocks plain), hub::page (the vendored file's SHA-256), route.rs (FILES is PATHS), tests/hub.rs (the one innerHTML). Browser check CB, including each token colour on both `--sub` and `--bg`, and code's background differing from the bubble's in both bubbles under two accents. No token style depends on the `hljs` class: the page never adds it, and the rules use only the `hljs-*` span classes.
+
+## CI
+
+`.github/workflows/check.yml`, on a pull request and on a push to main. It reads the repo only (`contents: read`), uses no secrets and never `pull_request_target`. Its only action is `actions/checkout`, pinned by commit. Rust is the version in `.mise.toml`, installed with rustup.
+
+- **hub** (macos-latest): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- **browser check** (ubuntu-latest; the hub builds and runs there unchanged): `cargo build`, then `scripts/browser-check/check.mjs` with the runner's Node (22 or later) and Chrome, and sqlite3.
+- **mac window** (macos-latest): the mac crate's fmt, clippy and build, then `mac/check.sh`.
+
+The logs are public: tests and checks print only their scratch data.
+
+The deploy gate is CI green on the exact commit being deployed. The deployed binary is still built locally, and migration rehearsals stay local.
