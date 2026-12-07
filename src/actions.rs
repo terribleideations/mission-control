@@ -361,7 +361,13 @@ pub fn apply_event(
             let pictures = live_pictures(state, &event.payload, now)?;
             event.insert(conn)?;
             decide(conn, now, &mut it, text.clone(), via, Some(&event.id))?;
-            user_message(conn, now, &event, format!("Decided: {text}"), pictures)?;
+            // An empty Decide: the thread's marker is "Decided", with no words.
+            let marker = if text.is_empty() {
+                "Decided".to_string()
+            } else {
+                format!("Decided: {text}")
+            };
+            user_message(conn, now, &event, marker, pictures)?;
             it
         }
         EventType::Rank => {

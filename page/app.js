@@ -1413,19 +1413,22 @@
   }
 
   // Reply sends a message; Decide sends a decision with the words exactly as typed. Either
-  // carries the box's pictures; a Reply may be pictures alone, a decision needs its words.
+  // carries the box's pictures; a Reply may be pictures alone. Decide on a blank box sends no
+  // words (its pictures, if any): the user's latest messages in the thread are the decision.
   async function send(c, type) {
     const text = c.ta.value;
     const pics = attach.ready(c);
     if (app.sending[c.key] !== undefined || attach.uploading(c) || attach.failed(c)) return;
-    if (!text.trim() && (type === 'decide' || !pics.length)) return;
+    const blank = !text.trim();
+    if (blank && type !== 'decide' && !pics.length) return;
     const it = c.key === GENERAL ? null : findItem(c.key);
     if (c.key !== GENERAL && !it) return;
     // The reader's own message: the thread follows it to the bottom.
     if (panes[c.key]) toBottom(panes[c.key]);
-    const payload = { text: text };
+    const wordless = blank && type === 'decide';
+    const payload = wordless ? {} : { text: text };
     if (pics.length) payload.images = pics;
-    await act(type, it, payload, { draft: c.key, sent: text, refocus: true });
+    await act(type, it, payload, { draft: c.key, sent: wordless ? '' : text, refocus: true });
   }
 
   // Puts the cursor back in the reply box of the card on screen (after Reply or Done). The page
@@ -1477,30 +1480,17 @@
   }
 
   // The card's final action, for ⌘/Ctrl+Enter. On an open question it is Decide, with the
-  // reply box's text as the decision and its pictures; with a blank box nothing is sent (never
-  // an empty decision) and a hint says what is missing. On any other card it is Done (doneShortcut). On General, nothing. Returns whether
-  // the key was used.
+  // reply box's text as the decision and its pictures; with a blank box it decides with no
+  // words (the user's latest messages are the decision). On any other card it is Done
+  // (doneShortcut). On General, nothing. Returns whether the key was used.
   function finalShortcut() {
     if (!cardOnScreen()) return false;
     const it = findItem(byId('card').dataset.item);
     const c = it ? composers[it.id] : null;
     if (!c || it.kind !== 'question' || c.decide.hidden) return doneShortcut();
     if (c.decide.disabled) return true;
-    if (!c.ta.value.trim()) {
-      decideHint(c, it);
-      return true;
-    }
     send(c, 'decide');
     return true;
-  }
-
-  function decideHint(c, it) {
-    c.hint.textContent = (it.options || []).length ? 'Type your decision, or pick an option' : 'Type your decision first';
-    c.hint.hidden = false;
-    clearTimeout(c.hintTimer);
-    c.hintTimer = setTimeout(() => {
-      c.hint.hidden = true;
-    }, 4000);
   }
 
   // Keyboard (slice 6, the keys known from Slack):
@@ -4864,15 +4854,28 @@
   const VIA = { option: 'in the app', decide: 'in the app', telegram: 'via Telegram', session: 'in the session' };
 
   // The decision's words, then how many pictures it carried; the pictures themselves are on the
-  // "Decided" message in the thread.
+  // "Decided" message in the thread. A Decide with no words shows the user's last message in
+  // the thread in their place, or just "Decided" when there is none.
   function decisionLine(it) {
     const n = Array.isArray(it.decisionImages) ? it.decisionImages.length : 0;
-    const parts = [
-      el('span', { cls: 'muted', text: 'Decided ' + (VIA[it.decision.via] || it.decision.via) + ': ' }),
-      el('q', { text: it.decision.text }),
-    ];
+    const words = decisionWords(it);
+    const parts = words
+      ? [el('span', { cls: 'muted', text: 'Decided ' + (VIA[it.decision.via] || it.decision.via) + ': ' }), el('q', { text: words })]
+      : [el('span', { cls: 'muted', text: 'Decided' })];
     if (n) parts.push(el('span', { cls: 'muted decision-pics-count', text: ' · ' + n + (n === 1 ? ' picture' : ' pictures') }));
     return el('p', { cls: 'decision' }, parts);
+  }
+
+  // The decision's words; for a Decide with none, the user's last message in the item's thread
+  // (not a "Decided" marker), or '' when there is none.
+  function decisionWords(it) {
+    if (it.decision.text) return it.decision.text;
+    const msgs = app.threads[it.id] || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.from === 'user' && m.text && !/^Decided($|: | \()/.test(m.text)) return m.text;
+    }
+    return '';
   }
 
   // The newest CLOSED_SHOWN closed items; "Show all N" lists every item closed this week.

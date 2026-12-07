@@ -667,7 +667,8 @@ async fn ping_message_decide_and_bad_bodies() {
     for (t, payload) in [
         ("message", json!({ "text": "" })),
         ("message", json!({ "text": "hi", "x": 1 })),
-        ("decide", json!({})),
+        ("decide", json!({ "images": [] })),
+        ("decide", json!({ "text": "" })),
         ("decide", json!({ "text": "yes", "optionId": "yes" })),
         ("decide", json!({ "optionId": "Not An Id" })),
     ] {
@@ -702,6 +703,44 @@ async fn ping_message_decide_and_bad_bodies() {
     .await;
     assert_eq!(r.status, 400);
     assert_eq!(saved(&hub.dir), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decide without words (focus-undo part C)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_decide_closes_the_question_with_no_words() {
+    let (hub, token) = hub_with(&[("Q-1", Kind::Question, State::Open)]).await;
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &ev(&uuid(1), "decide", Some("Q-1"), json!({})),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let it = mc::store::item(hub.store().conn(), "Q-1").unwrap().unwrap();
+    assert_eq!(it.state, State::Decided);
+    let d = it.decision.expect("a decision");
+    assert_eq!((d.text.as_str(), d.via.as_str()), ("", "decide"));
+    // The thread's marker says "Decided", with no words.
+    let thread = mc_show_thread(&hub.dir, "Q-1");
+    let last = thread.last().unwrap();
+    assert_eq!(
+        (&last["from"], &last["text"]),
+        (&json!("user"), &json!("Decided"))
+    );
+    // What the agent is sent: the type and the item, nothing else.
+    let row = event_rows(&hub.dir)
+        .into_iter()
+        .find(|e| e["id"] == json!(uuid(1)))
+        .unwrap();
+    let ev: mc::model::Event = serde_json::from_value(row).unwrap();
+    let (content, _) = mc::channel::channel_message(&ev, &hub.dir);
+    assert_eq!(content, r#"{"type":"decide","item":"Q-1"}"#);
+    let parsed: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(parsed["type"], "decide");
+    assert_sound(&hub.dir);
 }
 
 // ---------------------------------------------------------------------------------------------

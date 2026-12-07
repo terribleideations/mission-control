@@ -403,7 +403,8 @@ async fn a_decision_carries_pictures_to_the_card_and_to_the_agent() {
         json!({ "id": id, "type": "decide", "itemId": "Q-2", "payload": payload,
                 "seenVersion": seen })
     };
-    // A decision needs its words; a quick answer takes no pictures.
+    // Words, when sent, are not empty (an empty Decide sends none); a quick answer takes no
+    // pictures.
     for (payload, field) in [
         (json!({ "text": "", "images": [a] }), "payload.text"),
         (json!({ "optionId": "yes", "images": [a] }), "payload"),

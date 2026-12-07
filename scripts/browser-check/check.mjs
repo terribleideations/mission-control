@@ -726,12 +726,18 @@ try {
   await key('d', 0, { code: 'KeyD', text: 'd', windowsVirtualKeyCode: 68 });
   await sleep(1200);
   ok('F D on a question sends nothing', evs().length === fBefore && stateOf(fq) === 'open' && (await card()) === fq, { events: evs().length - fBefore, state: stateOf(fq) });
-  // ⌘↩ with an empty box: nothing sent (never an empty decision), the hint shows.
-  await js(`document.querySelector(${JSON.stringify(fqBox)}).focus()`);
+  // ⌘↩ with an empty box decides with no words (part C), on another question.
+  const fq0 = run(['item', 'add'], JSON.stringify({ kind: 'question', title: 'Final key, no words', why: 'keys', urgency: { level: 'whenever' }, ask: 'Ship it?', options: [{ id: 'yes', label: 'Yes' }] })).item.id;
+  await waitFor('row ' + fq0, async () => rowClick(fq0));
+  await waitFor('card ' + fq0, async () => (await card()) === fq0);
+  await typeInto(fqBox, '');
   await key('Enter', 2, enter);
-  await sleep(1200);
-  const hint = await text('#card .decide-hint');
-  ok('F Ctrl+Enter with an empty box sends nothing and says why', evs().length === fBefore && stateOf(fq) === 'open' && hint === 'Type your decision, or pick an option', { events: evs().length - fBefore, hint });
+  await waitFor(fq0 + ' decided', async () => stateOf(fq0) === 'decided');
+  await sleep(300);
+  const fd0 = decidesOf(fq0);
+  ok('F Ctrl+Enter with an empty box decides, with no words and no option', stateOf(fq0) === 'decided' && fd0.length === 1 && JSON.stringify(fd0[0].payload) === '{}' && !(await js(`!!document.querySelector('#card .decide-hint:not([hidden])')`)), fd0.map((e) => e.payload));
+  await waitFor('row ' + fq, async () => rowClick(fq));
+  await waitFor('card ' + fq + ' again', async () => (await card()) === fq);
   // With text: exactly one decide, with the words as typed, and the card moves on.
   const fWords = 'Yes, ship it on Friday  ';
   await typeInto(fqBox, fWords);
@@ -1308,6 +1314,52 @@ try {
     await SZ();
     await Z();
     ok('UN after a reload, ⇧⌘Z and ⌘Z do nothing', (await still(n0)) && stateOf(k1) === 'open', { sent: sent().length - n0, state: stateOf(k1) });
+    await toNext();
+  }
+
+  // --- DW: Decide without words (focus-undo part C): the card shows the user's last message in
+  // the decision's place, or just "Decided"; the thread's marker has no words. ---------------
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    const dwAdd = (title) => run(['item', 'add'], JSON.stringify({ kind: 'question', title, why: 'no words', urgency: { level: 'today' }, ask: 'Which one?', options: [{ id: 'a', label: 'A' }] })).item.id;
+    const dwBox = '#card .card-composer textarea';
+    const line = async () => js(`(() => { const p = document.querySelector('#card p.decision'); return p ? p.innerText.replace(/[“”"]/g, '') : null; })()`);
+    const lastMsg = async () => js(`(() => { const m = [...document.querySelectorAll('#card [data-msg]')].pop(); const t = m && m.querySelector('.msg-text'); return m ? { you: m.classList.contains('from-user'), text: t ? t.innerText : '' } : null; })()`);
+    const dw1 = dwAdd('No words: after a reply');
+    await waitFor('row ' + dw1, async () => rowClick(dw1));
+    await waitFor('card ' + dw1, async () => (await card()) === dw1);
+    await typeInto(dwBox, 'Go with the second one');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.itemId === dw1 && m.text === 'Go with the second one'));
+    await click('#card .card-composer [data-action=decide]');
+    await waitFor(dw1 + ' decided', async () => stateOf(dw1) === 'decided');
+    // In Waiting: the decided question's card.
+    await openWaiting(dw1);
+    await waitFor('card ' + dw1, async () => (await card()) === dw1);
+    await waitFor('the decision line', async () => (await line()) !== null && /second one/.test(await line()), 4000);
+    ok('DW a decided question (Waiting) with no words shows the user\'s last message in their place', (await line()) === 'Decided in the app: Go with the second one', await line());
+    await waitFor('the marker', async () => ((await lastMsg()) || {}).text === 'Decided');
+    const mk = await lastMsg();
+    ok('DW the thread\'s marker says "Decided", with no words', mk && mk.you && mk.text === 'Decided', mk);
+    // Closed: the agent did it and closed it; its card from Recently closed.
+    run(['item', 'close', dw1], JSON.stringify({ state: 'done', receipt: 'went with the second' }));
+    await openClosed(dw1);
+    await waitFor('card ' + dw1 + ' closed', async () => (await card()) === dw1 && stateOf(dw1) === 'done');
+    await waitFor('the closed decision line', async () => /second one/.test((await line()) || ''), 4000);
+    ok('DW a closed question decided with no words shows the user\'s last message in their place', (await line()) === 'Decided in the app: Go with the second one', await line());
+    // No message of the user's in the thread: just "Decided".
+    const dw2 = dwAdd('No words: nothing said');
+    await waitFor('row ' + dw2, async () => rowClick(dw2));
+    await waitFor('card ' + dw2, async () => (await card()) === dw2);
+    await typeInto(dwBox, '');
+    await click('#card .card-composer [data-action=decide]');
+    await waitFor(dw2 + ' decided', async () => stateOf(dw2) === 'decided');
+    await openWaiting(dw2);
+    await waitFor('card ' + dw2, async () => (await card()) === dw2);
+    await waitFor('the line', async () => (await line()) !== null, 4000);
+    await sleep(500);
+    ok('DW with no message of the user\'s, the card says just "Decided"', (await line()) === 'Decided', await line());
     await toNext();
   }
 

@@ -83,7 +83,7 @@ The numbers are Codex review 3 findings.
 - **PF** adds: on the phone layout Enter is a new line and sends nothing, and no button shows a key. On the Mac the box a row click focused folds the card at the first keystroke or press in it, not at the focus.
 - **F, ⌘↩ is the card's final action** (a question with options, a do item, General):
   - D outside a text field on the question sends nothing (no one-letter key acts on a card).
-  - Ctrl+Enter with an empty box sends nothing and shows "Type your decision, or pick an option".
+  - Ctrl+Enter with an empty box decides with no words: one decide with an empty payload, no hint.
   - The Decide button shows ⌘↩ and its tooltip names it; the hint reads "Reply ↩ keeps discussing. Decide ⌘↩ closes it with your words."
   - With text it sends exactly one decide event, with the text as typed (trailing spaces kept); the question is decided and the card moves on.
   - On a do card, outside a text field, it is Done.
@@ -112,6 +112,10 @@ The numbers are Codex review 3 findings.
   - A refused follow-up (the start, faked as a 409): "…, but it is in Up next, not back in Doing".
   - Redo: after a partial undo, of a Decide (the same words), of a move (to where it went) and of a level change; two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
   - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
+- **DW, Decide without words** (focus-undo part C):
+  - A question with a reply and then Decide on an empty box: its card from Waiting says "Decided in the app: <the reply>", and the thread's last message is the user's "Decided", with no words.
+  - The agent closes it: its card from Recently closed says the same.
+  - With no message of the user's in the thread, the card says just "Decided".
 - **P, chat panes and paged history** (120 general messages, seeded with `sqlite3`, then a reload):
   - With General open, the page is no taller than the window.
   - The general pane opens at the newest message with one page (50) loaded.

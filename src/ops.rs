@@ -772,11 +772,18 @@ pub fn promote(
             conn,
             now,
             id,
-            format!(
-                "Earlier ask: {ask} | Decided ({}): {}{count}",
-                d.via,
-                one_line_of(&d.text)
-            ),
+            if d.text.is_empty() {
+                format!(
+                    "Earlier ask: {ask} | Decided ({}) with no words{count}",
+                    d.via
+                )
+            } else {
+                format!(
+                    "Earlier ask: {ask} | Decided ({}): {}{count}",
+                    d.via,
+                    one_line_of(&d.text)
+                )
+            },
         )?;
     }
     if let Some(r) = &input.reason {

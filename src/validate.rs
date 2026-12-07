@@ -462,7 +462,7 @@ pub fn event_content(e: &crate::model::Event) -> Result<()> {
         images("payload.images", &pictures)?;
     }
     match e.event_type {
-        // A message may be pictures only; a decision always needs its words.
+        // A message may be pictures only; a decision may have no words at all (an empty Decide).
         T::Message => text(
             "payload.text",
             s("text").unwrap_or(""),
