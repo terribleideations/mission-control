@@ -34,7 +34,7 @@ Exit codes:
 Since slice 7 an item added without a position goes to the top of its level. Most blocks were written when it went to the end, so the check's `run` sends an add that has no position with one past the end (the bottom of its level); block LV uses `runRaw`, which sends the body as it is.
 3. A settings file in the temp folder, passed as `MC_CONFIG`, like a copy's own: `agent_name = "Ada"`, `session = "ada"`, and a face (284 px), icon (600 px) and maskable icon (512 px) the check draws in the temp folder, so neither is the built-in mark's 512 px. The check never reads `~/.config/mission-control/config.toml`.
    `mc serve` on a free port, with `MC_AGENT_STATUS_CMD` reading a file in the temp folder for the agent's status, so the check never runs `claude agents` (it starts no claude process). Block V rewrites that file.
-4. Headless Chrome (`--headless=new`) with its own profile in the temp folder, on a DevTools port that Chrome picks itself.
+4. Headless Chrome (`--headless=new`) with its own profile in the temp folder, on a DevTools port that Chrome picks itself. Motion is emulated as `prefers-reduced-motion: no-preference` (the machine's own setting is printed), so a machine with Reduce Motion on, as a CI runner may be, checks the same; PD's reduced-motion case emulates `reduce`.
 
 When the run ends, passed or failed, or on Ctrl-C, it stops Chrome and the hub, then deletes the temp folder. It never touches the live store or any other Chrome profile.
 

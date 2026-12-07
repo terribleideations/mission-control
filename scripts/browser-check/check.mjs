@@ -430,6 +430,11 @@ try {
   await send('Page.navigate', { url: run(['open', '--print']).url });
   await waitFor('live', async () => (await connTone()) === 'ok');
   await sleep(500);
+  // Motion as on a Mac with Reduce Motion off, whatever the machine's setting (a CI runner may
+  // have it on, and the phone drag's slide is turned off by it). PD's reduced-motion case asks
+  // for `reduce` itself.
+  console.log('  (this machine: prefers-reduced-motion: reduce is ' + (await js(`matchMedia('(prefers-reduced-motion: reduce)').matches`)) + '; the check uses no-preference)');
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
 
   // --- 14: an alert before the permission is answered -----------------------------------------
   const above = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Hotfix the login loop', why: 'prod is down', urgency: { level: 'now' }, position: 1 }));
@@ -4182,7 +4187,7 @@ try {
     await waitFor('the reduced-motion drop', async () => pdRanks(pdFill[19]).length === 1);
     await waitFor('drawn at the gap', async () => landedAt(pdFill[19], g4));
     ok('PD with reduced motion the rows part without a slide, and the row lands where the gap was', gapOk(g4) && g4.dur === '0s' && pdRanks(pdFill[19]).length === 1 && (await landedAt(pdFill[19], g4)), { g4, order: await order() });
-    await send('Emulation.setEmulatedMedia', { features: [] });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
 
     // touchcancel: put back, nothing sent.
     let before = await order();
