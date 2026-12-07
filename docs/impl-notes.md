@@ -959,7 +959,7 @@ Signed off by the design session and approved. Messages are page only: the store
 `.github/workflows/check.yml`, on a pull request and on a push to main. It reads the repo only (`contents: read`), uses no secrets and never `pull_request_target`. Its only action is `actions/checkout`, pinned by commit. Rust is the version in `.mise.toml`, installed with rustup.
 
 - **hub** (macos-latest): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
-- **browser check** (ubuntu-latest; the hub builds and runs there unchanged): `cargo build`, then `scripts/browser-check/check.mjs` with the runner's Node (22 or later) and Chrome, and sqlite3.
+- **browser check** (macos-latest): `cargo build`, then `scripts/browser-check/check.mjs` with the runner's Node (22 or later), Chrome and sqlite3. Not Ubuntu: there the hub builds and runs unchanged, but two cases fail on Linux Chrome's layout (its fonts set the text differently: the phone card's details fit at full height, so they cannot be scrolled before the keyboard comes up; and a drag in Up next does not land).
 - **mac window** (macos-latest): the mac crate's fmt, clippy and build, then `mac/check.sh`.
 
 The logs are public: tests and checks print only their scratch data.

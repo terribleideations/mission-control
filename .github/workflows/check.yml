@@ -40,7 +40,8 @@ jobs:
 
   browser:
     name: browser check
-    runs-on: ubuntu-latest
+    # macOS, as locally: on Ubuntu two cases differ (Linux fonts lay the page out differently).
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,13 +57,12 @@ jobs:
         run: |
           node --version
           node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)'
-          google-chrome --version
-          command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y sqlite3; }
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
           sqlite3 -version
       - name: build
         run: cargo build
       - name: browser check
-        run: CHROME="$(command -v google-chrome)" node scripts/browser-check/check.mjs
+        run: node scripts/browser-check/check.mjs
 
   window:
     name: mac window (fmt, clippy, build, check)
