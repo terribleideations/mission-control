@@ -1497,6 +1497,45 @@ try {
     const tokBubble = await tokens('#card');
     ok('CB each token colour in a message is 4.5:1 or more on the code background, and none is red, amber or question blue', want.every((k) => tokBubble[k] && tokBubble[k].r >= 4.5 && !tokBubble[k].banned) && Object.values(tokBubble).every((t) => t.r >= 4.5 && !t.banned), tokBubble);
 
+    // Each token colour on both code backgrounds, --sub (docs) and --bg (bubbles), from the
+    // variables themselves.
+    const tokBoth = await js(`(() => {
+      const parse = (c) => { const m = c && c.match(/rgba?\\(([^)]+)\\)/); const p = m[1].split(/[\\s,/]+/).filter(Boolean).map(Number); return { r: p[0], g: p[1], b: p[2] }; };
+      const lum = (c) => [c.r, c.g, c.b].map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); }).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+      const d = document.createElement('i'); document.body.appendChild(d);
+      const col = (v) => { d.style.color = 'var(' + v + ')'; return getComputedStyle(d).color; };
+      const bgs = { sub: col('--sub'), bg: col('--bg') };
+      const out = {};
+      for (const t of ['comment', 'string', 'keyword', 'number', 'title', 'addition', 'deletion']) {
+        const c = col('--tok-' + t);
+        out[t] = { color: c, sub: Math.round(ratio(parse(c), parse(bgs.sub)) * 100) / 100, bg: Math.round(ratio(parse(c), parse(bgs.bg)) * 100) / 100 };
+      }
+      d.remove();
+      return out;
+    })()`);
+    ok('CB each token colour is 4.5:1 or more on both code backgrounds, --sub and --bg', Object.keys(tokBoth).length === 7 && Object.values(tokBoth).every((t) => t.sub >= 4.5 && t.bg >= 4.5), tokBoth);
+    // The code background differs from its bubble's, in the agent's bubble and the user's,
+    // with the default accent and with the second test accent's tint (#b79bff at 17% over
+    // --bg, as src/config.rs makes it; the user's bubble follows the accent).
+    const codeVsBubble = () => js(`(() => {
+      const pick = (who) => {
+        const m = [...document.querySelectorAll('#card .msg.from-' + who)].filter((x) => x.querySelector('pre.code-block')).pop();
+        if (!m) return null;
+        const bubble = getComputedStyle(m.querySelector('.bubble')).backgroundColor;
+        return { bubble, block: getComputedStyle(m.querySelector('pre.code-block')).backgroundColor, inline: m.querySelector('code.inline-code') ? getComputedStyle(m.querySelector('code.inline-code')).backgroundColor : null };
+      };
+      return { agent: pick('agent'), user: pick('user') };
+    })()`);
+    const differs = (x) => !!x && !!x.agent && !!x.user && ['agent', 'user'].every((w) => x[w].block !== x[w].bubble && (x[w].inline === null || x[w].inline !== x[w].bubble));
+    const dflt = await codeVsBubble();
+    const secondTint = hexRgb('#b79bff').map((a, i) => Math.round([8, 22, 26][i] + 0.17 * (a - [8, 22, 26][i])));
+    await js(`document.documentElement.style.setProperty('--accent-tint', 'rgb(${secondTint.join(', ')})')`);
+    await sleep(100);
+    const second = await codeVsBubble();
+    await js(`document.documentElement.style.removeProperty('--accent-tint')`);
+    ok('CB the code background differs from the bubble\'s, the agent\'s and the user\'s, with the default and the second accent', differs(dflt) && differs(second) && second.user.bubble !== dflt.user.bubble, { dflt, second });
+
     // The row's preview (General's): words, never a fence; all code shows its first line.
     run(['say'], JSON.stringify({ text: 'See this:\n' + F + 'sh\ngit log\n' + F }));
     await waitFor('the mixed preview', async () => (await js(`document.getElementById('general-preview').textContent`)) === 'See this:', 6000);

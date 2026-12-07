@@ -114,7 +114,7 @@ The numbers are Codex review 3 findings.
   - Redo: after a partial undo, of a Decide (the same words); two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
   - Not checked: Done or Not mine on a Later item, "reopened (was later)". A Later card offers only Put back, so the page never sends one.
   - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
-- **CB, code blocks** (16 checks; one item's thread, General, a shared doc):
+- **CB, code blocks** (18 checks; one item's thread, General, a shared doc):
   - An agent message with fenced blocks: rust is highlighted (keyword, string, number, comment, title); no language and an unknown one (`nosuchlang`) are plain monospace; `TS` is highlighted through hljs's alias lookup; every block keeps `white-space: pre`, scrolls sideways and has its own background, not the bubble's; the fence lines are not shown.
   - Inside code a URL is not a link; outside it still is. A pair of backticks is inline code, not highlighted; a lone backtick stays as typed. An unclosed fence runs to the end of the message.
   - A script tag and an `onerror` attribute, inside and outside a block, are shown as text and nothing runs. A regression guard: message text was always text, so it passes on the page before code blocks too.
@@ -123,6 +123,8 @@ The numbers are Codex review 3 findings.
   - At 380 px a 300-character code line scrolls inside its block and the page does not scroll sideways.
   - A shared doc: the rust block keeps `language-rust` and is highlighted, a `bad.name` block has no class; inline code in a doc and in a message have the same font, size, colour, radius and padding.
   - Each token colour (comment, string, keyword, number, title, diff addition and deletion), in a message and in a doc, is at least 4.5:1 on what is behind it, and none is the red, the amber or the question blue.
+  - Each `--tok-*` colour, read from the variables, is at least 4.5:1 on both code backgrounds, `--sub` (docs) and `--bg` (bubbles).
+  - In the agent's bubble and the user's, a block's and inline code's background differ from the bubble's, with the default accent and again with the second test accent's tint (`#b79bff` at 17% over `--bg`, set on `--accent-tint` in the page and then removed).
 - **TF, 24-hour clock times**: with Chrome's locale set to en-US (12-hour; the same time without the page's option shows PM) and New York's time zone, a card's deadline after noon shows 14:05 with no AM or PM, and one just after midnight 00:07, not 24:07 or 12:07.
 - **DW, Decide without words** (focus-undo part C):
   - A question with a reply and then Decide on an empty box: its card from Waiting says "Decided in the app: <the reply>", and the thread's last message is the user's "Decided", with no words.
