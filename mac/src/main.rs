@@ -14,6 +14,7 @@
 //! The menu bar and the Dock show the urgent count, read from `/state` every 2 s, with the
 //! window open or closed. Closing the window hides it; Quit (in the menu bar menu) ends the app.
 //! The global shortcut ([`shortcut::SHOW`], ⌃⌥M) brings the window forward from anywhere.
+//! The menu bar is Tauri's default, with Edit's Undo and Redo the page's own ([`menu`]).
 //!
 //! Notifications: the page applies its alert rule and, in the window, calls [`notify`] rather
 //! than a browser notification. A click on one shows the window with that item's card open
@@ -25,6 +26,7 @@ compile_error!("release builds need the custom-protocol feature (on by default; 
 
 mod alerts;
 mod http;
+mod menu;
 mod paths;
 #[cfg(debug_assertions)]
 mod probe;
@@ -644,6 +646,9 @@ fn tray_icon() -> tauri::Result<Image<'static>> {
 fn main() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        // The default menu bar, with Edit's Undo and Redo the page's (⌘Z, ⇧⌘Z).
+        .menu(menu::build)
+        .on_menu_event(|app, e| menu::chosen(app, e.id().as_ref()))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -741,6 +746,12 @@ fn main() {
             log(&format!("tauri dev mode: {}", tauri::is_dev()));
             #[cfg(debug_assertions)]
             probe::write(&format!("tauri dev mode: {}", tauri::is_dev()));
+            #[cfg(debug_assertions)]
+            if let Some(m) = app.menu() {
+                for line in menu::describe(&m) {
+                    probe::write(&line);
+                }
+            }
             #[cfg(debug_assertions)]
             probe::write(&format!("shortcut {}: {registered:?}", shortcut::SHOW));
 

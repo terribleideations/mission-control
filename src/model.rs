@@ -424,8 +424,9 @@ pub struct Event {
     pub event_type: EventType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
-    /// message `{text}`, later `{until}`, decide `{optionId}` or `{text}`, add `{title, note?}`,
-    /// otherwise `{}`.
+    /// message `{text}`, later `{until}`, decide `{optionId}`, `{text}` or neither (pictures may go with words or alone), add `{title, note?}`,
+    /// rank as `move_in_queue` saves it, otherwise `{}`. A reopen, putback, start or later
+    /// that undoes a user action (⌘Z) also carries `undoes`, that action's event id.
     #[serde(default = "empty_object")]
     pub payload: Value,
     pub status: EventStatus,
@@ -515,18 +516,24 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
         v.as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
     });
+    // ⌘Z (focus-undo part B): the event a reopen, putback, start or later undoes.
+    let undoes_ok = obj.get("undoes").is_none_or(Value::is_string);
     let ok = match t {
         EventType::Message => is_str("text") && only(&["text", "images"]) && images_ok,
         EventType::Later => {
-            only(&["until"])
+            only(&["until", "undoes"])
+                && undoes_ok
                 && obj
                     .get("until")
                     .and_then(Value::as_str)
                     .is_some_and(|s| Timestamp::parse_stored(s).is_ok())
         }
+        // An option, words (with pictures), or neither (Decide on an empty box: the user's
+        // latest messages are the decision), pictures alone included.
         EventType::Decide => {
             (is_str("optionId") && only(&["optionId"]))
                 || (is_str("text") && only(&["text", "images"]) && images_ok)
+                || (only(&["images"]) && images_ok)
         }
         EventType::Add => {
             is_str("title")
@@ -560,6 +567,7 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                 && id_or_null("above")
                 && id_or_null("below")
         }
+        EventType::Start | EventType::Putback | EventType::Reopen => only(&["undoes"]) && undoes_ok,
         _ => obj.is_empty(),
     };
     (!ok).then(|| format!("payload does not fit type {t}"))
@@ -1053,6 +1061,8 @@ mod tests {
         assert!(payload_problem(EventType::Message, &json!({})).is_some());
         assert!(payload_problem(EventType::Decide, &json!({"optionId": "a"})).is_none());
         assert!(payload_problem(EventType::Decide, &json!({"text": "yes"})).is_none());
+        assert!(payload_problem(EventType::Decide, &json!({})).is_none());
+        assert!(payload_problem(EventType::Decide, &json!({"images": []})).is_some());
         assert!(
             payload_problem(EventType::Decide, &json!({"text": "y", "optionId": "a"})).is_some()
         );

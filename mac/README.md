@@ -10,6 +10,8 @@ no token and no pairing.
   menu, ends the app.
 - **Menu bar and Dock.** The urgent count, refreshed every 2 s, with `!` when the channel is off
   or an event is stuck, and `–` when the hub is down.
+- **Menu.** The system's default menu bar, except Edit's Undo (⌘Z) and Redo (⇧⌘Z): they undo
+  the window's last action and redo the last undo (`src/menu.rs`), not the text in a box.
 - **Shortcut.** ⌃⌥M brings the window forward from anywhere. The key is one constant,
   `SHOW` in `src/shortcut.rs`. If another app holds it, the menu's first line says so.
 - **Notifications.** The hub decides when to alert: an item that becomes `now` through the agent

@@ -8,6 +8,8 @@
 //! - `<dir>/show` really shows the window (then is deleted; only with the user expecting it);
 //! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
 //!   stays hidden, as above);
+//! - `<dir>/menu` holds a menu item's id: the app acts as if it were chosen (`menu::chosen`,
+//!   the menu event's own handler);
 //! - a page script may report text through the `probe` command, appended to `probe.log`.
 
 use std::io::Write;
@@ -77,6 +79,11 @@ pub fn start(app: AppHandle) {
                 write(&format!("[{}] show", now_ms()));
                 let h = app.clone();
                 let _ = app.run_on_main_thread(move || crate::really_show(&h));
+            }
+            if let Ok(id) = std::fs::read_to_string(dir.join("menu")) {
+                let _ = std::fs::remove_file(dir.join("menu"));
+                write(&format!("menu chosen {}", id.trim()));
+                crate::menu::chosen(&app, id.trim());
             }
             if let Ok(id) = std::fs::read_to_string(dir.join("click")) {
                 let _ = std::fs::remove_file(dir.join("click"));

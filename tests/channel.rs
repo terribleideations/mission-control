@@ -1050,16 +1050,18 @@ async fn an_adapter_that_never_acks_is_cut_and_the_event_waits_for_the_next() {
     // Connects, then neither acks nor heartbeats.
     let mut raw = raw_connect(&hub, "ada").await;
     assert!(raw.deliver(Duration::from_secs(3)).await.is_some());
+    // The cut is timed by the stream ending, which spawns nothing: `status` runs `mc` on each
+    // poll, slow when the other tests load the machine.
     let t = Instant::now();
-    eventually(Duration::from_secs(5), "cut", || {
+    assert!(
+        raw.st.ends_within(Duration::from_secs(3)).await,
+        "its stream ends"
+    );
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    eventually(Duration::from_secs(5), "off", || {
         status(&hub)["channel"] == json!("off")
     })
     .await;
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    assert!(
-        raw.st.ends_within(Duration::from_secs(2)).await,
-        "its stream ends"
-    );
     let row = event_row(&hub.dir, &e);
     assert_eq!(
         (&row["status"], &row["stuck"]),

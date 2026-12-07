@@ -73,13 +73,30 @@ pub fn read_event(v: Value) -> Result<EventInput> {
         }
     }
     validate::record_id(&id)?;
+    // ⌘Z: the user action this one undoes (`undo_of` checks the pair).
+    if let Some(u) = payload.get("undoes") {
+        let fits = matches!(
+            event_type,
+            EventType::Reopen | EventType::Putback | EventType::Start | EventType::Later
+        );
+        let id_ok = u.as_str().is_some_and(|u| validate::record_id(u).is_ok());
+        if !fits || !id_ok {
+            return Err(Error::rejected(
+                "payload.undoes is the event id of the user action a reopen, putback, start \
+                 or later undoes",
+                "payload",
+            ));
+        }
+    }
     // A move names only where it goes, and the level when it changes it (a drop under another
     // header, or the card's level menu, which names no position); the hub records where it
     // came from and its neighbours.
     if event_type == EventType::Rank {
         let o = payload.as_object();
-        let known =
-            o.is_some_and(|o| !o.is_empty() && o.keys().all(|k| k == "position" || k == "level"));
+        let known = o.is_some_and(|o| {
+            o.keys().any(|k| k == "position" || k == "level")
+                && o.keys().all(|k| k == "position" || k == "level")
+        });
         let position_ok = payload
             .get("position")
             .is_none_or(|p| p.as_i64().is_some_and(|p| p >= 1));
@@ -257,6 +274,12 @@ pub fn apply_event(
         });
     }
 
+    // ⌘Z: checked against the event it undoes and the item's state, not seenVersion.
+    let undo = match event.payload.get("undoes").and_then(Value::as_str) {
+        Some(u) => Some(undo_of(conn, &event, u)?),
+        None => None,
+    };
+
     let item = match input.event_type {
         EventType::Message => {
             // Any state, closed included; no item is the general thread.
@@ -332,7 +355,13 @@ pub fn apply_event(
             let pictures = live_pictures(state, &event.payload, now)?;
             event.insert(conn)?;
             decide(conn, now, &mut it, text.clone(), via, Some(&event.id))?;
-            user_message(conn, now, &event, format!("Decided: {text}"), pictures)?;
+            // An empty Decide: the thread's marker is "Decided", with no words.
+            let marker = if text.is_empty() {
+                "Decided".to_string()
+            } else {
+                format!("Decided: {text}")
+            };
+            user_message(conn, now, &event, marker, pictures)?;
             it
         }
         EventType::Rank => {
@@ -378,6 +407,14 @@ pub fn apply_event(
             let Some(mut it) = store::item(conn, id)? else {
                 return Ok(refused(format!("there is no item {id}"), None));
             };
+            // An undo: the item is still as the undone action left it (its state, and that
+            // action still the one that set it), whatever has changed its contentRev since.
+            if let Some(orig) = &undo
+                && (Some(it.state) != left_by(orig.event_type)
+                    || it.state_event.as_deref() != Some(orig.id.as_str()))
+            {
+                return Ok(not_undone(it));
+            }
             let (to, until) = match target(t, &event.payload, now)? {
                 Ok(x) => x,
                 Err(reason) => {
@@ -388,8 +425,8 @@ pub fn apply_event(
                 return Ok(refused(reason, Some(it)));
             }
             // The action binds to the item as the user saw it: a reopen, a new state or new
-            // wording since then refuses it.
-            if input.seen_version != Some(it.content_rev) {
+            // wording since then refuses it. (An undo was checked above instead.)
+            if undo.is_none() && input.seen_version != Some(it.content_rev) {
                 return Ok(changed_since_seen(it, t));
             }
             event.insert(conn)?;
@@ -453,6 +490,60 @@ fn refused(reason: String, item: Option<Item>) -> Applied {
         item,
         changed: false,
     }
+}
+
+/// The refusal for an undo whose item has changed since the action it undoes.
+fn not_undone(it: Item) -> Applied {
+    Applied::Refused {
+        reason: format!("{} changed since; not undone", it.id),
+        item: Some(it),
+        changed: true,
+    }
+}
+
+/// The state a user action leaves its item in, for the actions ⌘Z undoes by state.
+fn left_by(t: EventType) -> Option<State> {
+    match t {
+        EventType::Done => Some(State::Done),
+        EventType::Drop => Some(State::Dropped),
+        EventType::Decide => Some(State::Decided),
+        EventType::Later => Some(State::Deferred),
+        EventType::Start => Some(State::Doing),
+        EventType::Putback => Some(State::Open),
+        _ => None,
+    }
+}
+
+/// ⌘Z: the user action `undoes` names, checked against the undo itself. It must exist, be a
+/// user action (not a hub ping) on the same item, and this event must be its inverse: reopen
+/// for done, drop or decide; putback for later or start; start or later for putback. Anything else is a 400 on `payload`: the hub never takes the page's word for the pair.
+fn undo_of(conn: &Connection, event: &Event, undoes: &str) -> Result<Event> {
+    let bad = |why: &str| Error::rejected(format!("payload.undoes: {why}"), "payload");
+    let Some(orig) = event_by_id(conn, undoes)? else {
+        return Err(bad("no such event"));
+    };
+    if orig.device.is_none() || orig.event_type == EventType::Ping {
+        return Err(bad("not a user action"));
+    }
+    if orig.item_id.is_none() || orig.item_id != event.item_id {
+        return Err(bad("an action on another item"));
+    }
+    let inverse = match event.event_type {
+        EventType::Reopen => matches!(
+            orig.event_type,
+            EventType::Done | EventType::Drop | EventType::Decide
+        ),
+        EventType::Putback => matches!(orig.event_type, EventType::Later | EventType::Start),
+        EventType::Start | EventType::Later => orig.event_type == EventType::Putback,
+        _ => false,
+    };
+    if !inverse {
+        return Err(bad(&format!(
+            "{} does not undo {}",
+            event.event_type, orig.event_type
+        )));
+    }
+    Ok(orig)
 }
 
 /// The item as the transaction will commit it: due deferrals released, then read back.

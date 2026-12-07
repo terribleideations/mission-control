@@ -104,7 +104,9 @@ pub fn escape_markup(json: &str) -> String {
 /// The content's fields for one event, in order: `type`, then `item` (the item id, or null for
 /// the general thread), then what the user gave, as JSON keys:
 /// - message: `text`, the user's words exactly (empty for pictures only), then `images`;
-/// - decide: `text` (their words) then `images`, or `option` (the option id, never its label);
+/// - decide: `text` (their words) then `images`, or `option` (the option id, never its label),
+///   or neither (an empty Decide: the user's latest messages in the thread are the decision),
+///   with `images` if it carried pictures;
 /// - `images`, when the user sent pictures: each one's full path in `<state>/uploads/`, made
 ///   by the hub from names it made itself, so nothing in it is the user's typing;
 /// - add: `title`, as they typed it;
@@ -136,12 +138,15 @@ fn content_fields(ev: &Event, state: &Path) -> Vec<(&'static str, String)> {
         }
         EventType::Add => put("title", p("title")),
         EventType::Later => put("until", p("until")),
-        EventType::Decide => match p("text") {
-            Some(t) => {
+        // Words (and pictures), an option, or neither: an empty Decide, which the agent reads
+        // as "the user's latest messages in the thread are the decision" (its pictures, if any).
+        EventType::Decide => match (p("text"), p("optionId")) {
+            (Some(t), _) => {
                 put("text", Some(t));
                 put("images", images);
             }
-            None => put("option", p("optionId")),
+            (None, Some(o)) => put("option", Some(o)),
+            (None, None) => put("images", images),
         },
         EventType::Rank if p("from").is_some() && p("to").is_some() => {
             put("from", p("from"));

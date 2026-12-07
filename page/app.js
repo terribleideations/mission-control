@@ -169,6 +169,9 @@
   // Recently closed shows the newest this many; "Show all N" lists the rest of the week.
   const CLOSED_SHOWN = 5;
 
+  // A pointer click on a button is being handled (see bindStatic).
+  const clicking = { now: false };
+
   const app = {
     state: null, // the last /state body
     filter: 'all',
@@ -724,7 +727,9 @@
 
   function when(ts) {
     const d = new Date(ts);
+    // 24-hour clock times, whatever the locale (h23: 00:07, never 24:07 or 12:07 AM).
     return d.toLocaleString(undefined, {
+      hourCycle: 'h23',
       weekday: 'short',
       day: 'numeric',
       month: 'short',
@@ -1325,7 +1330,19 @@
         store('draft:' + key, ta.value);
         keepDraftRev(key, ta.value);
       });
-      if (key !== GENERAL) ta.addEventListener('focus', () => fold.composerFocus(key));
+      if (key !== GENERAL) {
+        ta.addEventListener('focus', () => fold.composerFocus(key));
+        // Put there by the page (focusComposer), the box folds the card when the user goes to
+        // type: the first keystroke or press in it. On the phone the page's focus never folds.
+        const going = () => {
+          if (!ta.quietFocus) return;
+          ta.quietFocus = false;
+          if (!narrow()) fold.composerFocus(key);
+        };
+        ta.addEventListener('input', going);
+        ta.addEventListener('pointerdown', going);
+        ta.addEventListener('blur', () => { ta.quietFocus = false; });
+      }
       c = { key: key, ta: ta };
       attach.setup(c);
       c.reply = el('button', {
@@ -1398,19 +1415,22 @@
   }
 
   // Reply sends a message; Decide sends a decision with the words exactly as typed. Either
-  // carries the box's pictures; a Reply may be pictures alone, a decision needs its words.
+  // carries the box's pictures; a Reply may be pictures alone. Decide on a blank box sends no
+  // words (its pictures, if any): the user's latest messages in the thread are the decision.
   async function send(c, type) {
     const text = c.ta.value;
     const pics = attach.ready(c);
     if (app.sending[c.key] !== undefined || attach.uploading(c) || attach.failed(c)) return;
-    if (!text.trim() && (type === 'decide' || !pics.length)) return;
+    const blank = !text.trim();
+    if (blank && type !== 'decide' && !pics.length) return;
     const it = c.key === GENERAL ? null : findItem(c.key);
     if (c.key !== GENERAL && !it) return;
     // The reader's own message: the thread follows it to the bottom.
     if (panes[c.key]) toBottom(panes[c.key]);
-    const payload = { text: text };
+    const wordless = blank && type === 'decide';
+    const payload = wordless ? {} : { text: text };
     if (pics.length) payload.images = pics;
-    await act(type, it, payload, { draft: c.key, sent: text, refocus: true });
+    await act(type, it, payload, { draft: c.key, sent: wordless ? '' : text, refocus: true });
   }
 
   // Puts the cursor back in the reply box of the card on screen (after Reply or Done). The page
@@ -1418,8 +1438,38 @@
   function focusComposer() {
     const ta = (app.screen === 'chat' ? byId('general') : byId('card')).querySelector('.card-composer textarea');
     if (!ta || ta.readOnly) return;
+    if (document.activeElement === ta) return;
     fold.quiet = true;
     try { ta.focus(); } finally { fold.quiet = false; }
+    ta.quietFocus = document.activeElement === ta;
+  }
+
+  // Where the focus goes after the user's own open, click or action (never after a pushed update
+  // or a redraw): into the reply box on screen, quietly (focusComposer), so typing goes there and
+  // Space never presses a button again. With no box to type in (a closed card's box is
+  // closed, or no card) nothing has the focus: whatever had it, a clicked button included,
+  // lets go. Not on the phone layout, where the focus would bring up the keyboard unasked.
+  // While something the user opened is still open (Later's choices, a menu, Add, the status
+  // sheet, a doc, pairing) it keeps the focus; it comes here when that closes.
+  // `opened`: the user opened a card or General, which takes the focus from wherever it is.
+  // Otherwise (after a click or an action) a text field the user is in (search, Add) keeps it.
+  function landFocus(opened) {
+    if (narrow() || somethingOpen()) return;
+    const a = document.activeElement;
+    const field = !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable);
+    if (!opened && field && !a.classList.contains('reply')) return;
+    const pane = app.screen === 'chat' ? byId('general') : byId('card');
+    const it = app.screen === 'chat' ? null : current();
+    const ta = pane.hidden || (it && CLOSED.includes(it.state)) ? null : pane.querySelector('.card-composer textarea');
+    if (ta && !ta.readOnly) {
+      if (a !== ta) focusComposer();
+      return;
+    }
+    if (a && a !== document.body) a.blur();
+  }
+
+  function somethingOpen() {
+    return !!(app.laterFor || app.menuFor || app.levelFor || app.adding || app.sheet || docView.isOpen() || !byId('pair-phone').hidden);
   }
 
   // Done on the card on screen, if it offers Done (questions close with Decide instead). Not
@@ -1432,30 +1482,17 @@
   }
 
   // The card's final action, for ⌘/Ctrl+Enter. On an open question it is Decide, with the
-  // reply box's text as the decision and its pictures; with a blank box nothing is sent (never
-  // an empty decision) and a hint says what is missing. On any other card it is Done (doneShortcut). On General, nothing. Returns whether
-  // the key was used.
+  // reply box's text as the decision and its pictures; with a blank box it decides with no
+  // words (the user's latest messages are the decision). On any other card it is Done
+  // (doneShortcut). On General, nothing. Returns whether the key was used.
   function finalShortcut() {
     if (!cardOnScreen()) return false;
     const it = findItem(byId('card').dataset.item);
     const c = it ? composers[it.id] : null;
     if (!c || it.kind !== 'question' || c.decide.hidden) return doneShortcut();
     if (c.decide.disabled) return true;
-    if (!c.ta.value.trim()) {
-      decideHint(c, it);
-      return true;
-    }
     send(c, 'decide');
     return true;
-  }
-
-  function decideHint(c, it) {
-    c.hint.textContent = (it.options || []).length ? 'Type your decision, or pick an option' : 'Type your decision first';
-    c.hint.hidden = false;
-    clearTimeout(c.hintTimer);
-    c.hintTimer = setTimeout(() => {
-      c.hint.hidden = true;
-    }, 4000);
   }
 
   // Keyboard (slice 6, the keys known from Slack):
@@ -1465,13 +1502,25 @@
   // - ⌘/Ctrl+Enter outside a text field or in the card's own box is the card's final action
   //   (finalShortcut): Decide with the box's words and pictures on an open question, Done on
   //   any other card, nothing on General. ⌘⇧↩ does nothing.
-  // - Outside a text field: D is Done (never Decide: a single unmodified key never sends a
-  //   decision), N opens the first item in Up next, and G or C opens General.
+  // - No key without ⌘ is a page key (Esc, which closes things, aside): every shortcut uses ⌘.
+  //   Opening a card puts the cursor in its reply box (landFocus), so a letter typed right
+  //   after ⌘J or ⌘G is always text. Search is ⌘F; Add is the + button, and ⌘N in the window.
   function onKey(e) {
     if (e.isComposing || e.keyCode === 229 || e.repeat) return;
     const mod = e.metaKey || e.ctrlKey;
     const t = e.target;
     const typing = t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable);
+    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
+    // is (a reply box, search, Add's title): never the browser's text undo. In the window the
+    // Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo (undoKey, as here), so
+    // the keydown leaves them to the menu: nothing runs twice.
+    if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+      if (location.protocol === 'mc:') return;
+      if (undoKey(e.shiftKey)) {
+        e.preventDefault();
+        return;
+      }
+    }
     if (docView.isOpen() && docKey(e, mod, typing)) return;
     // ⌘J / ⌘K: the next or previous row shown, across the sections. ⌘G: General. ⌘R: reload (the window app
     // has no reload of its own). All work from anywhere, a text box included.
@@ -1492,6 +1541,14 @@
         location.reload();
         return;
       }
+      // ⌘N: Add, in the window only (in a browser it stays the browser's), from anywhere, a
+      // reply box included (its draft stays). Add already open: the cursor goes to its title.
+      if (k === 'n' && location.protocol === 'mc:') {
+        e.preventDefault();
+        if (app.adding) byId('add-title').focus();
+        else openAdd();
+        return;
+      }
     }
     // The card's keys work outside any text field, or in the card's own reply box; typed in
     // Add, a filter or General's box they are that field's, never the card's.
@@ -1504,13 +1561,15 @@
       if ((!typing || inCardBox(t)) && moveShortcut(e.key === 'ArrowUp' ? -1 : 1)) e.preventDefault();
       return;
     }
-    if (e.key === 'Escape' && (app.sheet || app.adding || app.menuFor || app.levelFor)) {
+    if (e.key === 'Escape' && (app.sheet || app.adding || app.menuFor || app.levelFor || app.laterFor)) {
       e.preventDefault();
       app.sheet = false;
       app.adding = false;
       app.menuFor = null;
       app.levelFor = null;
+      app.laterFor = null;
       render();
+      landFocus(true);
       return;
     }
     if (e.key === 'Escape' && !byId('pair-phone').hidden) {
@@ -1536,6 +1595,7 @@
       e.preventDefault();
       setQuery('');
       t.blur();
+      landFocus(true);
       return;
     }
     if (mod && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F')) {
@@ -1543,35 +1603,25 @@
       focusSearch();
       return;
     }
-    if (!typing && !mod && !e.altKey && (e.key === '+' || e.key === '=')) {
-      e.preventDefault();
-      openAdd();
-      return;
-    }
-    if (typing || mod || e.altKey || e.shiftKey) return;
-    if (e.key === '/') {
-      e.preventDefault();
-      focusSearch();
-    } else if (e.key === 'd' || e.key === 'D') {
-      if (doneShortcut()) e.preventDefault();
-    } else if (e.key === 'n' || e.key === 'N') {
-      e.preventDefault();
-      openFirst();
-    } else if (e.key === 'c' || e.key === 'C' || e.key === 'g' || e.key === 'G') {
-      e.preventDefault();
-      showScreen('chat');
-    }
   }
 
-  // A doc on screen: the card's keys (Done, Decide, moves, the next card, General) do nothing,
+  // ⌘Z (redo false) or ⇧⌘Z (redo true), from the key or the window's Edit menu. Not on the
+  // phone layout, where the keys stay the system's: false.
+  function undoKey(redo) {
+    if (narrow()) return false;
+    if (redo) undo.redo();
+    else undo.undo();
+    return true;
+  }
+
+  // A doc on screen: the card's keys (Done, Decide, moves, the next card, General, Add) do nothing,
   // and Esc is Back (after what Esc closes first: the sheet, Add, a menu, pairing, the search
   // box's text). True when the key is used up here.
   function docKey(e, mod, typing) {
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-    if (mod && !e.altKey && !e.shiftKey && (k === 'j' || k === 'k' || k === 'g')) return true;
+    if (mod && !e.altKey && !e.shiftKey && (k === 'j' || k === 'k' || k === 'g' || k === 'n')) return true;
     if (k === 'Enter' && mod) return true;
     if (e.altKey && (k === 'ArrowUp' || k === 'ArrowDown')) return true;
-    if (!typing && !mod && !e.altKey && !e.shiftKey && ['d', 'n', 'g', 'c'].includes(k)) return true;
     if (k === 'Escape' && !typing && !app.sheet && !app.adding && !app.menuFor && !app.levelFor && byId('pair-phone').hidden && !drag.on) {
       e.preventDefault();
       docView.back();
@@ -2117,19 +2167,25 @@
   // opts: {draft, sent} for a reply box (only `sent` leaves the box once saved), {body} to
   // resend a kept event. Returns true when the action was saved.
   // opts.refocus: put the cursor back in the box of the card on screen afterwards, if the user
-  // is still where the action started and has not put the focus anywhere else meanwhile.
+  // is still where the action started and has not put the focus anywhere else meanwhile. An
+  // action the user started with a click does the same (landFocus), on the card it ends on.
   async function act(type, it, payload, opts) {
     opts = opts || {};
     if (app.busy) return false;
     // Where the action starts, taken before the draft goes as a Reply (replyFirst): leaving
     // and coming back while that is on its way counts as leaving. See stillHere.
     const view = {
+      click: clicking.now,
       opening: app.opening,
       here: !!it && cardOnScreen() && !!current() && current().id === it.id,
       closed: !!it && CLOSED.includes((findItem(it.id) || it).state),
     };
     const ok = await actSend(type, it, payload, opts, view);
-    if (opts.refocus && app.opening === view.opening && focusUnmoved()) focusComposer();
+    if ((opts.refocus || view.click) && app.opening === view.opening && focusUnmoved()) {
+      if (narrow()) {
+        if (opts.refocus) focusComposer();
+      } else landFocus(false);
+    }
     return ok;
   }
 
@@ -2157,13 +2213,144 @@
     return !item || view.closed || !CLOSED.includes(item.state) || item.state === undefined;
   }
 
+  // ---------------------------------------------------------------------------------------
+  // ⌘Z and ⇧⌘Z (focus-undo part B; the Mac page and window). A stack, for this window and
+  // until a reload, of every action it sent but a move (drags, Alt+↑/↓ and level changes are
+  // not in it: ⌘Z passes over them). ⌘Z takes the newest: an undoable action is undone
+  // (the first step names it in `payload.undoes`, which the hub checks against the item's
+  // state instead of seenVersion), its card opens and a note says what happened; anything
+  // else is a named stop, dropped, so the next ⌘Z goes on to the one before. Never skipped
+  // silently. ⇧⌘Z sends again, as a new ordinary action, what the last ⌘Z undid.
+  const undo = {
+    done: [], // {type, itemId, eventId, payload (as sent), event (as saved), was}
+    redone: [], // the entries the ⌘Z presses undid, newest last
+    running: false,
+    STOPS: {
+      message: 'A sent message can\'t be undone',
+      add: 'Add can\'t be undone',
+      reopen: 'Reopen can\'t be undone',
+      bring: 'Bring to queue can\'t be undone',
+    },
+    snapshot(x) {
+      return { state: x.state, rank: x.rank, level: x.urgency ? x.urgency.level : null, until: x.deferUntil || null };
+    },
+    record(type, body, event, was) {
+      undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
+    },
+    // The action's name in a note: "Undid Done on D-12".
+    what(e, verb) {
+      return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
+    },
+    show(id, text, tone) {
+      if (id && findItem(id)) {
+        app.screen = 'next';
+        openCard(id, !visible().some((x) => x.id === id));
+      }
+      app.flash = { text: text, tone: tone };
+      render();
+    },
+    async undo() {
+      if (app.busy || undo.running) return;
+      const e = undo.done.pop();
+      if (!e) return;
+      if (undo.STOPS[e.type]) {
+        undo.show(null, undo.STOPS[e.type], 'warn');
+        return;
+      }
+      undo.running = true;
+      try {
+        const r = await undo.back(e);
+        if (r.undone) undo.redone.push(e);
+        undo.show(e.itemId, r.note, r.tone);
+      } finally {
+        undo.running = false;
+      }
+    },
+    // One step of an undo or a redo: `act` with its answer kept.
+    async step(type, it, payload, opts) {
+      const result = {};
+      const ok = await act(type, it, payload, Object.assign({ result: result }, opts));
+      return { ok: ok, status: result.status, body: result.body || {} };
+    },
+    // Undoes `e`. {undone, note, tone}.
+    async back(e) {
+      const id = e.itemId;
+      const it = findItem(id) || { id: id, contentRev: 1 };
+      const was = e.was || {};
+      const first = { undoes: e.eventId };
+      const quiet = { undoing: true, seenVersion: it.contentRev || 1 };
+      let r;
+      if (['done', 'drop', 'decide'].includes(e.type)) {
+        r = await undo.step('reopen', it, first, quiet);
+      } else if (e.type === 'later' || e.type === 'start') {
+        r = await undo.step('putback', it, first, quiet);
+      } else if (e.type === 'putback') {
+        r = was.state === 'deferred' && was.until ? await undo.step('later', it, Object.assign({ until: was.until }, first), quiet) : await undo.step('start', it, first, quiet);
+      } else {
+        return { undone: false, note: 'Nothing to undo', tone: 'warn' };
+      }
+      if (!r.ok) {
+        const note = r.status === 409 && r.body.changed ? id + ' changed since; not undone' : 'Not undone: ' + (r.body.reason || r.body.error || 'the hub did not answer');
+        return { undone: false, note: note, tone: 'error' };
+      }
+      const decided = e.type === 'decide';
+      const lead = decided ? 'Reopened ' + id : undo.what(e, 'Undid');
+      const tail = decided ? '. Your decision had already been sent.' : '';
+      // Done or Not mine on an item that was waiting or deferred: back to the queue only.
+      if (!decided && (was.state === 'waiting' || was.state === 'deferred') && ['done', 'drop'].includes(e.type)) {
+        return { undone: true, note: lead + ': reopened (was ' + (was.state === 'waiting' ? 'waiting' : 'later') + ')', tone: 'ok' };
+      }
+      if (['done', 'drop'].includes(e.type) && was.state === 'doing') {
+        const s = await undo.step('start', findItem(id) || it, {}, { undoing: true });
+        if (!s.ok) return { undone: true, note: lead + ', but it is in Up next, not back in Doing', tone: 'warn' };
+        return { undone: true, note: lead, tone: 'ok' };
+      }
+      if (['done', 'drop', 'decide'].includes(e.type) && was.rank) {
+        const now = findItem(id);
+        if (now && (now.rank !== was.rank || (was.level && now.urgency.level !== was.level))) {
+          const ok = await moveTo(now, was.rank, was.level, { undoing: true });
+          const after = findItem(id);
+          if (!ok && after && after.rank !== was.rank) {
+            const where = 'at the top of ' + LEVEL_NAME[after.urgency.level] + ', not back in its place';
+            return { undone: true, note: (decided ? lead + ' ' + where + tail : lead + ', but it is ' + where), tone: 'warn' };
+          }
+        }
+      }
+      return { undone: true, note: lead + tail, tone: 'ok' };
+    },
+    // ⇧⌘Z: the last undone action again, as a new ordinary action on the item as it is now.
+    async redo() {
+      if (app.busy || undo.running) return;
+      const e = undo.redone.pop();
+      if (!e) return;
+      undo.running = true;
+      try {
+        const it = findItem(e.itemId);
+        let r;
+        if (!it) {
+          r = { ok: false, body: { reason: e.itemId + ' is not on the page' } };
+        } else {
+          const payload = Object.assign({}, e.payload);
+          r = await undo.step(e.type, it, payload, { redo: true, seenVersion: it.contentRev });
+        }
+        if (r.ok) undo.show(e.itemId, undo.what(e, 'Redid'), 'ok');
+        else undo.show(e.itemId, 'Not redone: ' + (r.body.reason || r.body.error || 'the hub did not answer'), 'error');
+      } finally {
+        undo.running = false;
+      }
+    },
+  };
+
   async function actSend(type, it, payload, opts, view) {
     // Text left in the item's reply box goes first, as a Reply, so a note typed before Done
     // (or Later, Not mine, Start, Put back, Reopen) is never left behind. If it is not saved,
     // the action is not sent either: both stay as they are.
     // A move leaves the draft where it is: it changes only the item's place.
-    if (STATE_ACTIONS.includes(type) && type !== 'rank' && it && !opts.body && !(await replyFirst(it))) return false;
+    // An undo or redo leaves the box as it is (focus-undo part B).
+    if (STATE_ACTIONS.includes(type) && type !== 'rank' && it && !opts.body && !opts.undoing && !opts.redo && !(await replyFirst(it))) return false;
     const before = visible();
+    // The item as the page had it, for ⌘Z: where it was and in what state.
+    const was = it ? undo.snapshot(findItem(it.id) || it) : null;
     let body = opts.body;
     if (!body) {
       body = { id: newEventId(), type: type, payload: payload || {} };
@@ -2171,6 +2358,8 @@
       // Decide binds to the question as the user read it; a state action to the item as shown.
       if (type === 'decide') body.seenVersion = seenRev(it);
       else if (STATE_ACTIONS.includes(type)) body.seenVersion = it.contentRev;
+      // A redo takes the contentRev the page has now; an undo is checked by its state.
+      if (opts.seenVersion != null) body.seenVersion = opts.seenVersion;
     }
     const keep = 'pending:' + body.id;
     store(keep, JSON.stringify({ body: body, draft: opts.draft || null, sent: opts.sent || null }));
@@ -2215,8 +2404,18 @@
       return false;
     }
     store(keep, '');
+    if (opts.result) {
+      opts.result.status = res.status;
+      opts.result.body = res.body;
+    }
     if (res.status === 200) {
       const item = res.body.item;
+      // ⌘Z keeps each action this window sent (not a move, a resend after a reload, nor an
+      // undo's own steps); any new one but a redo ends what ⇧⌘Z could redo.
+      if (type !== 'rank' && !opts.body && !opts.undoing) {
+        undo.record(type, body, res.body.event, was);
+        if (!opts.redo) undo.redone = [];
+      }
       if (opts.draft) {
         clearSent(opts.draft, opts.sent, (body.payload && body.payload.images) || []);
         threads.load(opts.draft);
@@ -2368,7 +2567,7 @@
   // Moves `it` to `position` (and `level`, for a drop under another header or the level menu)
   // at once, as the hub will (ranks stay 1..n), then sends the move. The card on screen stays
   // the one it was. Not saved: the old order and level come back.
-  async function moveTo(it, position, level) {
+  async function moveTo(it, position, level, opts) {
     const s = app.state;
     // The state may have been replaced since the row was drawn: move the item as it is now.
     it = it && findItem(it.id);
@@ -2388,7 +2587,7 @@
     const payload = {};
     if (position != null) payload.position = position;
     if (to) payload.level = to;
-    const ok = await act('rank', it, payload);
+    const ok = await act('rank', it, payload, opts);
     app.moving = null;
     if (!ok) {
       const now = app.state;
@@ -3846,6 +4045,7 @@
     app.focus = focus ? { id: id, reason: null } : null;
     app.laterFor = null;
     render();
+    landFocus(true);
   }
 
   function row(it, cur, place) {
@@ -4077,7 +4277,7 @@
     // puts it first in Up next; Not mine drops it. Each reaches the agent as an event.
     if (it.state === 'waiting') {
       return [
-        showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (D or ⌘↩)'), '⌘↩'),
+        showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (⌘↩)'), '⌘↩'),
         actionButton('Bring to queue', 'bring', go('bring')),
         el('span', { cls: 'spacer' }),
         quiet(actionButton('Not mine', 'drop', go('drop'))),
@@ -4094,7 +4294,7 @@
       else if (it.kind === 'do') left.push(actionButton('Start', 'start', go('start')));
       // The cursor goes back to the box, but not on a narrow window: focus there would bring
       // up the phone's keyboard unasked.
-      left.push(showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (D or ⌘↩)'), '⌘↩'));
+      left.push(showKey(actionButton('Done', 'done', () => act('done', it, undefined, { refocus: !narrow() }), true, 'Done (⌘↩)'), '⌘↩'));
     }
     const toggleLater = () => {
       app.laterFor = app.laterFor === it.id ? null : it.id;
@@ -4341,7 +4541,8 @@
   // the receipt) away under the title, so the thread keeps its room (app.css .card.folded), at
   // every width. Folded by default for a closed item, open for
   // one still open (its options stay in reach); the user putting the cursor in the reply box
-  // folds it (not the page putting it back after Done); a tap on
+  // folds it; when the page put the cursor there (focusComposer), the first keystroke or press in
+  // the box does (not on the phone); a tap on
   // the title row or the chevron wins for that item for the rest of the page's life.
   const fold = {
     by: {}, // item id -> { folded, manual }
@@ -4646,15 +4847,28 @@
   const VIA = { option: 'in the app', decide: 'in the app', telegram: 'via Telegram', session: 'in the session' };
 
   // The decision's words, then how many pictures it carried; the pictures themselves are on the
-  // "Decided" message in the thread.
+  // "Decided" message in the thread. A Decide with no words shows the user's last message in
+  // the thread in their place, or just "Decided" when there is none.
   function decisionLine(it) {
     const n = Array.isArray(it.decisionImages) ? it.decisionImages.length : 0;
-    const parts = [
-      el('span', { cls: 'muted', text: 'Decided ' + (VIA[it.decision.via] || it.decision.via) + ': ' }),
-      el('q', { text: it.decision.text }),
-    ];
+    const words = decisionWords(it);
+    const parts = words
+      ? [el('span', { cls: 'muted', text: 'Decided ' + (VIA[it.decision.via] || it.decision.via) + ': ' }), el('q', { text: words })]
+      : [el('span', { cls: 'muted', text: 'Decided' })];
     if (n) parts.push(el('span', { cls: 'muted decision-pics-count', text: ' · ' + n + (n === 1 ? ' picture' : ' pictures') }));
     return el('p', { cls: 'decision' }, parts);
+  }
+
+  // The decision's words; for a Decide with none, the user's last message in the item's thread
+  // (not a "Decided" marker), or '' when there is none.
+  function decisionWords(it) {
+    if (it.decision.text) return it.decision.text;
+    const msgs = app.threads[it.id] || [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m.from === 'user' && m.text && !/^Decided($|: | \()/.test(m.text)) return m.text;
+    }
+    return '';
   }
 
   // The newest CLOSED_SHOWN closed items; "Show all N" lists every item closed this week.
@@ -4742,7 +4956,6 @@
   // ---------------------------------------------------------------------------------------
   // start
 
-  // N: the first item in Up next (in this filter), or the first in Doing when Up next is empty.
   // ⌘J/⌘K: every row shown, in list order (shownRows): one step from the open card, stopping
   // at either end, never unfolding anything. On General, or with the open card not among the
   // rows shown, it starts at the top.
@@ -4817,21 +5030,13 @@
     },
   };
 
-  function openFirst() {
-    const items = visible();
-    const first = items.find((x) => x.state !== 'doing') || items[0];
-    app.screen = 'next';
-    if (first) openCard(first.id, false);
-    else render();
-    threads.refresh();
-  }
-
   function showScreen(screen) {
     docView.dismiss();
     app.opened++;
     app.screen = screen;
     narrowView.open();
     render();
+    landFocus(true);
     threads.refresh();
   }
 
@@ -4876,6 +5081,8 @@
         render();
       }
     });
+    // ⌘N is Add in the window only (onKey); in a browser it stays the browser's.
+    if (location.protocol === 'mc:') byId('add-fab').title = 'Add my own item (⌘N)';
     byId('add-fab').addEventListener('click', () => {
       if (app.adding) {
         app.adding = false;
@@ -4927,12 +5134,34 @@
         input.value = '';
         app.adding = false;
         render();
+        landFocus(true);
       }
     });
     byId('pair-phone-btn').addEventListener('click', () => phone.open());
     byId('pair-phone-new').addEventListener('click', () => phone.open());
     byId('pair-phone-close').addEventListener('click', () => phone.close());
     document.addEventListener('keydown', onKey);
+    // A button clicked with the pointer never keeps the focus, or Space would press it again:
+    // once its own handler has run, the focus goes where landFocus says. If what it did opened
+    // something (Later's choices, a menu), the button lets go and the open thing keeps the
+    // focus. clicking.now tells act() the action came from a click, so the focus lands again
+    // when it finishes. A button pressed from the keyboard (detail 0) keeps its focus.
+    document.addEventListener(
+      'click',
+      (e) => {
+        const b = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (!b || !e.detail) return;
+        clicking.now = true;
+        setTimeout(() => {
+          clicking.now = false;
+          if (narrow()) return;
+          if (somethingOpen()) {
+            if (document.activeElement === b) b.blur();
+          } else landFocus(false);
+        }, 0);
+      },
+      true
+    );
     pageVersion.start();
     document.addEventListener('pointermove', drag.move);
     document.addEventListener('pointerup', (e) => drag.end(e, false));
@@ -4951,6 +5180,9 @@
     if (inWindow()) {
       window.mcOpenItem = alerts.fromApp;
       window.mcPendingOpen = takePendingOpen;
+      // The Edit menu's Undo and Redo (mac/src/menu.rs) run these, by key or by click.
+      window.mcUndo = () => undoKey(false);
+      window.mcRedo = () => undoKey(true);
     }
     await pairFromFragment();
     render();

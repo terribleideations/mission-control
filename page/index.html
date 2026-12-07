@@ -61,12 +61,12 @@
     <button type="button" data-filter="review" class="kind-chip kind-chip-review">Reviews</button>
     <button type="button" data-filter="do" class="kind-chip kind-chip-do">To do</button>
   </nav>
-  <input id="search" class="search" type="search" placeholder="Search" aria-label="Search titles, ids and summaries" title="Search (/ or ⌘F, Esc clears)" autocomplete="off" spellcheck="false">
+  <input id="search" class="search" type="search" placeholder="Search" aria-label="Search titles, ids and summaries" title="Search (⌘F, Esc clears)" autocomplete="off" spellcheck="false">
 </div>
 
 <main class="layout">
   <section id="list" class="list" aria-label="Queue">
-    <button id="general-row" class="general-row" type="button" title="General (G or C)">
+    <button id="general-row" class="general-row" type="button" title="General (⌘G)">
       <img class="avatar" src="/img/avatar" width="32" height="32" alt="">
       <span class="general-main">
         <span class="general-name">General <span id="general-unread" class="unread-count" hidden></span></span>
@@ -74,7 +74,7 @@
       </span>
     </button>
     <ol id="doing" class="rows doing" aria-label="Doing"></ol>
-    <h2 id="upnext-title" class="section-title" title="Drag a row to move it; dropped under another header, it takes that level. Alt+↑ or Alt+↓ moves the open card. N opens the first.">Up next <button id="fresh" type="button" class="fresh" hidden></button><button id="add-fab" class="add-fab" type="button" aria-label="Add my own item" title="Add my own item (+)" aria-controls="add" aria-expanded="false">+</button></h2>
+    <h2 id="upnext-title" class="section-title" title="Drag a row to move it; dropped under another header, it takes that level. Alt+↑ or Alt+↓ moves the open card.">Up next <button id="fresh" type="button" class="fresh" hidden></button><button id="add-fab" class="add-fab" type="button" aria-label="Add my own item" title="Add my own item" aria-controls="add" aria-expanded="false">+</button></h2>
     <form id="add" class="add">
       <input id="add-title" type="text" placeholder="New item title, Enter to add" maxlength="200" aria-label="Add my own item" disabled>
     </form>

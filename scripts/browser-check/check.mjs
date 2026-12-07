@@ -306,7 +306,7 @@ try {
           responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
           body: Buffer.from(JSON.stringify(fakeStream.body)).toString('base64'),
         });
-      else if (fakeEvents && url.includes('/events'))
+      else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body)))
         send('Fetch.fulfillRequest', {
           requestId: d.params.requestId,
           responseCode: fakeEvents.status,
@@ -330,6 +330,21 @@ try {
     return r.result.result.value;
   };
   const click = (sel) => js(`(() => { const b = document.querySelector(${JSON.stringify(sel)}); if (!b) return false; b.click(); return true; })()`);
+  // A real pointer click (mouse pressed and released at the element's centre), as a person
+  // makes it: Chrome focuses the button, and the click's detail is 1. click() above is a
+  // script's click: no focus, detail 0.
+  const pointerClick = async (sel) => {
+    const at = await js(`(() => { const b = document.querySelector(${JSON.stringify(sel)}); if (!b) return null; b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    if (!at) return false;
+    const m = (type, extra) => send('Input.dispatchMouseEvent', Object.assign({ type, x: at.x, y: at.y, button: 'left', clickCount: 1, pointerType: 'mouse' }, extra));
+    await m('mouseMoved', { buttons: 0 });
+    await m('mousePressed', { buttons: 1 });
+    await m('mouseReleased', { buttons: 0 });
+    return true;
+  };
+  // What has the focus: 'body', a reply box ('card:<id>' or 'general', ':ro' if read-only), or
+  // the element (tag, #id, [data-action]).
+  const focused = () => js(`(() => { const a = document.activeElement; if (!a || a === document.body) return 'body'; if (a.classList.contains('reply')) return (a.closest('#general') ? 'general' : 'card:' + document.getElementById('card').dataset.item) + (a.readOnly ? ':ro' : ''); return a.tagName + (a.id ? '#' + a.id : '') + (a.dataset.action ? '[' + a.dataset.action + ']' : ''); })()`);
   const text = (sel) => js(`(() => { const b = document.querySelector(${JSON.stringify(sel)}); return b && !b.closest('[hidden]') ? b.innerText : null; })()`);
   const card = () => js(`document.getElementById('card').dataset.item`);
   const waitFor = async (what, f, ms = 4000) => {
@@ -635,8 +650,8 @@ try {
   ok('17 at 380 px the list fits the window (one column) and titles stay on one line', narrow.page <= 380 && narrow.list <= 380 && narrow.titles === 0, narrow);
   await send('Emulation.clearDeviceMetricsOverride');
 
-  // --- K: keyboard (slice 6, as in Slack): Enter is Reply, Shift+Enter a new line, D or
-  // Ctrl+Enter is Done, Ctrl+Shift+Enter nothing; focus returns to the box --
+  // --- K: keyboard (slice 6, as in Slack): Enter is Reply, Shift+Enter a new line, Ctrl+Enter
+  // is Done, Ctrl+Shift+Enter nothing; focus returns to the box --
   const k1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test one', why: 'keys', urgency: { level: 'whenever' } })).item.id;
   const k2 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test two', why: 'keys', urgency: { level: 'whenever' } })).item.id;
   const key = (k, mods, extra) => Promise.all(['keyDown', 'keyUp'].map((type) => send('Input.dispatchKeyEvent', Object.assign({ type, key: k, modifiers: mods }, extra || {}))));
@@ -674,13 +689,12 @@ try {
   ok('K Enter while composing (isComposing, or key code 229) sends nothing', msgCount() === kBefore && (await js(`document.querySelector('${kBox}').value`)) === 'かな', msgCount() - kBefore);
   // The buttons show their keys; their titles say them too.
   const kLabels = await js(`(() => { const b = (a) => document.querySelector('#card .card-composer [data-action="' + a + '"]'); const k = (x) => (x && x.querySelector('.kbd') ? x.querySelector('.kbd').innerText : null); const v = (x) => !!x && getComputedStyle(x.querySelector('.kbd')).display !== 'none'; return { reply: k(b('reply')), replyTitle: b('reply').title, done: k(b('done')), doneTitle: b('done').title, shown: v(b('reply')) && v(b('done')), hint: null }; })()`);
-  ok('K Reply shows ↩ and Done shows ⌘↩, on the buttons and in their titles', kLabels.reply === '↩' && kLabels.replyTitle === 'Reply (↩)' && kLabels.done === '⌘↩' && kLabels.doneTitle === 'Done (D or ⌘↩)' && kLabels.shown, kLabels);
+  ok('K Reply shows ↩ and Done shows ⌘↩, on the buttons and in their titles', kLabels.reply === '↩' && kLabels.replyTitle === 'Reply (↩)' && kLabels.done === '⌘↩' && kLabels.doneTitle === 'Done (⌘↩)' && kLabels.shown, kLabels);
   await typeInto(kBox, '');
-  await js('document.activeElement.blur()');
-  await key('d', 0, { code: 'KeyD', text: 'd', windowsVirtualKeyCode: 68 });
+  await pointerClick('#card .card-composer [data-action=done]');
   await waitFor(k1 + ' done', async () => stateOf(k1) === 'done');
-  ok('K D outside a text field is Done', stateOf(k1) === 'done', stateOf(k1));
-  ok('K the next card\'s box has focus after Done', await waitFor('focus after done', async () => (await card()) !== k1 && (await boxFocused())), await card());
+  ok('K a click on Done is Done', stateOf(k1) === 'done', stateOf(k1));
+  ok('K the next card\'s box has focus after a clicked Done', await waitFor('focus after done', async () => (await card()) !== k1 && (await boxFocused())), { card: await card(), focus: await focused() });
   await waitFor('row ' + k2, async () => rowClick(k2));
   await waitFor('card ' + k2, async () => (await card()) === k2);
   // Ctrl+Shift+Enter: nothing any more.
@@ -712,12 +726,18 @@ try {
   await key('d', 0, { code: 'KeyD', text: 'd', windowsVirtualKeyCode: 68 });
   await sleep(1200);
   ok('F D on a question sends nothing', evs().length === fBefore && stateOf(fq) === 'open' && (await card()) === fq, { events: evs().length - fBefore, state: stateOf(fq) });
-  // ⌘↩ with an empty box: nothing sent (never an empty decision), the hint shows.
-  await js(`document.querySelector(${JSON.stringify(fqBox)}).focus()`);
+  // ⌘↩ with an empty box decides with no words (part C), on another question.
+  const fq0 = run(['item', 'add'], JSON.stringify({ kind: 'question', title: 'Final key, no words', why: 'keys', urgency: { level: 'whenever' }, ask: 'Ship it?', options: [{ id: 'yes', label: 'Yes' }] })).item.id;
+  await waitFor('row ' + fq0, async () => rowClick(fq0));
+  await waitFor('card ' + fq0, async () => (await card()) === fq0);
+  await typeInto(fqBox, '');
   await key('Enter', 2, enter);
-  await sleep(1200);
-  const hint = await text('#card .decide-hint');
-  ok('F Ctrl+Enter with an empty box sends nothing and says why', evs().length === fBefore && stateOf(fq) === 'open' && hint === 'Type your decision, or pick an option', { events: evs().length - fBefore, hint });
+  await waitFor(fq0 + ' decided', async () => stateOf(fq0) === 'decided');
+  await sleep(300);
+  const fd0 = decidesOf(fq0);
+  ok('F Ctrl+Enter with an empty box decides, with no words and no option', stateOf(fq0) === 'decided' && fd0.length === 1 && JSON.stringify(fd0[0].payload) === '{}' && !(await js(`!!document.querySelector('#card .decide-hint:not([hidden])')`)), fd0.map((e) => e.payload));
+  await waitFor('row ' + fq, async () => rowClick(fq));
+  await waitFor('card ' + fq + ' again', async () => (await card()) === fq);
   // With text: exactly one decide, with the words as typed, and the card moves on.
   const fWords = 'Yes, ship it on Friday  ';
   await typeInto(fqBox, fWords);
@@ -761,7 +781,7 @@ try {
   ok('F Enter in General\'s box sends it (Shift+Enter made a new line first)', gNewline === 'From General\n' && gSent && stateOf(fg) === 'open', { gNewline, gSent });
   await toNext();
 
-  // --- U: unread: General's badge, each item row's badge, the title; the G, C and N keys -------
+  // --- U: unread: General's badge, each item row's badge, the title ---------------------------
   const gBadge = () => text('#general-unread');
   const title = () => js('document.title');
   const typeKey = (ch) => key(ch, 0, { code: 'Key' + ch.toUpperCase(), text: ch, windowsVirtualKeyCode: ch.toUpperCase().charCodeAt(0) });
@@ -773,20 +793,12 @@ try {
   ok('U a message from the agent in general, on a card: the General row shows 1', (await gBadge()) === '1', await gBadge());
   ok('U and the title starts with (1)', (await title()).startsWith('(1) '), await title());
   ok('U the General row previews the last message', (await text('#general-preview')) === 'Unread in general', await text('#general-preview'));
-  await js('document.activeElement && document.activeElement.blur()');
-  await typeKey('g');
+  await key('g', 4, { code: 'KeyG', windowsVirtualKeyCode: 71 });
   await waitFor('general by key', onGeneral);
-  ok('U G opens General in the card\'s place', (await onGeneral()) && (await js(`document.getElementById('card').hidden`)), null);
+  ok('U ⌘G opens General in the card\'s place', (await onGeneral()) && (await js(`document.getElementById('card').hidden`)), null);
   await waitFor('badge cleared', async () => (await gBadge()) === null);
   ok('U on General the badge clears and the title is restored', (await gBadge()) === null && !(await title()).startsWith('('), { badge: await gBadge(), title: await title() });
-  const firstUp = await js(`(() => { const r = document.querySelector('#upnext .row-id'); return r ? r.innerText : null; })()`);
-  await typeKey('n');
-  await waitFor('next by key', async () => !(await onGeneral()));
-  ok('U N opens the first item in Up next (' + firstUp + ')', !(await onGeneral()) && (await card()) === firstUp, await card());
-  await typeKey('c');
-  await waitFor('general by C', onGeneral);
-  ok('U C opens General too', await onGeneral(), null);
-  await typeKey('n');
+  await toNext();
   await waitFor('next again', async () => !(await onGeneral()));
   // An item thread whose card is not open: its row shows the count.
   const uItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Unread item', why: 'unread', urgency: { level: 'whenever' } })).item.id;
@@ -813,8 +825,7 @@ try {
   await waitFor('badge while away', async () => (await rowBadge(uItem)) === '1');
   ok('U without focus, a message in the shown thread counts', (await rowBadge(uItem)) === '1' && (await title()).startsWith('(1) '), { row: await rowBadge(uItem), title: await title() });
   // A user message never counts, even while away: send one in General.
-  await js('document.activeElement && document.activeElement.blur()');
-  await typeKey('g');
+  await key('g', 4, { code: 'KeyG', windowsVirtualKeyCode: 71 });
   await waitFor('general while away', onGeneral);
   await typeInto('#general-composer textarea', 'Mine, while away');
   await click('#general-composer [data-action=reply]');
@@ -828,15 +839,556 @@ try {
   await js(`window.__focused = true; window.dispatchEvent(new Event('focus'))`);
   await waitFor('cleared on focus', async () => (await rowBadge(uItem)) === '' && !(await title()).startsWith('('));
   ok('U focus back on the shown thread clears it', (await rowBadge(uItem)) === '' && !(await title()).startsWith('('), { row: await rowBadge(uItem), title: await title() });
-  // N, C and G typed in a reply box are just text.
-  await js(`document.querySelector('#card .card-composer textarea').focus()`);
-  await typeKey('n');
-  await typeKey('c');
-  await typeKey('g');
-  await sleep(200);
-  ok('U N, C and G in a reply box only type', !(await onGeneral()) && (await card()) === uItem && (await js(`document.querySelector('#card .card-composer textarea').value`)).endsWith('ncg'), await js(`document.querySelector('#card .card-composer textarea').value`));
-  await typeInto('#card .card-composer textarea', '');
-  ok('U the General row and Up next name their keys', (await js(`document.getElementById('general-row').title`)) === 'General (G or C)' && /N opens the first/.test(await js(`document.getElementById('upnext-title').title`)), null);
+  ok('U the General row names ⌘G, and Up next names no one-letter key', (await js(`document.getElementById('general-row').title`)) === 'General (⌘G)' && !/N opens the first/.test(await js(`document.getElementById('upnext-title').title`)), null);
+
+  // --- FO: the reply box takes the focus. Opening a card or General puts the cursor in its box;
+  // a closed card leaves nothing focused; after a clicked action the box has it again, so Space
+  // never presses a button; a push never moves it; D, N, G, C, /, + and = are text, and outside
+  // a field do nothing; a draft survives a switch. -----------------------------------------------------------------------------------
+  {
+    const foEvents = () => requests.filter((r) => r.path === '/events').length;
+    const add = (title) => run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'focus', urgency: { level: 'today' } })).item.id;
+    const foA = add('Focus test one');
+    const foB = add('Focus test two');
+    const foC = add('Focus test closed');
+    run(['item', 'close', foC], JSON.stringify({ state: 'done', receipt: 'closed for the focus test' }));
+    const foBox = (id) => async () => (await focused()) === 'card:' + id;
+    // The keys that were page keys before (D, N, G, C, /, + and =), as a person types them.
+    const foKeys = ['d', 'n', 'g', 'c', '/', '+', '='];
+    const foChar = (ch) => {
+      const k = { '/': ['Slash', 191, 0], '+': ['Equal', 187, 8], '=': ['Equal', 187, 0] }[ch] || ['Key' + ch.toUpperCase(), ch.toUpperCase().charCodeAt(0), 0];
+      return key(ch, k[2], { code: k[0], text: ch, windowsVirtualKeyCode: k[1] });
+    };
+    await toNext();
+    await waitFor('focus rows', async () => (await rowBadge(foA)) !== null && (await rowBadge(foB)) !== null);
+    // A row click (a script's click, as the window's code would make it) and a person's click.
+    await js('document.activeElement && document.activeElement.blur()');
+    await rowClick(foA);
+    await waitFor('card ' + foA, async () => (await card()) === foA);
+    ok('FO a row click puts the cursor in the card\'s reply box', await waitFor('box ' + foA, foBox(foA), 2000), await focused());
+    await pointerClick(`#upnext li[data-item="${foB}"] .row`);
+    await waitFor('card ' + foB, async () => (await card()) === foB);
+    ok('FO a clicked row (the pointer) puts the cursor in the card\'s reply box, not on the row', await waitFor('box ' + foB, foBox(foB), 2000), await focused());
+    // With no field focused, none of them does anything: no action, no screen change, the
+    // focus where it was. (First the click's own landing, a task after the click, has run.)
+    await sleep(200);
+    await js('document.activeElement && document.activeElement.blur()');
+    const foEv0 = foEvents();
+    for (const ch of foKeys) await foChar(ch);
+    await sleep(800);
+    const foNone = { sent: foEvents() - foEv0, card: await card(), general: await onGeneral(), focus: await focused(), search: await js(`document.getElementById('search').value`), adding: await js(`document.body.classList.contains('m-adding')`), state: stateOf(foB) };
+    ok('FO with no field focused, D, N, G, C, /, + and = do nothing', foNone.sent === 0 && foNone.card === foB && !foNone.general && foNone.focus === 'body' && foNone.search === '' && !foNone.adding && foNone.state === 'open', foNone);
+    // ⌘J and ⌘K: the next card's box. The same keys typed right after are text in it.
+    await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
+    await waitFor('moved by ⌘J', async () => (await card()) !== foB);
+    const foJ = await card();
+    ok('FO ⌘J puts the cursor in the next card\'s reply box', await waitFor('box ' + foJ, foBox(foJ), 2000), { card: foJ, focus: await focused() });
+    const foEv = foEvents();
+    for (const ch of foKeys) await foChar(ch);
+    await sleep(800);
+    const foTyped = await js(`document.querySelector('#card .card-composer textarea').value`);
+    ok('FO D, N, G, C, /, + and = typed after ⌘J go into the box and do nothing else', foTyped.endsWith('dngc/+=') && (await card()) === foJ && !(await onGeneral()) && foEvents() === foEv && stateOf(foJ) === 'open', { typed: foTyped, card: await card(), general: await onGeneral(), sent: foEvents() - foEv });
+    // The draft stays with its card across a switch, and the box has the cursor again.
+    await key('k', 4, { code: 'KeyK', windowsVirtualKeyCode: 75 });
+    await waitFor('back by ⌘K', async () => (await card()) !== foJ);
+    ok('FO ⌘K puts the cursor in that card\'s reply box', await waitFor('box after ⌘K', async () => (await focused()) === 'card:' + (await card()), 2000), await focused());
+    await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
+    await waitFor('again by ⌘J', async () => (await card()) === foJ);
+    await waitFor('box again', foBox(foJ), 2000);
+    ok('FO the draft is still in the box after switching away and back, with the cursor in it', (await js(`document.querySelector('#card .card-composer textarea').value`)) === foTyped && (await focused()) === 'card:' + foJ, { value: await js(`document.querySelector('#card .card-composer textarea').value`), focus: await focused() });
+    await typeInto('#card .card-composer textarea', '');
+    // ⌘G: General's box.
+    await key('g', 4, { code: 'KeyG', windowsVirtualKeyCode: 71 });
+    await waitFor('general by ⌘G', onGeneral);
+    ok('FO ⌘G puts the cursor in General\'s reply box', await waitFor('general box', async () => (await focused()) === 'general', 2000), await focused());
+    // Opening from search: the card's box takes the cursor from the search field.
+    await typeInto('#search', 'Focus test one');
+    await waitFor('search shows ' + foA, async () => (await rowBadge(foA)) !== null && (await rowBadge(foB)) === null);
+    await rowClick(foA);
+    await waitFor('card ' + foA + ' from search', async () => !(await onGeneral()) && (await card()) === foA);
+    ok('FO opening a card from search puts the cursor in its reply box', await waitFor('box from search', foBox(foA), 2000), await focused());
+    // Esc in search clears it, and the box has the cursor again.
+    await js(`document.getElementById('search').focus()`);
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    ok('FO Esc in search clears it and the reply box has the cursor again', (await js(`document.getElementById('search').value`)) === '' && (await waitFor('box after Esc', foBox(foA), 2000)), await focused());
+    // A push never moves the focus: not out of search, not out of Add.
+    await js(`document.getElementById('search').focus()`);
+    const foPush1 = add('Focus test pushed while searching');
+    await waitFor('pushed row', async () => (await rowBadge(foPush1)) !== null);
+    await sleep(300);
+    ok('FO a pushed update leaves the cursor in search', (await focused()) === 'INPUT#search', await focused());
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    await waitFor('box after search', foBox(foA), 2000);
+    await pointerClick('#add-fab');
+    await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
+    const foPush2 = add('Focus test pushed while adding');
+    await waitFor('pushed row 2', async () => (await rowBadge(foPush2)) !== null);
+    await sleep(300);
+    ok('FO a pushed update leaves the cursor in Add', (await focused()) === 'INPUT#add-title', await focused());
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    ok('FO Esc closes Add and the reply box has the cursor again', await waitFor('box after Add', foBox(foA), 2000), await focused());
+    // Later, clicked: the button lets go while its choices are open; a clicked choice ends with
+    // the cursor in the box of the card on screen, and Space then presses nothing.
+    await rowClick(foB);
+    await waitFor('card ' + foB, async () => (await card()) === foB);
+    await pointerClick('#card .card-composer [data-action=later]');
+    await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
+    ok('FO with Later\'s choices open, the Later button does not keep the focus', !/BUTTON/.test(await focused()), await focused());
+    await pointerClick('#card .later-choices [data-action=later]');
+    await waitFor(foB + ' deferred', async () => stateOf(foB) === 'deferred');
+    await waitFor('card moved on from ' + foB, async () => (await card()) !== foB);
+    const foAfter = await card();
+    ok('FO after a clicked Later choice, the cursor is in the reply box of the card on screen', await waitFor('box after Later', foBox(foAfter), 2000), { card: foAfter, focus: await focused() });
+    const foEv2 = foEvents();
+    const foState = stateOf(foAfter);
+    await key(' ', 0, { code: 'Space', text: ' ', windowsVirtualKeyCode: 32 });
+    await sleep(800);
+    ok('FO Space after a clicked Later choice presses nothing', foEvents() === foEv2 && (await card()) === foAfter && stateOf(foAfter) === foState && stateOf(foB) === 'deferred', { sent: foEvents() - foEv2, card: await card() });
+    await typeInto('#card .card-composer textarea', '');
+    // A closed card, opened with the pointer from Recently closed: nothing has the focus.
+    if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) !== 'true') await click('#closed-all');
+    await waitFor('closed row ' + foC, async () => js(`!!document.querySelector('#closed [data-closed-row="${foC}"]')`));
+    await pointerClick(`#closed [data-closed-row="${foC}"]`);
+    await waitFor('card ' + foC, async () => (await card()) === foC);
+    await sleep(300);
+    ok('FO a closed card: nothing has the focus, not even the clicked row', (await focused()) === 'body', await focused());
+    if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) === 'true') await click('#closed-all');
+    await toNext();
+  }
+
+  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B).
+  // Every case drives the page with real keys; the hub's events and items say what happened. ---
+  {
+    const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const SZ = () => key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const flash = async () => (await text('#flash')) || '';
+    const sawFlash = (t) => waitFor('flash "' + t + '"', async () => (await flash()) === t, 6000);
+    const it = (id) => run(['item', 'show', id]).item;
+    const unRank = (id) => it(id).rank;
+    const evs = (id, t) => (run(['export']).events || []).filter((e) => e.itemId === id && (!t || e.type === t));
+    const sent = () => requests.filter((r) => r.path === '/events' && r.body);
+    const unAdd = (title, o) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title, why: 'undo check', urgency: { level: 'today' } }, o || {}))).item.id;
+    const unOpen = async (id) => {
+      await waitFor('row ' + id, async () => rowClick(id));
+      await waitFor('card ' + id, async () => (await card()) === id);
+    };
+    const press = (a) => waitFor('button ' + a, async () => click(`#card [data-action=${a}]`));
+    const becomes = (id, st) => waitFor(id + ' ' + st, async () => stateOf(id) === st, 6000);
+    const blur = () => js('document.activeElement && document.activeElement.blur()');
+    // Nothing sent and nothing changed for a while.
+    const still = async (n0) => {
+      await sleep(900);
+      return sent().length === n0;
+    };
+    const boxOf = (id) => js(`localStorage.getItem('draft:${id}') || ''`);
+    const up = { code: 'ArrowUp', windowsVirtualKeyCode: 38 };
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    await blur();
+
+    // Done on an Up next item: reopened, back in its place and level; only the reopen names
+    // the Done. Then ⇧⌘Z does it again, and ⌘Z undoes the redone Done.
+    const a1 = unAdd('Undo: done in Up next');
+    unAdd('Undo: below it');
+    await unOpen(a1);
+    const a1Was = it(a1);
+    await press('done');
+    await becomes(a1, 'done');
+    const a1Done = evs(a1, 'done')[0];
+    const n1 = sent().length;
+    await blur();
+    await Z();
+    await sawFlash('Undid Done on ' + a1);
+    await waitFor(a1 + ' back in place', async () => stateOf(a1) === 'open' && unRank(a1) === a1Was.rank);
+    const a1Now = it(a1);
+    ok('UN ⌘Z after Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"', a1Now.state === 'open' && a1Now.rank === a1Was.rank && a1Now.urgency.level === a1Was.urgency.level && (await card()) === a1 && (await flash()) === 'Undid Done on ' + a1, { was: [a1Was.rank, a1Was.urgency.level], now: [a1Now.state, a1Now.rank, a1Now.urgency.level], card: await card(), flash: await flash() });
+    const steps1 = sent().slice(n1).map((r) => r.body);
+    ok('UN only the first step names the action it undoes (reopen, then a rank back)', steps1.length === 2 && steps1[0].type === 'reopen' && steps1[0].payload.undoes === a1Done.id && steps1[1].type === 'rank' && !('undoes' in steps1[1].payload) && !('level' in steps1[1].payload), steps1);
+    await SZ();
+    await sawFlash('Redid Done on ' + a1);
+    await becomes(a1, 'done');
+    ok('UN ⇧⌘Z does the undone Done again, as a new event, its card open, "Redid Done on <id>"', stateOf(a1) === 'done' && evs(a1, 'done').length === 2 && !('undoes' in evs(a1, 'done')[1].payload) && (await card()) === a1, { state: stateOf(a1), dones: evs(a1, 'done').length, card: await card() });
+    await Z();
+    await sawFlash('Undid Done on ' + a1);
+    ok('UN a redone action goes back on the stack: ⌘Z undoes it again', await becomes(a1, 'open'), stateOf(a1));
+
+    // ⌘Z with text in the reply box (typed, so the browser has a text undo): the action is
+    // undone and the text stays. Also from search and from Add's title.
+    const t1 = unAdd('Undo: started from a card');
+    const t2 = unAdd('Undo: the box with words');
+    await unOpen(t1);
+    await press('start');
+    await becomes(t1, 'doing');
+    await unOpen(t2);
+    await js(`document.querySelector('#card .card-composer textarea').focus()`);
+    await send('Input.insertText', { text: 'Keep these words' });
+    await Z();
+    await sawFlash('Undid Start on ' + t1);
+    ok('UN ⌘Z in a reply box with words in it undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Keep these words', { state: stateOf(t1), box: await boxOf(t2) });
+    await unOpen(t2);
+    await typeInto('#card .card-composer textarea', '');
+    await press('start');
+    await becomes(t2, 'doing');
+    await js(`document.getElementById('search').focus()`);
+    await send('Input.insertText', { text: 'zz' });
+    await Z();
+    await sawFlash('Undid Start on ' + t2);
+    ok('UN ⌘Z in search undoes the last action; the search text stays', stateOf(t2) === 'open' && (await js(`document.getElementById('search').value`)) === 'zz', { state: stateOf(t2), search: await js(`document.getElementById('search').value`) });
+    await typeInto('#search', '');
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    await unOpen(t2);
+    await press('start');
+    await becomes(t2, 'doing');
+    await pointerClick('#add-fab');
+    await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
+    await send('Input.insertText', { text: 'Half a title' });
+    await Z();
+    await sawFlash('Undid Start on ' + t2);
+    ok('UN ⌘Z in Add\'s title undoes the last action; the title stays', stateOf(t2) === 'open' && (await js(`document.getElementById('add-title').value`)) === 'Half a title', { state: stateOf(t2), title: await js(`document.getElementById('add-title').value`) });
+    await typeInto('#add-title', '');
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+
+    // The stops: a sent message, Add, Reopen and Bring to queue are named, nothing is sent, and
+    // the next ⌘Z goes on to the action before.
+    const s1 = unAdd('Undo: a message after a start');
+    await unOpen(s1);
+    await press('start');
+    await becomes(s1, 'doing');
+    await typeInto('#card .card-composer textarea', 'A reply to undo');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.text === 'A reply to undo'));
+    let n0 = sent().length;
+    await Z();
+    await sawFlash('A sent message can\'t be undone');
+    ok('UN ⌘Z after a sent message says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(s1) === 'doing' && (await flash()) === 'A sent message can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    await Z();
+    await sawFlash('Undid Start on ' + s1);
+    ok('UN the next ⌘Z goes on to the action before the message', stateOf(s1) === 'open', stateOf(s1));
+    await pointerClick('#add-fab');
+    await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
+    await typeInto('#add-title', 'Undo: added here');
+    await js(`document.getElementById('add').requestSubmit()`);
+    await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Add can\'t be undone');
+    ok('UN ⌘Z after Add says it can\'t be undone and sends nothing', (await still(n0)) && (await flash()) === 'Add can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    const r1 = unAdd('Undo: reopened by hand');
+    run(['item', 'close', r1], JSON.stringify({ state: 'done', receipt: 'closed for the undo check' }));
+    await openClosed(r1);
+    await waitFor('card ' + r1, async () => (await card()) === r1);
+    await press('reopen');
+    await becomes(r1, 'open');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Reopen can\'t be undone');
+    ok('UN ⌘Z after Reopen says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(r1) === 'open' && (await flash()) === 'Reopen can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+    const b1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Undo: waiting, brought back', why: 'undo check', urgency: { level: 'today' }, state: 'waiting', waitingOn: 'someone' })).item.id;
+    await openWaiting(b1);
+    await waitFor('card ' + b1, async () => (await card()) === b1);
+    await press('bring');
+    await becomes(b1, 'open');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Bring to queue can\'t be undone');
+    ok('UN ⌘Z after Bring to queue says it can\'t be undone and sends nothing', (await still(n0)) && stateOf(b1) === 'open' && (await flash()) === 'Bring to queue can\'t be undone', sent().slice(n0).map((r) => r.body.type));
+
+    // Refused by the hub: the item changed since (the agent reopened it). The note names it,
+    // and the entry is dropped: the next ⌘Z goes on to the one before.
+    const c1 = unAdd('Undo: started before');
+    const c2 = unAdd('Undo: reopened by the agent');
+    await unOpen(c1);
+    await press('start');
+    await becomes(c1, 'doing');
+    await unOpen(c2);
+    await press('done');
+    await becomes(c2, 'done');
+    run(['item', 'close', c2], JSON.stringify({ state: 'open', reason: 'not finished' }));
+    await waitFor(c2 + ' open on the page', async () => js(`!!document.querySelector('#upnext li[data-item="${c2}"]')`));
+    await Z();
+    await sawFlash(c2 + ' changed since; not undone');
+    ok('UN a refused undo says "<id> changed since; not undone"', stateOf(c2) === 'open' && (await flash()) === c2 + ' changed since; not undone', { state: stateOf(c2), flash: await flash() });
+    await Z();
+    await sawFlash('Undid Start on ' + c1);
+    ok('UN after a refusal the next ⌘Z goes on to the action before', stateOf(c1) === 'open', stateOf(c1));
+
+    // The inverses.
+    const w1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Undo: waiting, not mine', why: 'undo check', urgency: { level: 'today' }, state: 'waiting', waitingOn: 'someone' })).item.id;
+    await openWaiting(w1);
+    await waitFor('card ' + w1, async () => (await card()) === w1);
+    await press('drop');
+    await becomes(w1, 'dropped');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid Not mine on ' + w1 + ': reopened (was waiting)');
+    ok('UN Not mine on a waiting item: reopened only, "reopened (was waiting)"', stateOf(w1) === 'open' && sent().slice(n0).map((r) => r.body.type).join() === 'reopen', sent().slice(n0).map((r) => r.body.type));
+    await SZ();
+    await sawFlash('Redid Not mine on ' + w1);
+    ok('UN ⇧⌘Z after a partial undo does the action again on the item as it is now', (await becomes(w1, 'dropped')) && evs(w1, 'drop').length === 2 && (await flash()) === 'Redid Not mine on ' + w1, { state: stateOf(w1), flash: await flash() });
+
+    const d1 = unAdd('Undo: done while doing');
+    await unOpen(d1);
+    await press('start');
+    await becomes(d1, 'doing');
+    await press('done');
+    await becomes(d1, 'done');
+    n0 = sent().length;
+    await Z();
+    await sawFlash('Undid Done on ' + d1);
+    await becomes(d1, 'doing');
+    ok('UN Done on a doing item: reopened, then started; only the reopen names the Done', stateOf(d1) === 'doing' && sent().slice(n0).map((r) => r.body.type + ':' + ('undoes' in r.body.payload)).join() === 'reopen:true,start:false', sent().slice(n0).map((r) => r.body));
+
+    const q1 = run(['item', 'add'], JSON.stringify({ kind: 'question', title: 'Undo: a decided question', why: 'undo check', urgency: { level: 'today' }, ask: 'Which one?', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] })).item.id;
+    unAdd('Undo: below the question');
+    await unOpen(q1);
+    const q1Rank = unRank(q1);
+    await typeInto('#card .card-composer textarea', 'Take B, it is cheaper');
+    await press('decide');
+    await becomes(q1, 'decided');
+    await Z();
+    await sawFlash('Reopened ' + q1 + '. Your decision had already been sent.');
+    await waitFor(q1 + ' back', async () => stateOf(q1) === 'open' && unRank(q1) === q1Rank);
+    ok('UN Decide: reopened at its old place, "Reopened <id>. Your decision had already been sent.", the box empty', stateOf(q1) === 'open' && unRank(q1) === q1Rank && (await card()) === q1 && (await js(`document.querySelector('#card .card-composer textarea').value`)) === '', { state: stateOf(q1), rank: [unRank(q1), q1Rank] });
+    await SZ();
+    await sawFlash('Redid Decide on ' + q1);
+    await becomes(q1, 'decided');
+    const q1Dec = evs(q1, 'decide');
+    ok('UN ⇧⌘Z decides again with the original words', q1Dec.length === 2 && q1Dec[1].payload.text === 'Take B, it is cheaper', q1Dec.map((e) => e.payload));
+
+    const l1 = unAdd('Undo: later');
+    await unOpen(l1);
+    await press('later');
+    await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
+    await click('#card .later-choices [data-action=later]');
+    await becomes(l1, 'deferred');
+    await Z();
+    await sawFlash('Undid Later on ' + l1);
+    ok('UN Later: put back', await becomes(l1, 'open'), stateOf(l1));
+
+    const p1 = unAdd('Undo: put back from doing');
+    await unOpen(p1);
+    await press('start');
+    await becomes(p1, 'doing');
+    await press('putback');
+    await becomes(p1, 'open');
+    await Z();
+    await sawFlash('Undid Put back on ' + p1);
+    ok('UN Put back from doing: started again', await becomes(p1, 'doing'), stateOf(p1));
+
+    const p2 = unAdd('Undo: put back from later');
+    await unOpen(p2);
+    await press('later');
+    await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
+    await click('#card .later-choices [data-action=later]');
+    await becomes(p2, 'deferred');
+    const p2Until = it(p2).deferUntil;
+    await waitFor('later row ' + p2, async () => js(`(() => { const r = [...document.querySelectorAll('.row.is-later')].find((x) => x.querySelector('.row-id') && x.querySelector('.row-id').innerText === ${JSON.stringify(p2)}); if (r) r.click(); return !!r; })()`));
+    await waitFor('card ' + p2, async () => (await card()) === p2);
+    await press('putback');
+    await becomes(p2, 'open');
+    await Z();
+    await sawFlash('Undid Put back on ' + p2);
+    await becomes(p2, 'deferred');
+    ok('UN Put back from Later: deferred again with the same time', stateOf(p2) === 'deferred' && it(p2).deferUntil === p2Until, { state: stateOf(p2), until: [it(p2).deferUntil, p2Until] });
+
+    // Moves are not in the stack: Done, then a drag in Up next; ⌘Z passes over the drag and
+    // undoes the Done. The dragged row stays where it went: just above its target (the Done's
+    // item comes back above both, so their ranks move down one).
+    const x1 = unAdd('Undo: done before a drag');
+    const y1 = unAdd('Undo: drag target', { urgency: { level: 'eventually' } });
+    const y2 = unAdd('Undo: dragged row', { urgency: { level: 'eventually' } });
+    await unOpen(x1);
+    await press('done');
+    await becomes(x1, 'done');
+    const x1Done = evs(x1, 'done')[0];
+    const y1Rank = unRank(y1);
+    const rowAt = (id) => js(`(() => {
+      const r = [...document.querySelectorAll('#upnext .row')].find((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(id)});
+      const b = r.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), top: Math.round(b.top) };
+    })()`);
+    await waitFor('row ' + y2, async () => js(`[...document.querySelectorAll('#upnext .row')].some((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(y2)})`));
+    await js(`[...document.querySelectorAll('#upnext .row')].find((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(y1)}).scrollIntoView({ block: 'center' })`);
+    const dFrom = await rowAt(y2);
+    const dTo = await rowAt(y1);
+    const dMouse = (type, x, y, extra) => send('Input.dispatchMouseEvent', Object.assign({ type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, pointerType: 'mouse' }, extra || {}));
+    await dMouse('mouseMoved', dFrom.x, dFrom.y, { buttons: 0 });
+    await dMouse('mousePressed', dFrom.x, dFrom.y);
+    for (let i = 1; i <= 6; i++) await dMouse('mouseMoved', dFrom.x, Math.round(dFrom.y + ((dTo.top + 2 - dFrom.y) * i) / 6));
+    await dMouse('mouseReleased', dFrom.x, dTo.top + 2);
+    await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
+    n0 = sent().length;
+    await blur();
+    await Z();
+    await sawFlash('Undid Done on ' + x1);
+    const xStep = sent().slice(n0).map((r) => r.body);
+    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y1) === unRank(y2) + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep });
+
+    // A follow-up step the hub refuses: the note says where the item ended up.
+    const f1 = unAdd('Undo: the start is refused');
+    await unOpen(f1);
+    await press('start');
+    await becomes(f1, 'doing');
+    await press('done');
+    await becomes(f1, 'done');
+    fakeEvents = { status: 409, body: { refused: true, reason: 'test refusal' }, when: (b) => b && b.type === 'start' };
+    await Z();
+    await sawFlash('Undid Done on ' + f1 + ', but it is in Up next, not back in Doing');
+    fakeEvents = null;
+    ok('UN a refused follow-up: the note says where the item ended up', stateOf(f1) === 'open', stateOf(f1));
+
+    // Redo: several undos are redone in reverse order; a new action ends them; a refusal is
+    // named and dropped; nothing to redo, nothing happens.
+    const g1 = unAdd('Undo: first of two');
+    const g2 = unAdd('Undo: second of two');
+    await unOpen(g1);
+    await press('start');
+    await becomes(g1, 'doing');
+    await unOpen(g2);
+    await press('start');
+    await becomes(g2, 'doing');
+    await Z();
+    await sawFlash('Undid Start on ' + g2);
+    await Z();
+    await sawFlash('Undid Start on ' + g1);
+    await SZ();
+    await sawFlash('Redid Start on ' + g1);
+    await SZ();
+    await sawFlash('Redid Start on ' + g2);
+    ok('UN two ⌘Z, then two ⇧⌘Z: redone in reverse order', stateOf(g1) === 'doing' && stateOf(g2) === 'doing' && evs(g1, 'start').length === 2 && evs(g2, 'start').length === 2 && (await flash()) === 'Redid Start on ' + g2, { states: [stateOf(g1), stateOf(g2)], flash: await flash() });
+    await Z();
+    await sawFlash('Undid Start on ' + g2);
+    await unOpen(g1);
+    await press('putback');
+    await becomes(g1, 'open');
+    n0 = sent().length;
+    const fl0 = await flash();
+    await SZ();
+    ok('UN a new action ends the redos: ⇧⌘Z then does nothing', (await still(n0)) && stateOf(g2) === 'open' && (await flash()) === fl0, { sent: sent().length - n0, flash: await flash() });
+    const h1 = unAdd('Undo: closed by the agent before the redo');
+    await unOpen(h1);
+    await press('done');
+    await becomes(h1, 'done');
+    await Z();
+    await sawFlash('Undid Done on ' + h1);
+    await becomes(h1, 'open');
+    run(['item', 'close', h1], JSON.stringify({ state: 'withdrawn', receipt: 'not needed' }));
+    await waitFor(h1 + ' withdrawn on the page', async () => !(await js(`!!document.querySelector('#upnext li[data-item="${h1}"]')`)));
+    await SZ();
+    await waitFor('not redone', async () => /^Not redone: /.test(await flash()));
+    n0 = sent().length;
+    const fl1 = await flash();
+    await SZ();
+    ok('UN a redo the hub refuses says so, and is dropped', /^Not redone: /.test(fl1) && stateOf(h1) === 'withdrawn' && (await still(n0)) && (await flash()) === fl1, { flash: fl1, state: stateOf(h1) });
+
+    // Not on the phone layout: the keys there are the system's.
+    const k1 = unAdd('Undo: not on the phone');
+    await unOpen(k1);
+    await press('done');
+    await becomes(k1, 'done');
+    await send('Emulation.setDeviceMetricsOverride', { width: 380, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+    n0 = sent().length;
+    await Z();
+    ok('UN on the phone layout ⌘Z undoes nothing', (await still(n0)) && stateOf(k1) === 'done', stateOf(k1));
+    await send('Emulation.clearDeviceMetricsOverride');
+    await sleep(300);
+    await Z();
+    await sawFlash('Undid Done on ' + k1);
+    await becomes(k1, 'open');
+
+    // A reload clears both stacks.
+    await unOpen(k1);
+    await press('done');
+    await becomes(k1, 'done');
+    await Z();
+    await sawFlash('Undid Done on ' + k1);
+    await becomes(k1, 'open');
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after the reload', async () => (await connTone()) === 'ok');
+    await sleep(500);
+    n0 = sent().length;
+    await SZ();
+    await Z();
+    ok('UN after a reload, ⇧⌘Z and ⌘Z do nothing', (await still(n0)) && stateOf(k1) === 'open', { sent: sent().length - n0, state: stateOf(k1) });
+    await toNext();
+  }
+
+  // --- DW: Decide without words (focus-undo part C): the card shows the user's last message in
+  // the decision's place, or just "Decided"; the thread's marker has no words. ---------------
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    const dwAdd = (title) => run(['item', 'add'], JSON.stringify({ kind: 'question', title, why: 'no words', urgency: { level: 'today' }, ask: 'Which one?', options: [{ id: 'a', label: 'A' }] })).item.id;
+    const dwBox = '#card .card-composer textarea';
+    const line = async () => js(`(() => { const p = document.querySelector('#card p.decision'); return p ? p.innerText.replace(/[“”"]/g, '') : null; })()`);
+    const lastMsg = async () => js(`(() => { const m = [...document.querySelectorAll('#card [data-msg]')].pop(); const t = m && m.querySelector('.msg-text'); return m ? { you: m.classList.contains('from-user'), text: t ? t.innerText : '' } : null; })()`);
+    const dw1 = dwAdd('No words: after a reply');
+    await waitFor('row ' + dw1, async () => rowClick(dw1));
+    await waitFor('card ' + dw1, async () => (await card()) === dw1);
+    await typeInto(dwBox, 'Go with the second one');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.itemId === dw1 && m.text === 'Go with the second one'));
+    await click('#card .card-composer [data-action=decide]');
+    await waitFor(dw1 + ' decided', async () => stateOf(dw1) === 'decided');
+    // In Waiting: the decided question's card.
+    await openWaiting(dw1);
+    await waitFor('card ' + dw1, async () => (await card()) === dw1);
+    await waitFor('the decision line', async () => (await line()) !== null && /second one/.test(await line()), 4000);
+    ok('DW a decided question (Waiting) with no words shows the user\'s last message in their place', (await line()) === 'Decided in the app: Go with the second one', await line());
+    await waitFor('the marker', async () => ((await lastMsg()) || {}).text === 'Decided');
+    const mk = await lastMsg();
+    ok('DW the thread\'s marker says "Decided", with no words', mk && mk.you && mk.text === 'Decided', mk);
+    // Closed: the agent did it and closed it; its card from Recently closed.
+    run(['item', 'close', dw1], JSON.stringify({ state: 'done', receipt: 'went with the second' }));
+    await openClosed(dw1);
+    await waitFor('card ' + dw1 + ' closed', async () => (await card()) === dw1 && stateOf(dw1) === 'done');
+    await waitFor('the closed decision line', async () => /second one/.test((await line()) || ''), 4000);
+    ok('DW a closed question decided with no words shows the user\'s last message in their place', (await line()) === 'Decided in the app: Go with the second one', await line());
+    // No message of the user's in the thread: just "Decided".
+    const dw2 = dwAdd('No words: nothing said');
+    await waitFor('row ' + dw2, async () => rowClick(dw2));
+    await waitFor('card ' + dw2, async () => (await card()) === dw2);
+    await typeInto(dwBox, '');
+    await click('#card .card-composer [data-action=decide]');
+    await waitFor(dw2 + ' decided', async () => stateOf(dw2) === 'decided');
+    await openWaiting(dw2);
+    await waitFor('card ' + dw2, async () => (await card()) === dw2);
+    await waitFor('the line', async () => (await line()) !== null, 4000);
+    await sleep(500);
+    ok('DW with no message of the user\'s, the card says just "Decided"', (await line()) === 'Decided', await line());
+    await toNext();
+  }
+
+  // --- TF: clock times are 24-hour, whatever the locale. In an en-US (12-hour) locale and New
+  // York's time zone, a deadline at 14:05 shows as 14:05 with no AM or PM, and one at 00:07 as
+  // 00:07, not 24:07 or 12:07. ---
+  {
+    await send('Emulation.setLocaleOverride', { locale: 'en-US' });
+    await send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+    const tfAdd = (title, deadline) => run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'clock check', urgency: { level: 'today' }, deadline })).item.id;
+    const tf1 = tfAdd('Clock: after noon', '2026-12-15T19:05:00Z');
+    const tf2 = tfAdd('Clock: after midnight', '2026-12-16T05:07:00Z');
+    await toNext();
+    await click('#filters [data-filter=all]');
+    const tfLine = async (id) => {
+      await waitFor('row ' + id, async () => rowClick(id));
+      await waitFor('card ' + id, async () => (await card()) === id);
+      return js(`(() => { const p = [...document.querySelectorAll('#card p.muted')].find((x) => x.innerText.startsWith('Deadline: ')); return p ? p.innerText : null; })()`);
+    };
+    const l1 = await tfLine(tf1);
+    const l2 = await tfLine(tf2);
+    // The locale really is 12-hour: the same time without the page's option has PM.
+    const plain = await js(`new Date('2026-12-15T19:05:00Z').toLocaleString(undefined, { hour: '2-digit', minute: '2-digit' })`);
+    ok('TF after noon in an en-US locale: 14:05, no AM or PM', /PM/.test(plain) && /\b14:05\b/.test(l1 || '') && !/AM|PM/i.test(l1 || ''), { line: l1, plain });
+    ok('TF just after midnight: 00:07, not 24:07 or 12:07', /\b00:07\b/.test(l2 || '') && !/24:07|12:07|AM|PM/i.test(l2 || ''), l2);
+    await send('Emulation.setTimezoneOverride', { timezoneId: '' });
+    await send('Emulation.setLocaleOverride', {});
+    for (const id of [tf1, tf2]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'clock check' }));
+    await toNext();
+  }
 
   // --- P: the chat fits the window, threads scroll in their own panes and load in pages -------
   // 119 general messages straight into the store (in the last two seconds, after every earlier
@@ -1958,16 +2510,24 @@ try {
   const lookD = await cardLook();
   ok('PF desktop card: radius 4, the kind as coloured uppercase text, the fold a plain 32 px button with a CSS chevron', lookOk(lookD, 32, '4px'), lookD);
   ok('PF desktop: an open question opens unfolded with its options', !fi.folded && fi.expanded === 'true' && fi.opts === 3 && fi.share <= 0.46, fi);
-  await js(`document.querySelector('#card .card-composer textarea').focus()`);
+  // The row click put the cursor in the box (the page did): the card folds when the user goes
+  // to type, at the first keystroke.
+  await send('Input.insertText', { text: 'x' });
   await sleep(100);
   fi = await foldInfo();
-  ok('PF desktop: the reply box taking focus folds it', fi.folded && fi.main === 'none', fi);
-  await js('document.activeElement && document.activeElement.blur()');
+  ok('PF desktop: the first keystroke in the reply box folds it', fi.folded && fi.main === 'none', fi);
+  await js(`(() => { const t = document.querySelector('#card .card-composer textarea'); t.value = ''; t.dispatchEvent(new Event('input')); })()`);
   await waitFor('row ' + fW + ' desktop', async () => rowClick(fW));
   await waitFor('card ' + fW + ' desktop', async () => (await card()) === fW);
   await sleep(200);
   fi = await foldInfo();
   ok('PF desktop: details longer than the cap: head and details stop at 45% of the card, the details scroll, the thread keeps its room', !fi.folded && fi.share <= 0.46 && fi.share >= 0.35 && fi.scrolls && fi.overflow === 'auto' && fi.thread >= 160, fi);
+  // Or at the first press in the box.
+  await pointerClick('#card .card-composer textarea');
+  await sleep(100);
+  fi = await foldInfo();
+  ok('PF desktop: the first press in the reply box folds it', fi.folded && fi.main === 'none', fi);
+  await js('document.activeElement && document.activeElement.blur()');
   // Done puts the cursor back in the next card's box: the page did that, not the user, so the
   // next question stays unfolded with its options.
   const fD1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Fold: done then next', why: 'fold', urgency: { level: 'now' }, position: 1 })).item.id;
@@ -2162,7 +2722,7 @@ try {
     for (const k of ['d', 'n', 'g']) await key(k, 0, { code: 'Key' + k.toUpperCase(), text: k });
     await key('Enter', 2, enter);
     await sleep(600);
-    ok('DV the card keys (D, N, G, Ctrl+Enter) do nothing on a doc', requests.filter((r) => r.path === '/events').length === evsBeforeKeys && stateOf(dItem) === 'open' && ((await docShown()) || {}).title === 'The rollout plan' && (await card()) === dItem, { events: requests.filter((r) => r.path === '/events').length - evsBeforeKeys, doc: await docShown() });
+    ok('DV the old one-letter keys (D, N, G) and Ctrl+Enter do nothing on a doc', requests.filter((r) => r.path === '/events').length === evsBeforeKeys && stateOf(dItem) === 'open' && ((await docShown()) || {}).title === 'The rollout plan' && (await card()) === dItem, { events: requests.filter((r) => r.path === '/events').length - evsBeforeKeys, doc: await docShown() });
     // A link to another doc opens it in the viewer; Esc steps back to the plan, then to the card.
     await click('#docs [data-doc-link="notes.md"]');
     await waitFor('the notes', async () => ((await docShown()) || {}).title === 'Notes on the plan');
