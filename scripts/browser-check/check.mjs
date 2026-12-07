@@ -1193,7 +1193,8 @@ try {
     ok('UN Put back from Later: deferred again with the same time', stateOf(p2) === 'deferred' && it(p2).deferUntil === p2Until, { state: stateOf(p2), until: [it(p2).deferUntil, p2Until] });
 
     // Moves are not in the stack: Done, then a drag in Up next; ⌘Z passes over the drag and
-    // undoes the Done. The dragged row stays where it went.
+    // undoes the Done. The dragged row stays where it went: just above its target (the Done's
+    // item comes back above both, so their ranks move down one).
     const x1 = unAdd('Undo: done before a drag');
     const y1 = unAdd('Undo: drag target', { urgency: { level: 'eventually' } });
     const y2 = unAdd('Undo: dragged row', { urgency: { level: 'eventually' } });
@@ -1222,7 +1223,7 @@ try {
     await Z();
     await sawFlash('Undid Done on ' + x1);
     const xStep = sent().slice(n0).map((r) => r.body);
-    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y2) === y1Rank && unRank(y1) === y1Rank + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep });
+    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y1) === unRank(y2) + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep });
 
     // A follow-up step the hub refuses: the note says where the item ended up.
     const f1 = unAdd('Undo: the start is refused');
