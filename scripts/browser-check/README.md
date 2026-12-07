@@ -108,9 +108,11 @@ The numbers are Codex review 3 findings.
   - ⌘Z with words typed in a reply box, in search, or in Add's title undoes the last action and leaves the words.
   - A sent message, Add, Reopen and Bring to queue are named stops that send nothing; after the message, the next ⌘Z undoes the Start before it.
   - The agent reopened the item since: "<id> changed since; not undone", and the next ⌘Z goes on to the action before.
-  - The inverses: Not mine on a waiting item (reopen only, "reopened (was waiting)"), Done on a doing item (reopen, then start), Decide ("Reopened <id>. Your decision had already been sent.", back in place, the box empty), Later, Put back from doing and from Later (the same time), a move (one rank back, no level), a level change (back with its level).
+  - The inverses: Not mine on a waiting item (reopen only, "reopened (was waiting)"), Done on a doing item (reopen, then start), Decide ("Reopened <id>. Your decision had already been sent.", back in place, the box empty), Later, Put back from doing and from Later (the same time).
+  - Moves are not in the stack: after a Done and then a drag in Up next, ⌘Z undoes the Done, with no step on the dragged row, which stays where it went.
   - A refused follow-up (the start, faked as a 409): "…, but it is in Up next, not back in Doing".
-  - Redo: after a partial undo, of a Decide (the same words), of a move (to where it went) and of a level change; two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
+  - Redo: after a partial undo, of a Decide (the same words); two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
+  - Not checked: Done or Not mine on a Later item, "reopened (was later)". A Later card offers only Put back, so the page never sends one.
   - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
 - **DW, Decide without words** (focus-undo part C):
   - A question with a reply and then Decide on an empty box: its card from Waiting says "Decided in the app: <the reply>", and the thread's last message is the user's "Decided", with no words.

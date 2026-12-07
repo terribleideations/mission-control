@@ -73,6 +73,21 @@ pub fn read_event(v: Value) -> Result<EventInput> {
         }
     }
     validate::record_id(&id)?;
+    // ⌘Z: the user action this one undoes (`undo_of` checks the pair).
+    if let Some(u) = payload.get("undoes") {
+        let fits = matches!(
+            event_type,
+            EventType::Reopen | EventType::Putback | EventType::Start | EventType::Later
+        );
+        let id_ok = u.as_str().is_some_and(|u| validate::record_id(u).is_ok());
+        if !fits || !id_ok {
+            return Err(Error::rejected(
+                "payload.undoes is the event id of the user action a reopen, putback, start \
+                 or later undoes",
+                "payload",
+            ));
+        }
+    }
     // A move names only where it goes, and the level when it changes it (a drop under another
     // header, or the card's level menu, which names no position); the hub records where it
     // came from and its neighbours.
@@ -80,8 +95,7 @@ pub fn read_event(v: Value) -> Result<EventInput> {
         let o = payload.as_object();
         let known = o.is_some_and(|o| {
             o.keys().any(|k| k == "position" || k == "level")
-                && o.keys()
-                    .all(|k| k == "position" || k == "level" || k == "undoes")
+                && o.keys().all(|k| k == "position" || k == "level")
         });
         let position_ok = payload
             .get("position")
@@ -94,25 +108,6 @@ pub fn read_event(v: Value) -> Result<EventInput> {
                 "payload is {position?, level?}: the place to move to (1 or more) and the level \
                  (now, today, whenever or eventually), at least one",
                 "payload.position",
-            ));
-        }
-    }
-    // ⌘Z: the user action this one undoes (`undo_of` checks the pair).
-    if let Some(u) = payload.get("undoes") {
-        let fits = matches!(
-            event_type,
-            EventType::Reopen
-                | EventType::Putback
-                | EventType::Start
-                | EventType::Later
-                | EventType::Rank
-        );
-        let id_ok = u.as_str().is_some_and(|u| validate::record_id(u).is_ok());
-        if !fits || !id_ok {
-            return Err(Error::rejected(
-                "payload.undoes is the event id of the user action a reopen, putback, start, \
-                 later or rank undoes",
-                "payload",
             ));
         }
     }
@@ -255,7 +250,6 @@ pub fn apply_event(
             && if event.event_type == EventType::Rank {
                 prev.payload.get("position") == event.payload.get("position")
                     && prev.payload.get("level") == event.payload.get("level")
-                    && prev.payload.get("undoes") == event.payload.get("undoes")
             } else {
                 prev.payload == event.payload
             };
@@ -380,24 +374,14 @@ pub fn apply_event(
             };
             // Only what the user sees in Doing and Up next moves.
             let state = it.state_at(now);
-            if let Some(orig) = &undo {
-                // Still open or doing, at the level the move left it; its place may have drifted.
-                let level_to = orig.payload.get("levelTo").and_then(Value::as_str);
-                if !matches!(state, State::Open | State::Doing)
-                    || level_to != Some(it.urgency.level.as_str())
-                {
-                    return Ok(not_undone(it));
-                }
-            } else {
-                if !matches!(state, State::Open | State::Doing) {
-                    return Err(Error::rejected(
-                        format!("{id} is {state}; only an open or doing item moves in the queue"),
-                        "itemId",
-                    ));
-                }
-                if input.seen_version != Some(it.content_rev) {
-                    return Ok(changed_since_seen(it, EventType::Rank));
-                }
+            if !matches!(state, State::Open | State::Doing) {
+                return Err(Error::rejected(
+                    format!("{id} is {state}; only an open or doing item moves in the queue"),
+                    "itemId",
+                ));
+            }
+            if input.seen_version != Some(it.content_rev) {
+                return Ok(changed_since_seen(it, EventType::Rank));
             }
             let position = event.payload.get("position").and_then(Value::as_i64);
             let level = event
@@ -406,9 +390,6 @@ pub fn apply_event(
                 .and_then(Value::as_str)
                 .and_then(UrgencyLevel::parse);
             event.payload = move_in_queue(conn, now, &it, position, level)?;
-            if let Some(orig) = &undo {
-                event.payload["undoes"] = json!(orig.id);
-            }
             event.insert(conn)?;
             it
         }
@@ -535,8 +516,7 @@ fn left_by(t: EventType) -> Option<State> {
 
 /// ⌘Z: the user action `undoes` names, checked against the undo itself. It must exist, be a
 /// user action (not a hub ping) on the same item, and this event must be its inverse: reopen
-/// for done, drop or decide; putback for later or start; start or later for putback; rank for
-/// rank. Anything else is a 400 on `payload`: the hub never takes the page's word for the pair.
+/// for done, drop or decide; putback for later or start; start or later for putback. Anything else is a 400 on `payload`: the hub never takes the page's word for the pair.
 fn undo_of(conn: &Connection, event: &Event, undoes: &str) -> Result<Event> {
     let bad = |why: &str| Error::rejected(format!("payload.undoes: {why}"), "payload");
     let Some(orig) = event_by_id(conn, undoes)? else {
@@ -555,7 +535,6 @@ fn undo_of(conn: &Connection, event: &Event, undoes: &str) -> Result<Event> {
         ),
         EventType::Putback => matches!(orig.event_type, EventType::Later | EventType::Start),
         EventType::Start | EventType::Later => orig.event_type == EventType::Putback,
-        EventType::Rank => orig.event_type == EventType::Rank,
         _ => false,
     };
     if !inverse {
@@ -734,9 +713,6 @@ fn move_in_queue(
     if new_level.is_some() {
         out["levelFrom"] = json!(it.urgency.level);
     }
-    // The level the move left it at, so ⌘Z can tell whether it is still there. Stored only:
-    // the delivered content names its keys (`channel::channel_message`).
-    out["levelTo"] = json!(new_level.unwrap_or(it.urgency.level));
     Ok(out)
 }
 

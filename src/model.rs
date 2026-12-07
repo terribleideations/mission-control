@@ -425,7 +425,7 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_id: Option<String>,
     /// message `{text}`, later `{until}`, decide `{optionId}`, `{text}` or neither (pictures may go with words or alone), add `{title, note?}`,
-    /// rank as `move_in_queue` saves it, otherwise `{}`. A reopen, putback, start, later or rank
+    /// rank as `move_in_queue` saves it, otherwise `{}`. A reopen, putback, start or later
     /// that undoes a user action (⌘Z) also carries `undoes`, that action's event id.
     #[serde(default = "empty_object")]
     pub payload: Value,
@@ -516,7 +516,7 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
         v.as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
     });
-    // ⌘Z (focus-undo part B): the event a reopen, putback, start, later or rank undoes.
+    // ⌘Z (focus-undo part B): the event a reopen, putback, start or later undoes.
     let undoes_ok = obj.get("undoes").is_none_or(Value::is_string);
     let ok = match t {
         EventType::Message => is_str("text") && only(&["text", "images"]) && images_ok,
@@ -554,18 +554,14 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                     "position",
                     "level",
                     "levelFrom",
-                    "levelTo",
                     "from",
                     "to",
                     "above",
                     "below",
-                    "undoes",
                 ])
-                && undoes_ok
                 && obj.get("position").is_none_or(|_| pos("position"))
                 && level("level")
                 && level("levelFrom")
-                && level("levelTo")
                 && obj.get("from").is_none_or(|_| pos("from"))
                 && obj.get("to").is_none_or(|_| pos("to"))
                 && id_or_null("above")

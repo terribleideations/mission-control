@@ -2202,7 +2202,8 @@
 
   // ---------------------------------------------------------------------------------------
   // ⌘Z and ⇧⌘Z (focus-undo part B; the Mac page and window). A stack, for this window and
-  // until a reload, of every action it sent. ⌘Z takes the newest: an undoable action is undone
+  // until a reload, of every action it sent but a move (drags, Alt+↑/↓ and level changes are
+  // not in it: ⌘Z passes over them). ⌘Z takes the newest: an undoable action is undone
   // (the first step names it in `payload.undoes`, which the hub checks against the item's
   // state instead of seenVersion), its card opens and a note says what happened; anything
   // else is a named stop, dropped, so the next ⌘Z goes on to the one before. Never skipped
@@ -2223,11 +2224,9 @@
     record(type, body, event, was) {
       undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
     },
-    // The action's name in a note: "Done", or "the move of" / "the level change on" for a move.
+    // The action's name in a note: "Undid Done on D-12".
     what(e, verb) {
-      if (e.type !== 'rank') return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
-      const level = e.event && e.event.payload && e.event.payload.levelFrom;
-      return verb + (level ? ' the level change on ' : ' the move of ') + e.itemId;
+      return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
     },
     show(id, text, tone) {
       if (id && findItem(id)) {
@@ -2268,21 +2267,7 @@
       const first = { undoes: e.eventId };
       const quiet = { undoing: true, seenVersion: it.contentRev || 1 };
       let r;
-      if (e.type === 'rank') {
-        const p = (e.event && e.event.payload) || {};
-        if (findItem(id) && findItem(id).rank === p.from && (!p.levelFrom || findItem(id).urgency.level === p.levelFrom)) {
-          return { undone: true, note: undo.what(e, 'Undid'), tone: 'ok' };
-        }
-        const result = {};
-        const ok = await moveTo(it, p.from, p.levelFrom || null, Object.assign({ extra: first, result: result }, quiet));
-        // Nothing sent: already where it was (inside its level), so nothing to move.
-        if (!ok && result.status === undefined) {
-          const now = findItem(id);
-          if (now && canMove(now)) return { undone: true, note: undo.what(e, 'Undid'), tone: 'ok' };
-          return { undone: false, note: id + ' changed since; not undone', tone: 'error' };
-        }
-        r = { ok: ok, status: result.status, body: result.body || {} };
-      } else if (['done', 'drop', 'decide'].includes(e.type)) {
+      if (['done', 'drop', 'decide'].includes(e.type)) {
         r = await undo.step('reopen', it, first, quiet);
       } else if (e.type === 'later' || e.type === 'start') {
         r = await undo.step('putback', it, first, quiet);
@@ -2331,11 +2316,6 @@
         let r;
         if (!it) {
           r = { ok: false, body: { reason: e.itemId + ' is not on the page' } };
-        } else if (e.type === 'rank') {
-          const p = (e.event && e.event.payload) || {};
-          const result = {};
-          const ok = await moveTo(it, e.payload.position != null ? p.to : null, e.payload.level || null, { redo: true, result: result, seenVersion: it.contentRev });
-          r = { ok: ok, status: result.status, body: result.body || { reason: 'it is there already' } };
         } else {
           const payload = Object.assign({}, e.payload);
           r = await undo.step(e.type, it, payload, { redo: true, seenVersion: it.contentRev });
@@ -2417,9 +2397,9 @@
     }
     if (res.status === 200) {
       const item = res.body.item;
-      // ⌘Z keeps each action this window sent (not a resend after a reload, nor an undo's own
-      // steps); any new one but a redo ends what ⇧⌘Z could redo.
-      if (!opts.body && !opts.undoing) {
+      // ⌘Z keeps each action this window sent (not a move, a resend after a reload, nor an
+      // undo's own steps); any new one but a redo ends what ⇧⌘Z could redo.
+      if (type !== 'rank' && !opts.body && !opts.undoing) {
         undo.record(type, body, res.body.event, was);
         if (!opts.redo) undo.redone = [];
       }
@@ -2591,7 +2571,7 @@
     // A state pushed while the move is on its way (saved before it) would show the old order:
     // the move is laid over each one until the hub answers.
     app.moving = { id: it.id, position: position, level: to };
-    const payload = Object.assign({}, (opts && opts.extra) || {});
+    const payload = {};
     if (position != null) payload.position = position;
     if (to) payload.level = to;
     const ok = await act('rank', it, payload, opts);

@@ -1192,39 +1192,37 @@ try {
     await becomes(p2, 'deferred');
     ok('UN Put back from Later: deferred again with the same time', stateOf(p2) === 'deferred' && it(p2).deferUntil === p2Until, { state: stateOf(p2), until: [it(p2).deferUntil, p2Until] });
 
-    // A move (Alt+↑) and a level change (the card's menu): back where they were; the level is
-    // sent only when it changed. ⇧⌘Z: to the place the move went, with its level.
-    const m1 = unAdd('Undo: above the moved one');
-    const m2 = unAdd('Undo: moved up one');
-    await unOpen(m2);
-    const m2Rank = unRank(m2);
-    await key('ArrowUp', 1, up);
-    await waitFor(m2 + ' up', async () => unRank(m2) === m2Rank - 1);
+    // Moves are not in the stack: Done, then a drag in Up next; ⌘Z passes over the drag and
+    // undoes the Done. The dragged row stays where it went.
+    const x1 = unAdd('Undo: done before a drag');
+    const y1 = unAdd('Undo: drag target', { urgency: { level: 'eventually' } });
+    const y2 = unAdd('Undo: dragged row', { urgency: { level: 'eventually' } });
+    await unOpen(x1);
+    await press('done');
+    await becomes(x1, 'done');
+    const x1Done = evs(x1, 'done')[0];
+    const y1Rank = unRank(y1);
+    const rowAt = (id) => js(`(() => {
+      const r = [...document.querySelectorAll('#upnext .row')].find((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(id)});
+      const b = r.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), top: Math.round(b.top) };
+    })()`);
+    await waitFor('row ' + y2, async () => js(`[...document.querySelectorAll('#upnext .row')].some((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(y2)})`));
+    await js(`[...document.querySelectorAll('#upnext .row')].find((b) => b.querySelector('.row-id').innerText === ${JSON.stringify(y1)}).scrollIntoView({ block: 'center' })`);
+    const dFrom = await rowAt(y2);
+    const dTo = await rowAt(y1);
+    const dMouse = (type, x, y, extra) => send('Input.dispatchMouseEvent', Object.assign({ type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, pointerType: 'mouse' }, extra || {}));
+    await dMouse('mouseMoved', dFrom.x, dFrom.y, { buttons: 0 });
+    await dMouse('mousePressed', dFrom.x, dFrom.y);
+    for (let i = 1; i <= 6; i++) await dMouse('mouseMoved', dFrom.x, Math.round(dFrom.y + ((dTo.top + 2 - dFrom.y) * i) / 6));
+    await dMouse('mouseReleased', dFrom.x, dTo.top + 2);
+    await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
     n0 = sent().length;
+    await blur();
     await Z();
-    await sawFlash('Undid the move of ' + m2);
-    await waitFor(m2 + ' back', async () => unRank(m2) === m2Rank);
-    const mStep = sent().slice(n0).map((r) => r.body);
-    ok('UN a move: back to its old place, one rank naming it, no level sent', unRank(m2) === m2Rank && unRank(m1) === m2Rank - 1 && mStep.length === 1 && mStep[0].type === 'rank' && mStep[0].payload.position === m2Rank && !('level' in mStep[0].payload) && !!mStep[0].payload.undoes, mStep);
-    await SZ();
-    await sawFlash('Redid the move of ' + m2);
-    ok('UN ⇧⌘Z moves it again to where the move went', (await waitFor(m2 + ' up again', async () => unRank(m2) === m2Rank - 1)) && evs(m2, 'rank').length === 3 && (await flash()) === 'Redid the move of ' + m2, { rank: unRank(m2), flash: await flash() });
-    const v1 = unAdd('Undo: a level change');
-    await unOpen(v1);
-    const v1Rank = unRank(v1);
-    await click('#card [data-action=level]');
-    await waitFor('level menu', async () => js(`!!document.querySelector('#card .level-menu [data-level=now]')`));
-    await click('#card .level-menu [data-level=now]');
-    await waitFor(v1 + ' now', async () => it(v1).urgency.level === 'now');
-    n0 = sent().length;
-    await Z();
-    await sawFlash('Undid the level change on ' + v1);
-    await waitFor(v1 + ' today', async () => it(v1).urgency.level === 'today' && unRank(v1) === v1Rank);
-    const vStep = sent().slice(n0).map((r) => r.body);
-    ok('UN a level change: back to its old level and place, the level sent', it(v1).urgency.level === 'today' && unRank(v1) === v1Rank && vStep.length === 1 && vStep[0].payload.level === 'today' && vStep[0].payload.position === v1Rank, vStep);
-    await SZ();
-    await sawFlash('Redid the level change on ' + v1);
-    ok('UN ⇧⌘Z sets the level again', (await waitFor(v1 + ' now again', async () => it(v1).urgency.level === 'now')) && evs(v1, 'rank').length === 3 && (await flash()) === 'Redid the level change on ' + v1, { level: it(v1).urgency, flash: await flash() });
+    await sawFlash('Undid Done on ' + x1);
+    const xStep = sent().slice(n0).map((r) => r.body);
+    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y2) === y1Rank && unRank(y1) === y1Rank + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep });
 
     // A follow-up step the hub refuses: the note says where the item ended up.
     const f1 = unAdd('Undo: the start is refused');

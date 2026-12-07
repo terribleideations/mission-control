@@ -1,5 +1,5 @@
-//! ⌘Z (focus-undo part B): a reopen, putback, start, later or rank that names the user action
-//! it undoes (`payload.undoes`). The hub checks the pair itself and the item's state instead of
+//! ⌘Z (focus-undo part B): a reopen, putback, start or later that names the user action it
+//! undoes (`payload.undoes`). The hub checks the pair itself and the item's state instead of
 //! `seenVersion`: an undo goes through after the agent's receipt, a `verifiedAt` update or new
 //! wording, and is refused (409 `changed`) once the item has moved on. Without `undoes` nothing
 //! changes.
@@ -45,15 +45,6 @@ fn uuid(n: u32) -> String {
 
 fn stored(hub: &TestHub, id: &str) -> mc::model::Item {
     mc::store::item(hub.store().conn(), id).unwrap().unwrap()
-}
-
-/// The queue as (id, rank, level).
-fn queue(hub: &TestHub) -> Vec<(String, i64, String)> {
-    mc::store::queue(hub.store().conn())
-        .unwrap()
-        .into_iter()
-        .map(|it| (it.id, it.rank, it.urgency.level.as_str().to_string()))
-        .collect()
 }
 
 /// An ordinary action, with the item's current contentRev. Returns the saved event.
@@ -227,71 +218,28 @@ async fn later_start_and_both_putbacks_are_undone_after_the_agents_touches() {
     let it = stored(&hub, "D-4");
     assert_eq!(it.state, State::Deferred);
     assert_eq!(it.defer_until.map(|t| t.to_string()), Some(until.clone()));
-    assert_sound(&hub.dir);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_move_and_a_level_change_are_undone_by_a_rank_back() {
-    let (hub, token) = hub_with(&[
-        ("D-1", Kind::Do, State::Open),
-        ("D-2", Kind::Do, State::Open),
-        ("D-3", Kind::Do, State::Open),
-        ("D-4", Kind::Do, State::Open),
-    ])
-    .await;
-    let start = queue(&hub);
-    // A move inside the level: D-3 to the top.
-    let mv = act(&hub, &token, 1, "rank", "D-3", json!({ "position": 1 })).await;
-    assert_eq!(mv["payload"]["levelTo"], json!("today"), "{mv}");
-    assert_eq!(mv["payload"]["from"], json!(3), "{mv}");
-    agent_touches(&hub, "D-3", &uuid(1), false);
-    let r = undo(
-        &hub,
-        &token,
-        11,
-        "rank",
-        "D-3",
-        json!({ "position": 3 }),
-        &uuid(1),
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(queue(&hub), start);
-    // Its place may have drifted since: the undo still puts it back where it was.
-    act(&hub, &token, 2, "rank", "D-4", json!({ "position": 1 })).await;
-    act(&hub, &token, 3, "rank", "D-1", json!({ "position": 4 })).await;
-    let r = undo(
-        &hub,
-        &token,
-        13,
-        "rank",
-        "D-1",
-        json!({ "position": 1 }),
-        &uuid(3),
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(stored(&hub, "D-1").rank, 1);
-    // A level change: back to the old place and the old level.
-    let was = stored(&hub, "D-2");
-    let lv = act(&hub, &token, 4, "rank", "D-2", json!({ "level": "now" })).await;
-    assert_eq!(lv["payload"]["levelTo"], json!("now"), "{lv}");
-    agent_touches(&hub, "D-2", &uuid(4), false);
-    // The agent's wording update keeps the level the move left.
-    assert_eq!(stored(&hub, "D-2").urgency.level.as_str(), "now");
-    let r = undo(
-        &hub,
-        &token,
-        14,
-        "rank",
-        "D-2",
-        json!({ "position": was.rank, "level": "today" }),
-        &uuid(4),
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let it = stored(&hub, "D-2");
-    assert_eq!((it.rank, it.urgency.level.as_str()), (was.rank, "today"));
+    // Each stored undo keeps `undoes`; the agent is sent an ordinary putback, start or later.
+    let rows = export(&hub.dir)["events"].as_array().unwrap().clone();
+    for (n, undone, sent) in [
+        (11, 1, r#"{"type":"putback","item":"D-1"}"#),
+        (12, 2, r#"{"type":"putback","item":"D-2"}"#),
+        (13, 3, r#"{"type":"start","item":"D-3"}"#),
+    ] {
+        let row = rows.iter().find(|e| e["id"] == json!(uuid(n))).unwrap();
+        assert_eq!(row["payload"]["undoes"], json!(uuid(undone)), "{row}");
+        let ev: mc::model::Event = serde_json::from_value(row.clone()).unwrap();
+        let (content, _) = mc::channel::channel_message(&ev, &hub.dir);
+        assert_eq!(content, sent, "{n}");
+    }
+    let row = rows.iter().find(|e| e["id"] == json!(uuid(15))).unwrap();
+    assert_eq!(row["payload"]["undoes"], json!(uuid(5)), "{row}");
+    let ev: mc::model::Event = serde_json::from_value(row.clone()).unwrap();
+    let (content, _) = mc::channel::channel_message(&ev, &hub.dir);
+    assert!(!content.contains("undoes"), "{content}");
+    assert!(
+        content.starts_with(r#"{"type":"later","item":"D-4","until":"#),
+        "{content}"
+    );
     assert_sound(&hub.dir);
 }
 
@@ -369,44 +317,6 @@ async fn an_undo_after_a_later_state_change_is_refused_as_changed() {
         &undo(&hub, &token, 25, "start", "D-6", json!({}), &uuid(10)).await,
         "put back, then started",
     );
-    // A move, then the agent changed its level.
-    act(&hub, &token, 12, "rank", "D-7", json!({ "position": 1 })).await;
-    let v = stored(&hub, "D-7").version.to_string();
-    let (code, out, _) = mc_in(
-        &hub.dir,
-        &["item", "update", "D-7", "--version", &v],
-        r#"{"urgency":{"level":"whenever"}}"#,
-    );
-    assert_eq!(code, 0, "{out}");
-    assert_changed(
-        &undo(
-            &hub,
-            &token,
-            26,
-            "rank",
-            "D-7",
-            json!({ "position": 7 }),
-            &uuid(12),
-        )
-        .await,
-        "moved, then a new level",
-    );
-    // A move, then closed.
-    act(&hub, &token, 13, "rank", "D-8", json!({ "position": 1 })).await;
-    act(&hub, &token, 14, "done", "D-8", json!({})).await;
-    assert_changed(
-        &undo(
-            &hub,
-            &token,
-            27,
-            "rank",
-            "D-8",
-            json!({ "position": 3 }),
-            &uuid(13),
-        )
-        .await,
-        "moved, then done",
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -419,6 +329,7 @@ async fn a_pair_the_hub_cannot_verify_is_invalid() {
     .await;
     act(&hub, &token, 1, "done", "D-1", json!({})).await;
     act(&hub, &token, 2, "start", "D-2", json!({})).await;
+    act(&hub, &token, 4, "rank", "D-3", json!({ "position": 1 })).await;
     // A hub ping, straight into the store.
     Store::open(&hub.dir)
         .unwrap()
@@ -465,6 +376,20 @@ async fn a_pair_the_hub_cannot_verify_is_invalid() {
         &undo(&hub, &token, 16, "reopen", "D-1", json!({}), "not an id").await,
         "a bad id",
     );
+    // Moves are not undone: a rank never carries `undoes`.
+    assert_invalid(
+        &undo(
+            &hub,
+            &token,
+            17,
+            "rank",
+            "D-3",
+            json!({ "position": 1 }),
+            &uuid(4),
+        )
+        .await,
+        "a rank",
+    );
     assert_eq!(saved(&hub.dir), before, "nothing saved");
 }
 
@@ -490,20 +415,12 @@ async fn without_undoes_the_actions_are_as_before() {
     // With the current one: through, and its saved payload stays empty.
     let ev = act(&hub, &token, 3, "reopen", "D-1", json!({})).await;
     assert_eq!(ev["payload"], json!({}));
-    // A move's payload gains only levelTo.
+    // A move's saved payload is as before.
     let ev = act(&hub, &token, 4, "rank", "D-1", json!({ "level": "now" })).await;
     let keys: Vec<&String> = ev["payload"].as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
-        [
-            "above",
-            "below",
-            "from",
-            "level",
-            "levelFrom",
-            "levelTo",
-            "to"
-        ],
+        ["above", "below", "from", "level", "levelFrom", "to"],
         "{ev}"
     );
 }
