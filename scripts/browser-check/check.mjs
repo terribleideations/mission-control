@@ -1075,6 +1075,9 @@ try {
     await typeInto('#add-title', 'Undo: added here');
     await js(`document.getElementById('add').requestSubmit()`);
     await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
+    // The store has it before the page has its answer: ⌘Z waits for the page to settle.
+    const addedId = ((run(['export']).items || []).find((x) => x.title === 'Undo: added here') || {}).id;
+    await waitFor('flash "Added ' + addedId + '"', async () => (await flash()) === 'Added ' + addedId, 10000);
     n0 = sent().length;
     await Z();
     await sawFlash('Add can\'t be undone');
@@ -1206,6 +1209,8 @@ try {
     await unOpen(x1);
     await press('done');
     await becomes(x1, 'done');
+    // Saved before the page has its answer: a press while the Done is on its way is not a drag.
+    await waitFor('flash "Done on ' + x1 + '"', async () => (await flash()) === 'Done on ' + x1, 10000);
     const x1Done = evs(x1, 'done')[0];
     const y1Rank = unRank(y1);
     const rowAt = (id) => js(`(() => {
@@ -4231,6 +4236,8 @@ try {
     const g5 = await gapInfo();
     await touch('touchEnd', p.x, wTop + 4);
     await waitFor('the last row first of Whenever', async () => (await pdFirstIn('whenever')) === last);
+    // The page draws the move before the hub has saved it.
+    await waitFor('the move saved', async () => pdRanks(last).length === 1, 10000);
     ok('PD held near the top edge, the list scrolls, and a row from the bottom of a long list reaches the top, where the gap was', syBottom > 500 && scrolled && syTop < syBottom - 500 && gapOk(g5) && g5.before === '#whenever' && (await landedAt(last, g5)) && (await pdFirstIn('whenever')) === last && pdRanks(last).length === 1 && pdRanks(last)[0].payload.position === wRank && pdItem(last).urgency.level === 'whenever', { syBottom, syTop, scrolled, g5, ev: pdRanks(last)[0], wRank, n: pdRanks(last).length, level: pdItem(last).urgency.level, first: await pdFirstIn('whenever'), landed: await landedAt(last, g5), order: (await order()).slice(0, 8) });
 
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });
