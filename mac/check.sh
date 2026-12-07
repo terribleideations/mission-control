@@ -40,6 +40,10 @@
 #  18. ⌘N opens Add with the cursor in its title, from the reply box (the draft stays); with
 #      Add open it puts the cursor back in the title; Esc and adding put it back in the box; in
 #      a doc it does nothing.
+#  19. the menu bar is the default one with Edit's Undo and Redo the page's own (⌘Z, ⇧⌘Z):
+#      Hide ⌘H, Quit ⌘Q, Close Window ⌘W and Minimize ⌘M are still there, and no item takes a
+#      key the page uses; choosing Undo runs the page's undo once (a Done is undone), Redo
+#      does it again; a ⌘Z keydown alone, in the window, runs nothing and is left to the menu.
 #
 #   mac/check.sh            (from the repo, after `cargo build` of both crates)
 #
@@ -384,6 +388,58 @@ grep -qxF "cmd-n in doc true false" "$log" || fail "⌘N in a doc: $(grep '^cmd-
 page "($report)('cmd-n draft cleanup'); const b = document.querySelector('#card .card-composer textarea'); if (b) { b.value = ''; b.dispatchEvent(new Event('input')); }"
 wait_for "^cmd-n draft cleanup" 5
 
+# 19. The menu bar (probe.log, written at start): the default menu, with Edit's Undo and Redo
+# the page's own items, in their places. Predefined items keep the system's keys (Hide ⌘H,
+# Quit ⌘Q, Close Window ⌘W, Minimize ⌘M); the only own items are Undo (⌘Z) and Redo (⇧⌘Z),
+# so none takes ⌘J, ⌘K, ⌘G, ⌘F, ⌘R, ⌘N or ⌘↩ from the page.
+grep -q '^menu [^:]*: predefined Hide ' "$log" || fail "no Hide (⌘H) in the app menu: $(grep '^menu ' "$log")"
+grep -q '^menu [^:]*: predefined Quit ' "$log" || fail "no Quit (⌘Q) in the app menu: $(grep '^menu ' "$log")"
+grep -qxF 'menu File: predefined Close Window' "$log" || fail "no Close Window (⌘W) in File: $(grep '^menu ' "$log")"
+grep -qxF 'menu Window: predefined Minimize' "$log" || fail "no Minimize (⌘M) in Window: $(grep '^menu ' "$log")"
+edit="$(grep '^menu Edit: ' "$log" | sed 's/^menu Edit: //' | tr '\n' '|')"
+[ "$edit" = "own mc-undo Undo CmdOrCtrl+Z|own mc-redo Redo CmdOrCtrl+Shift+Z|predefined |predefined Cut|predefined Copy|predefined Paste|predefined Select All|" ] || fail "the Edit menu: $edit"
+[ "$(grep -c '^menu [^:]*: own ' "$log")" -eq 2 ] || fail "own menu items besides Undo and Redo: $(grep '^menu [^:]*: own ' "$log")"
+grep -q '^menu [^:]*: other' "$log" && fail "an item that is neither predefined nor own: $(grep '^menu ' "$log")"
+# A Done in the page, then: a ⌘Z keydown alone runs nothing (the window leaves it to the
+# menu, so it is not prevented); choosing Undo runs mcUndo once and the Done is undone; Redo
+# does it again.
+uid="$(printf '%s' '{"kind":"do","title":"Undone by the menu","why":"menu check","urgency":{"level":"today"}}' | "$mc" item add | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])')"
+state_of() { "$mc" item show "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["state"])'; }
+wait_state() {
+    i=0
+    while [ "$(state_of "$1")" != "$2" ]; do
+        i=$((i + 1))
+        [ "$i" -gt 50 ] && fail "$1 is $(state_of "$1"), not $2: $3"
+        sleep 0.1
+    done
+}
+choose() {
+    printf '%s\n' "$1" >"$probe/menu.tmp"
+    mv "$probe/menu.tmp" "$probe/menu"
+}
+page "(function w(n) { const r = Array.from(document.querySelectorAll('#list .row')).find((r) => r.querySelector('.row-id').textContent === '$uid'); if (!r) { if (n < 50) setTimeout(() => w(n + 1), 100); return; } r.click(); setTimeout(() => { document.querySelector('#card [data-action=done]').click(); ($report)('menu done clicked'); }, 500); })(0);"
+wait_for "^menu done clicked" 10
+wait_state "$uid" done "the page's Done"
+page "{ const z = new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', metaKey: true, bubbles: true, cancelable: true }); const sz = new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', metaKey: true, shiftKey: true, bubbles: true, cancelable: true }); document.body.dispatchEvent(z); document.body.dispatchEvent(sz); setTimeout(() => ($report)('menu keydown prevented ' + z.defaultPrevented + ' ' + sz.defaultPrevented), 1000); }"
+wait_for "^menu keydown prevented " 5
+grep -qxF "menu keydown prevented false false" "$log" || fail "⌘Z's keydown in the window: $(grep '^menu keydown prevented ' "$log")"
+[ "$(state_of "$uid")" = done ] || fail "a ⌘Z keydown alone undid the Done in the window"
+page "{ const o = window.mcUndo; window.__mu = 0; window.mcUndo = () => { window.__mu++; return o(); }; ($report)('menu counter ' + typeof o); }"
+wait_for "^menu counter " 5
+grep -qxF "menu counter function" "$log" || fail "the page has no mcUndo: $(grep '^menu counter ' "$log")"
+choose mc-undo
+wait_state "$uid" open "the menu's Undo"
+sleep 1
+page "($report)('menu undo ran ' + window.__mu + ' ' + document.getElementById('flash').innerText.trim());"
+wait_for "^menu undo ran " 5
+grep -qxF "menu undo ran 1 Undid Done on $uid" "$log" || fail "the menu's Undo: $(grep '^menu undo ran ' "$log")"
+choose mc-redo
+wait_state "$uid" done "the menu's Redo"
+sleep 1
+page "($report)('menu redo ' + document.getElementById('flash').innerText.trim());"
+wait_for "^menu redo " 5
+grep -qxF "menu redo Redid Done on $uid" "$log" || fail "the menu's Redo: $(grep '^menu redo ' "$log")"
+
 # 10. A stream asked for while the hub is not answering (stopped: it accepts, never replies)
 # is registered at once, so a page load ends it; once the hub answers the page has one stream.
 # (A reload would not do here: its own GET / waits on the stopped hub.)
@@ -466,4 +522,4 @@ page "window.__TAURI_INTERNALS__.invoke('take_pending_open').then((p) => ($repor
 wait_for "^left after the stall " 5
 grep -q "^left after the stall null\$" "$log" || fail "the click is still pending after it opened: $(grep '^left after the stall ' "$log")"
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu"

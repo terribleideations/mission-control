@@ -1509,13 +1509,15 @@
     const t = e.target;
     const typing = t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable);
     // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
-    // is (a reply box, search, Add's title): never the browser's text undo. Not on the phone
-    // layout, where the keys stay the system's.
-    if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z') && !narrow()) {
-      e.preventDefault();
-      if (e.shiftKey) undo.redo();
-      else undo.undo();
-      return;
+    // is (a reply box, search, Add's title): never the browser's text undo. In the window the
+    // Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo (undoKey, as here), so
+    // the keydown leaves them to the menu: nothing runs twice.
+    if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+      if (location.protocol === 'mc:') return;
+      if (undoKey(e.shiftKey)) {
+        e.preventDefault();
+        return;
+      }
     }
     if (docView.isOpen() && docKey(e, mod, typing)) return;
     // ⌘J / ⌘K: the next or previous row shown, across the sections. ⌘G: General. ⌘R: reload (the window app
@@ -1599,6 +1601,15 @@
       focusSearch();
       return;
     }
+  }
+
+  // ⌘Z (redo false) or ⇧⌘Z (redo true), from the key or the window's Edit menu. Not on the
+  // phone layout, where the keys stay the system's: false.
+  function undoKey(redo) {
+    if (narrow()) return false;
+    if (redo) undo.redo();
+    else undo.undo();
+    return true;
   }
 
   // A doc on screen: the card's keys (Done, Decide, moves, the next card, General, Add) do nothing,
@@ -5167,6 +5178,9 @@
     if (inWindow()) {
       window.mcOpenItem = alerts.fromApp;
       window.mcPendingOpen = takePendingOpen;
+      // The Edit menu's Undo and Redo (mac/src/menu.rs) run these, by key or by click.
+      window.mcUndo = () => undoKey(false);
+      window.mcRedo = () => undoKey(true);
     }
     await pairFromFragment();
     render();
