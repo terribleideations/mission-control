@@ -813,8 +813,10 @@ async fn a_revoke_ends_the_stream_promptly_and_sends_nothing_more() {
     // but before the revoke commits, is rightly sent, and would read as one sent after it.
     st.state_where(Duration::from_secs(5), |v| v["agent"].is_object())
         .await;
-    let t = std::time::Instant::now();
     assert_eq!(mc(&hub.dir, &["auth", "revoke", &sid]).0, 0);
+    // Timed from the revoke's return, when it has committed: launching `mc` itself can take
+    // a few tenths of a second on a busy machine, and that is not the hub's to answer for.
+    let t = std::time::Instant::now();
     // A change right after the revoke must not reach the revoked stream.
     let mut store = hub.store();
     store
