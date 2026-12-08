@@ -74,7 +74,29 @@ async function cleanup() {
   if (cleaned) return;
   cleaned = true;
   for (const p of children.reverse()) await stop(p);
-  fs.rmSync(tmp, { recursive: true, force: true });
+  // Chrome's helper processes can outlive it for a moment and still write to the profile.
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (e) {
+    // What was still there (paths inside the temp folder), to see what was writing.
+    const left = [];
+    const walk = (d, depth) => {
+      let names = [];
+      try {
+        names = fs.readdirSync(d);
+      } catch (err) {
+        return;
+      }
+      for (const n of names) {
+        const f = path.join(d, n);
+        left.push(path.relative(tmp, f));
+        if (depth < 4 && left.length < 50) walk(f, depth + 1);
+      }
+    };
+    walk(tmp, 0);
+    console.error('browser-check: the temp folder could not be removed; left in it: ' + left.slice(0, 50).join(', '));
+    throw e;
+  }
 }
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => cleanup().then(() => process.exit(1)));
