@@ -1011,3 +1011,5 @@ Signed off by the design session (test speed, part C).
 - A wait for something that must happen ends as soon as it does; its bound (`PATIENT`, 60 s) only matters on failure.
 - Time the hub judges by (quiet periods, re-sends, expiry) moves with `TestHub::advance`, not by sleeping. The test hubs' delivery tick is 50 ms (`Config::delivery_tick`; `None`, the production tick, in the burst test, which checks it).
 - Still real time: SQLite's busy wait in the store's lock tests, the 5 ms pauses that give two writes different timestamps, and the hub, adapter and watcher processes the tests start.
+
+Part B changed how `mc` starts: `cli::run` / `run_with`, the settings and link hosts per call, the zone read in `main`. So `main` differs from the deployed binary until the next deploy. At that deploy, `mc serve`, `mc channel` and the launchd start are checked live: it is the first real run of the new start.

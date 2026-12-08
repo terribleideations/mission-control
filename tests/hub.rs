@@ -1049,21 +1049,44 @@ async fn a_revoke_while_the_stream_request_arrives_gets_no_snapshot() {
     assert!(!text.contains("event: state"), "{text}");
 }
 
+/// Items `D-from` to `D-(from+n-1)`, ranked by number, written straight into the store: `mc
+/// item add`'s checks and secret scan cost about 40 ms an item in a debug build. Each is as
+/// large as an item may be in one place: ten links of about 1950 characters (the limit is
+/// 2000), so a few items make a large snapshot.
 fn seed_items(dir: &std::path::Path, n: usize, from: usize) {
     let mut store = Store::open(dir).unwrap();
     store
-        .write(|tx, now| {
+        .write(|tx, _| {
             for i in from..from + n {
-                let input = mc::validate::read_new_item(
-                    add_body("do", &format!("Filler item {i} to make the queue long")),
-                    false,
-                )?;
-                mc::ops::add(tx, now, input, &mc::config::default_link_hosts())?;
+                let mut it = item(
+                    &format!("D-{i}"),
+                    Kind::Do,
+                    State::Open,
+                    i as i64,
+                    "2026-12-01T10:00:00Z",
+                );
+                it.title = format!("Filler item {i} to make the queue long");
+                it.links = (0..10)
+                    .map(|k| mc::model::Link {
+                        label: format!("Link {k}"),
+                        url: format!(
+                            "https://github.com/acme/app/pull/{i}?page={}",
+                            "x".repeat(1900)
+                        ),
+                    })
+                    .collect();
+                it.insert(tx)?;
             }
+            mc::store::set_setting(tx, mc::schema::keys::ITEM_SEQ, &json!(from + n - 1))?;
             Ok(())
         })
         .unwrap();
 }
+
+/// The `/state` snapshot is at least this large (bytes): what 300 items made with `mc item
+/// add` gave (measured once), which filled the buffers. Nine items of [`seed_items`] give a
+/// little more.
+const BIG_SNAPSHOT: usize = 161_937;
 
 /// A reader that stops reading lets the stream's queue fill. The stream is then cut, rather
 /// than waiting for room, so its session checks never stop. (Were it waiting, this stream would
@@ -1072,7 +1095,7 @@ fn seed_items(dir: &std::path::Path, n: usize, from: usize) {
 async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (tmp, dir) = fresh();
-    seed_items(&dir, 300, 0);
+    seed_items(&dir, 9, 1);
     let hub = start_with(
         tmp,
         dir,
@@ -1083,6 +1106,8 @@ async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
     )
     .await;
     let (token, _) = hub.pair().await;
+    let size = hub.get("/state", Some(&token)).await.body.len();
+    assert!(size >= BIG_SNAPSHOT, "a snapshot of {size} bytes");
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(2048).unwrap();
     let mut sock = socket
@@ -1095,7 +1120,7 @@ async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
     // Many large snapshots, none read.
     // Each seen by a poll of its own.
     for i in 0..60 {
-        seed_items(&hub.dir, 1, 1000 + i);
+        seed_items(&hub.dir, 1, 10 + i);
         hub.after_passes(Loop::Poll, 2).await;
     }
     let mut raw = Vec::new();
