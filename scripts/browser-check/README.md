@@ -25,6 +25,16 @@ Exit codes:
 - `MC_CHECK_TMP=<dir>` (optional) sets where the temp folder goes. The default is the OS temp folder. Keep the path short: the hub's Unix socket path must fit in 104 bytes.
 - `MC_CHECK_ACCENT=#rrggbb` (optional) runs the page with that accent in the settings file instead of the default #3ee08f. Every check runs; the ones about the accent (the theme check in V, the green ring, every contrast check) then test that theme. `MC_CHECK_ACCENT=#b79bff` is the second accent the second copy was checked with.
 - `MC_CHECK_SHOTS=<dir>` (optional) also saves a few screenshots there (a card, the status detail, General, the scrolled list, 380 px, a doc, the alert banner `alert-banner` and the phone strip `alert-strip-phone`, and the pictures: `pic-wide-thread`, `pic-wide-full`, `pic-wide-general`, `pic-wide-expired`, `pic-phone-thread`, `pic-phone-full`; the user's: `links-wide`, `attach-wide-box`, `attach-wide-thread`, `decision-pic-wide`, `attach-phone-box`, `attach-phone-thread`; slice 7's levels: `levels-mac`, `level-menu`, `level-set-by-you`, `phone-levels`, `phone-level-menu`), to look at the page.
+- `MC_CHECK_SLOW=<ms>` (optional, for checking the check) holds every answer to a `POST /events` that long before the page gets it, as a slow machine does: the store has the change first. The run's limit is then 30 minutes instead of 10. `MC_CHECK_SETTLE=0` (the same) turns `settled()` off. With both, the cases that act on the page while it is still waiting for an answer fail, as they did on the CI runner.
+
+## Waiting for the page: `settled()`
+
+The hub saves an action before the page has its answer, and the page ignores input while an action is on its way (busy). So a case that waits for the store and then acts at once can act on a busy page, which a slow machine shows. `settled()` waits, up to 15 s, until the page has no request in flight:
+
+- The injected script wraps `window.fetch` and counts the page's requests, the stream's excepted. One counts until the page has read its answer and one task more, so what the page does with it (busy cleared, the undo recorded, the render) has happened. An answer the page never reads stops counting after 1 s.
+- It runs before every action the check takes on the page: a mouse press, a touch start, a key, `typeInto`, and any script it runs that clicks, submits or dispatches an event. And after the store-polling waits for the page's own actions (`becomes` and a few others).
+- It is skipped while a case holds or fakes requests on purpose (`delayEvents`, `delayAnswers`, `failEvents`, `fakeEvents`): there the busy page is what the case checks.
+- It only waits. If the page never settles it says so, and the case's own check decides. Nothing is retried.
 
 ## What it starts, and cleans up
 

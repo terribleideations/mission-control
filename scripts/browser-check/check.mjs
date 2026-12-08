@@ -193,6 +193,13 @@ const ok = (name, cond, detail) => {
   console.log(cond ? 'PASS' : 'FAIL', name, cond ? '' : JSON.stringify(detail));
 };
 
+// The last line: ALL PASSED n, or FAILED k of n. Returns k.
+const summary = () => {
+  const failed = results.filter((r) => r[0] === 'FAIL').length;
+  console.log((failed ? 'FAILED ' + failed + ' of ' : 'ALL PASSED ') + results.length);
+  return failed;
+};
+
 // Waits for `f` to return a truthy value; throws after `ms`.
 async function until(what, f, ms) {
   for (let t = 0; t < ms; t += 100) {
@@ -205,10 +212,19 @@ async function until(what, f, ms) {
 
 let ws = null;
 let code = 1;
+// MC_CHECK_SLOW=<ms>: every answer to a POST /events reaches the page this much later (the
+// store has the change first), as on a slow machine. MC_CHECK_SETTLE=0: no settled() (below),
+// to show what it is for. Both for checking the check; a normal run uses neither.
+const slowMs = Number(process.env.MC_CHECK_SLOW || 0);
+const settleOn = process.env.MC_CHECK_SETTLE !== '0';
+const capMin = slowMs ? 30 : 10;
 const deadline = setTimeout(() => {
-  console.error('browser-check: the run took over 10 minutes');
+  console.error('browser-check: the run took over ' + capMin + ' minutes');
+  // A run cut short ends with a FAILED line too, so it never looks unfinished.
+  ok('the run finished within ' + capMin + ' minutes', false, null);
+  summary();
   cleanup().then(() => process.exit(1));
-}, 600000);
+}, capMin * 60000);
 
 try {
   // The store: five items, ids Q-1, D-2, D-3, R-4, Q-5.
@@ -280,7 +296,7 @@ try {
       setTimeout(async () => {
         const r = await send('Fetch.continueResponse', { requestId: id });
         if (r.error) send('Fetch.continueRequest', { requestId: id });
-      }, delayAnswers);
+      }, delayAnswers || slowMs);
     } else if (d.method === 'Fetch.requestPaused') {
       const { url, postData } = d.params.request;
       let body = null;
@@ -318,13 +334,35 @@ try {
       else send('Fetch.continueRequest', { requestId: d.params.requestId });
     }
   });
-  const send = (method, params) =>
+  const rawSend = (method, params) =>
     new Promise((r) => {
       const id = ++n;
       pending.set(id, r);
       ws.send(JSON.stringify({ id, method, params: params || {} }));
     });
+  // settled(): before the check acts on the page, the page has no request in flight (an action
+  // the store already has may still be waiting for its answer, and the page ignores input
+  // while it is busy). Skipped while a case holds or fakes requests on purpose: there the
+  // busy page is what it checks. It only waits; a page that never settles is logged, and the
+  // case's own check decides.
+  const deliberate = () => !!(delayEvents || delayAnswers || failEvents || fakeEvents);
+  const settled = async () => {
+    if (!settleOn || deliberate()) return true;
+    for (let t = 0; t < 15000; t += 25) {
+      const r = await rawSend('Runtime.evaluate', { expression: 'window.__inflight || 0', returnByValue: true });
+      if (!r.result || r.result.exceptionDetails || r.result.result.value === 0) return true;
+      await sleep(25);
+    }
+    console.log('  (timed out waiting for the page to settle)');
+    return false;
+  };
+  const acts = (method, p) => (method === 'Input.dispatchMouseEvent' && p && p.type === 'mousePressed') || (method === 'Input.dispatchTouchEvent' && p && p.type === 'touchStart');
+  const send = async (method, params) => {
+    if (acts(method, params)) await settled();
+    return rawSend(method, params);
+  };
   const js = async (expr) => {
+    if (/\.click\(|requestSubmit\(|dispatchEvent\(/.test(expr)) await settled();
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
     if (r.result.exceptionDetails) throw new Error(expr + ' -> ' + JSON.stringify(r.result.exceptionDetails));
     return r.result.result.value;
@@ -400,7 +438,11 @@ try {
     await waitFor('waiting row ' + id, async () => js(`!!document.querySelector(${JSON.stringify(sel)})`));
     await click(sel);
   };
-  const typeInto = (sel, v) => js(`(() => { const t = document.querySelector(${JSON.stringify(sel)}); t.focus(); t.value = ${JSON.stringify(v)}; t.dispatchEvent(new Event('input')); return t.value; })()`);
+  const typeInto = async (sel, v) => {
+    await settled();
+    return typeIntoNow(sel, v);
+  };
+  const typeIntoNow = (sel, v) => js(`(() => { const t = document.querySelector(${JSON.stringify(sel)}); t.focus(); t.value = ${JSON.stringify(v)}; t.dispatchEvent(new Event('input')); return t.value; })()`);
   // MC_CHECK_SHOTS=<dir>: also saves a PNG at a few points, to look at the page. Off by default.
   const shot = async (name) => {
     if (!process.env.MC_CHECK_SHOTS) return;
@@ -411,7 +453,7 @@ try {
   const findEvent = (pred) => (inbox().events || []).find(pred);
 
   await send('Page.enable');
-  const fetchPatterns = [{ urlPattern: '*/events*', requestStage: 'Request' }, { urlPattern: '*/presence*', requestStage: 'Request' }];
+  const fetchPatterns = [{ urlPattern: '*/events*', requestStage: 'Request' }, { urlPattern: '*/presence*', requestStage: 'Request' }].concat(slowMs ? [{ urlPattern: '*/events*', requestStage: 'Response' }] : []);
   await send('Fetch.enable', { patterns: fetchPatterns });
   // Notification permission starts undecided; the page's first click asks, and the answer is yes.
   await send('Page.addScriptToEvaluateOnNewDocument', {
@@ -425,6 +467,26 @@ try {
     window.Notification = function (title, o) { window.__notes.push(title); window.__noteBodies.push(o && o.body); };
     Object.defineProperty(window.Notification, 'permission', { get: () => perm });
     window.Notification.requestPermission = () => new Promise((r) => setTimeout(() => { perm = 'granted'; r(perm); }, 200));
+    // The page's requests in flight (not the stream), for settled(): one counts until the page
+    // has read its answer, and one task more, so what the page does with it (busy cleared, the
+    // undo recorded, the render) is done. An answer never read stops counting after 1 s.
+    window.__inflight = 0;
+    const realFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (new URL(url, location.href).pathname === '/stream') return realFetch(input, init);
+      window.__inflight++;
+      let over = false;
+      const end = () => { if (!over) { over = true; setTimeout(() => { window.__inflight--; }, 0); } };
+      return realFetch(input, init).then((res) => {
+        for (const m of ['json', 'text', 'arrayBuffer', 'blob']) {
+          const f = res[m].bind(res);
+          res[m] = () => f().then((v) => { end(); return v; }, (e) => { end(); throw e; });
+        }
+        setTimeout(end, 1000);
+        return res;
+      }, (e) => { end(); throw e; });
+    };
   `,
   });
   await send('Page.navigate', { url: run(['open', '--print']).url });
@@ -552,6 +614,9 @@ try {
   const doneEv = findEvent((e) => e.itemId === 'R-4' && e.type === 'done');
   run(['inbox', 'close', doneEv.id, '--outcome', 'unknown', '--note', 'the merge state is unclear']);
   await waitFor('closed unknown', async () => (await text('#closed [data-open-closed="R-4"]')) !== null);
+  // R-4's closed row was there before the outcome: wait for what is read, the outcome and the header.
+  await waitFor('the outcome on the closed row', async () => /the merge state is unclear/.test(await js(`[...document.querySelectorAll('#closed .closed-item')].map((l) => l.innerText).find((t) => t.includes('R-4')) || ''`)), 6000);
+  await waitFor('the header count', async () => /1 outcome unknown/.test((await text('#unknowns')) || ''), 6000);
   const closedR4 = await js(`[...document.querySelectorAll('#closed .closed-item')].map((l) => l.innerText).find((t) => t.includes('R-4')) || ''`);
   ok('3 unknown shown on a closed item in Recently closed', /outcome unknown/i.test(closedR4) && /the merge state is unclear/.test(closedR4), closedR4);
   ok('3 header count with a link', /1 outcome unknown/.test((await text('#unknowns')) || '') && (await text('#unknowns [data-unknown="R-4"]')) === 'R-4', await text('#unknowns'));
@@ -570,6 +635,8 @@ try {
   const gen = findEvent((e) => !e.itemId && e.type === 'message');
   run(['inbox', 'close', gen.id, '--outcome', 'unknown', '--note', 'no access to the deploy log']);
   await waitFor('general unknown', async () => /no access to the deploy log/.test((await text('#general-thread')) || ''));
+  // The thread and the header are drawn from different answers: wait for the header too.
+  await waitFor('the header count', async () => /2 outcomes unknown/.test((await text('#unknowns')) || ''), 6000);
   ok('3 general-thread unknown shown on its message', /Outcome unknown: no access to the deploy log/.test((await text('#general-thread .unknown')) || ''), await text('#general-thread'));
   ok('3 header counts it with a General link', /2 outcomes unknown/.test((await text('#unknowns')) || '') && (await text('#unknowns [data-unknown="general"]')) === 'General', await text('#unknowns'));
   // Resolved: a later Reply that the agent answers. The first message shows that outcome.
@@ -579,6 +646,7 @@ try {
   const gen2 = findEvent((e) => !e.itemId && e.type === 'message');
   run(['say', '--answers', gen2.id], JSON.stringify({ text: 'Yes: deployed at 10:02.' }));
   await waitFor('resolved', async () => (await text('#general-thread .unknown')) === null);
+  await waitFor('the header count drops', async () => /^1 outcome unknown/.test((await text('#unknowns')) || '') && (await text('#unknowns [data-unknown="general"]')) === null, 6000);
   const firstMsg = await js(`[...document.querySelectorAll('#general-thread .msg.from-user')].map((m) => m.innerText).find((t) => t.includes('Did the deploy finish?')) || ''`);
   ok('3 a resolved message no longer reads Outcome unknown, and shows the later outcome', !/unknown/i.test(firstMsg) && /answered/.test(firstMsg), firstMsg);
   ok('3 the header count drops to the one left', /^1 outcome unknown/.test((await text('#unknowns')) || '') && (await text('#unknowns [data-unknown="general"]')) === null, await text('#unknowns'));
@@ -659,7 +727,10 @@ try {
   // is Done, Ctrl+Shift+Enter nothing; focus returns to the box --
   const k1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test one', why: 'keys', urgency: { level: 'whenever' } })).item.id;
   const k2 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test two', why: 'keys', urgency: { level: 'whenever' } })).item.id;
-  const key = (k, mods, extra) => Promise.all(['keyDown', 'keyUp'].map((type) => send('Input.dispatchKeyEvent', Object.assign({ type, key: k, modifiers: mods }, extra || {}))));
+  const key = async (k, mods, extra) => {
+    await settled();
+    return Promise.all(['keyDown', 'keyUp'].map((type) => send('Input.dispatchKeyEvent', Object.assign({ type, key: k, modifiers: mods }, extra || {}))));
+  };
   const enter = { code: 'Enter', windowsVirtualKeyCode: 13 };
   const stateOf = (id) => (run(['export']).items || []).find((i) => i.id === id).state;
   const boxFocused = () => js(`(() => { const a = document.activeElement; return !!a && a.classList.contains('reply') && !!a.closest('#card') && !a.readOnly; })()`);
@@ -978,7 +1049,11 @@ try {
       await waitFor('card ' + id, async () => (await card()) === id);
     };
     const press = (a) => waitFor('button ' + a, async () => click(`#card [data-action=${a}]`));
-    const becomes = (id, st) => waitFor(id + ' ' + st, async () => stateOf(id) === st, 6000);
+    const becomes = async (id, st) => {
+      const got = await waitFor(id + ' ' + st, async () => stateOf(id) === st, 6000);
+      if (got) await settled();
+      return got;
+    };
     const blur = () => js('document.activeElement && document.activeElement.blur()');
     // Nothing sent and nothing changed for a while.
     const still = async (n0) => {
@@ -1075,9 +1150,7 @@ try {
     await typeInto('#add-title', 'Undo: added here');
     await js(`document.getElementById('add').requestSubmit()`);
     await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
-    // The store has it before the page has its answer: ⌘Z waits for the page to settle.
-    const addedId = ((run(['export']).items || []).find((x) => x.title === 'Undo: added here') || {}).id;
-    await waitFor('flash "Added ' + addedId + '"', async () => (await flash()) === 'Added ' + addedId, 10000);
+    await settled();
     n0 = sent().length;
     await Z();
     await sawFlash('Add can\'t be undone');
@@ -1209,8 +1282,6 @@ try {
     await unOpen(x1);
     await press('done');
     await becomes(x1, 'done');
-    // Saved before the page has its answer: a press while the Done is on its way is not a drag.
-    await waitFor('flash "Done on ' + x1 + '"', async () => (await flash()) === 'Done on ' + x1, 10000);
     const x1Done = evs(x1, 'done')[0];
     const y1Rank = unRank(y1);
     const rowAt = (id) => js(`(() => {
@@ -1228,6 +1299,7 @@ try {
     for (let i = 1; i <= 6; i++) await dMouse('mouseMoved', dFrom.x, Math.round(dFrom.y + ((dTo.top + 2 - dFrom.y) * i) / 6));
     await dMouse('mouseReleased', dFrom.x, dTo.top + 2);
     await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
+    await settled();
     n0 = sent().length;
     await blur();
     await Z();
@@ -1341,6 +1413,7 @@ try {
     await typeInto(dwBox, 'Go with the second one');
     await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
     await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.itemId === dw1 && m.text === 'Go with the second one'));
+    await settled();
     await click('#card .card-composer [data-action=decide]');
     await waitFor(dw1 + ' decided', async () => stateOf(dw1) === 'decided');
     // In Waiting: the decided question's card.
@@ -3814,12 +3887,19 @@ try {
       // 1. A rank change: the same card, nothing in the box moved.
       const koA = await koOpen('Keep me open');
       const pics0 = (await koTray()).map((t) => t.name);
-      const queueIds = (run(['export']).items || []).filter((x) => (x.state === 'open' || x.state === 'doing') && x.ranked).sort((a, b) => a.rank - b.rank).map((x) => x.id);
+      // The open queue in its order (an exported item has no `ranked` field: filtering on it left
+      // only koA, already first in its level, so nothing moved).
+      const queueIds = (run(['export']).items || []).filter((x) => x.state === 'open' || x.state === 'doing').sort((a, b) => a.rank - b.rank).map((x) => x.id);
+      // Where koA is, in the store and on the page, before the hub moves it.
+      const koIdx = () => js(`[...document.querySelectorAll('#upnext .row')].findIndex((r) => r.querySelector('.row-id').innerText === ${JSON.stringify(koA)})`);
+      const koRank0 = idOf(koA).rank;
+      const koIdx0 = await koIdx();
       run(['queue', 'rank'], JSON.stringify({ ids: queueIds.filter((x) => x !== koA).concat([koA]) }));
-      await waitFor('the rank change', async () => idOf(koA).rank === queueIds.length && js(`(() => { const r = [...document.querySelectorAll('#upnext .row')].pop(); return !!r && r.querySelector('.row-id').innerText === ${JSON.stringify(koA)}; })()`), 6000);
+      // The move must reach the page, or the case proves nothing: it is part of the check.
+      const koMoved = await waitFor('the rank change', async () => idOf(koA).rank !== koRank0 && (await koIdx()) >= 0 && (await koIdx()) !== koIdx0, 6000);
       await sleep(300);
       let st = await koState();
-      ok('KO a rank change from the hub leaves the card open: the draft, the picture, the focus and the caret unchanged', st.card === koA && st.sameBox && st.focused && st.blur === 0 && st.value === 'half of a sentence' && st.caret.join() === '7,7' && JSON.stringify((await koTray()).map((t) => t.name)) === JSON.stringify(pics0) && st.actions.includes('done'), st);
+      ok('KO a rank change from the hub leaves the card open: the draft, the picture, the focus and the caret unchanged', koMoved && st.card === koA && st.sameBox && st.focused && st.blur === 0 && st.value === 'half of a sentence' && st.caret.join() === '7,7' && JSON.stringify((await koTray()).map((t) => t.name)) === JSON.stringify(pics0) && st.actions.includes('done'), st);
 
       // 2. The agent sends it to wait while an input method is composing at the caret.
       await send('Input.imeSetComposition', { text: 'か', selectionStart: 1, selectionEnd: 1 });
@@ -4238,6 +4318,7 @@ try {
     await waitFor('the last row first of Whenever', async () => (await pdFirstIn('whenever')) === last);
     // The page draws the move before the hub has saved it.
     await waitFor('the move saved', async () => pdRanks(last).length === 1, 10000);
+    await settled();
     ok('PD held near the top edge, the list scrolls, and a row from the bottom of a long list reaches the top, where the gap was', syBottom > 500 && scrolled && syTop < syBottom - 500 && gapOk(g5) && g5.before === '#whenever' && (await landedAt(last, g5)) && (await pdFirstIn('whenever')) === last && pdRanks(last).length === 1 && pdRanks(last)[0].payload.position === wRank && pdItem(last).urgency.level === 'whenever', { syBottom, syTop, scrolled, g5, ev: pdRanks(last)[0], wRank, n: pdRanks(last).length, level: pdItem(last).urgency.level, first: await pdFirstIn('whenever'), landed: await landedAt(last, g5), order: (await order()).slice(0, 8) });
 
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });
@@ -4448,11 +4529,11 @@ try {
   ok('A 503: no retry after the refusal', requests.filter((r) => r.path === '/events' && r.body && r.body.payload && r.body.payload.text === refusedText).length === 1, null);
 
 
-  const failed = results.filter((r) => r[0] === 'FAIL').length;
-  console.log((failed ? 'FAILED ' + failed + ' of ' : 'ALL PASSED ') + results.length);
-  code = failed ? 1 : 0;
+  code = summary() ? 1 : 0;
 } catch (e) {
   console.error('browser-check: ' + (e && e.stack ? e.stack : e));
+  ok('the run did not break', false, null);
+  summary();
   code = 1;
 } finally {
   clearTimeout(deadline);
