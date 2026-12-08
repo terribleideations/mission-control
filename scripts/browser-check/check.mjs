@@ -3345,10 +3345,12 @@ try {
     await click('#card [data-action=bring]');
     await waitFor(wCi + ' open', async () => run(['item', 'show', wCi]).item.state === 'open');
     const ciNow = run(['item', 'show', wCi]).item;
+    // Slice 7: at the top of its level (today), under any now items, counted at the same moment
+    // as the rank was read (the queue's top, for the failure's detail).
+    const ciQueue = (runRaw(['snapshot']).queue || []).map((q) => ({ id: q.id, rank: q.rank, level: q.urgencyLevel, state: q.state }));
+    const aboveToday = ciQueue.filter((q) => q.level === 'now').length;
     await waitFor(wCi + ' in Up next', async () => js(`[...document.querySelectorAll('#upnext .row-id')].some((x) => x.innerText === ${JSON.stringify(wCi)})`));
-    // Slice 7: at the top of its level (today), under any now items.
-    const aboveToday = (runRaw(['snapshot']).queue || []).filter((q) => q.urgencyLevel === 'now').length;
-    ok('WT Bring to queue puts it at the top of its level in Up next, as a bring event', ciNow.rank === aboveToday + 1 && !!findEvent((e) => e.itemId === wCi && e.type === 'bring') && (await js(`!document.querySelector('#waiting [data-waiting-row="${wCi}"]')`)), ciNow);
+    ok('WT Bring to queue puts it at the top of its level in Up next, as a bring event', ciNow.rank === aboveToday + 1 && !!findEvent((e) => e.itemId === wCi && e.type === 'bring') && (await js(`!document.querySelector('#waiting [data-waiting-row="${wCi}"]')`)), { ciNow, aboveToday, queueTop: ciQueue.slice(0, 4), queueTopNow: (runRaw(['snapshot']).queue || []).slice(0, 4).map((q) => ({ id: q.id, rank: q.rank, level: q.urgencyLevel, state: q.state })) });
     const ciCard = await card();
     ok('WT brought back, it keeps its card open', ciCard === wCi, ciCard && ciCard !== wCi ? { card: ciCard, item: run(['item', 'show', ciCard]).item, upnext: await js(`[...document.querySelectorAll('#upnext .row-id')].map((x) => x.innerText)`) } : ciCard);
     // Not mine.
@@ -4496,13 +4498,17 @@ try {
     await click('#card .card-title');
     await sleep(150);
     await js(`document.querySelector('#card .card-composer textarea').focus()`);
+    // Each keyboard step waits until the card has the new height (the page fits it in a frame).
+    const cardH = () => js(`Math.round(document.getElementById('card').getBoundingClientRect().height)`);
     const kbUp = async () => {
       await js(`(() => { Object.defineProperty(visualViewport, 'height', { configurable: true, get: () => 420 }); visualViewport.dispatchEvent(new Event('resize')); })()`);
       await sleep(250);
+      await waitFor('the card at the keyboard\'s height', async () => (await cardH()) === 420, 6000);
     };
     const kbDown = async () => {
       await js(`(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')); })()`);
       await sleep(250);
+      await waitFor('the card at the full height', async () => (await cardH()) === (await js('Math.round(visualViewport.height)')), 6000);
     };
     await kbUp();
     const kbInfo = () => js(`(() => {
@@ -4523,13 +4529,15 @@ try {
     ok('PT phone: the title and the details scroll together under the head row; the reply box stays', kb1.mainScrolls && kb2.title < kb1.title && kb2.headTop === kb1.headTop && kb2.mainTop === kb1.mainTop && onScreen(kb2), { kb1, kb2 });
     // Scrolled by the user before the keyboard comes up: it stays where they left it.
     await kbDown();
+    // Every change to the details' scroll from here, for the failure's detail.
+    await js(`(() => { const m = document.querySelector('#card > .card-main'); window.__ptScrolls = []; m.addEventListener('scroll', () => window.__ptScrolls.push([Math.round(performance.now()), Math.round(m.scrollTop), Math.round(m.clientHeight), Math.round(m.scrollHeight)])); return true; })()`);
     await js(`document.querySelector('#card > .card-main').scrollTop = 40`);
     await sleep(100);
     // As far as 40 px goes on the full screen (the details may scroll less there).
     const before40 = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
     await kbUp();
     const kb3 = await kbInfo();
-    ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3 });
+    ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3, scrolls: await js('window.__ptScrolls'), main: await js(`(() => { const m = document.querySelector('#card > .card-main'); return { connected: m.isConnected, same: !!m && m === document.querySelector('#card > .card-main'), cls: document.getElementById('card').className }; })()`) });
     await kbDown();
     await js('document.activeElement.blur()');
     await sleep(100);
