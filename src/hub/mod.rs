@@ -324,6 +324,15 @@ pub(crate) struct Hub {
     store: Mutex<Store>,
     /// The latest `/state` body, as JSON text. `/stream` sends it on every change.
     state: watch::Sender<Arc<str>>,
+    /// The order of `/state` bodies ([`Hub::next_seq`]): each body carries `seq`, taken just
+    /// before it is read (the poller, `GET /state`) or just after its write commits (a move's
+    /// answer), so a body with a higher `seq` never shows the store older than one with a lower.
+    /// It starts at the time in microseconds, so it keeps rising across restarts.
+    seq: std::sync::atomic::AtomicU64,
+    /// The highest `seq` a move's answer has carried. While it is above the last frame's, the
+    /// poller sends the view again with a newer seq, the same or not: a page that took the answer
+    /// may have dropped a frame read before it, and must not wait for the next change.
+    answered: std::sync::atomic::AtomicU64,
     /// Bumped by the poller whenever any connection commits: streams re-check their session.
     commits: watch::Sender<u64>,
     heartbeat: Duration,
@@ -533,6 +542,10 @@ pub async fn serve_locked(
                 empty_view_json(degraded.as_deref(), has_phone)
             }
         };
+    let seq0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_micros() as u64);
+    let initial = with_seq(&initial, seq0);
     let (tx, _) = watch::channel::<Arc<str>>(initial.into());
     let (commits, _) = watch::channel(0u64);
     let hub = Arc::new(Hub {
@@ -543,6 +556,8 @@ pub async fn serve_locked(
         clock: cfg.clock.clone(),
         store: Mutex::new(store),
         state: tx,
+        seq: std::sync::atomic::AtomicU64::new(seq0 + 1),
+        answered: std::sync::atomic::AtomicU64::new(0),
         heartbeat: cfg.heartbeat_interval,
         adapters: Mutex::new(adapter::Adapters::default()),
         wake: tokio::sync::Notify::new(),
@@ -721,6 +736,14 @@ pub(crate) fn view_json(
     Ok(serde_json::to_string(&v)?)
 }
 
+/// A `/state` body (a JSON object as text) with its `seq` first ([`Hub::next_seq`]).
+pub(crate) fn with_seq(body: &str, seq: u64) -> String {
+    match body.strip_prefix('{') {
+        Some("}") | None => format!("{{\"seq\":{seq}}}"),
+        Some(rest) => format!("{{\"seq\":{seq},{rest}"),
+    }
+}
+
 /// The warning for a store the hub cannot read or check.
 fn unreadable(e: &Error) -> String {
     format!(
@@ -794,6 +817,16 @@ async fn integrity_loop(hub: Arc<Hub>, every: Duration) {
 }
 
 impl Hub {
+    /// The highest `seq` a move's answer has carried.
+    pub(crate) fn answered(&self) -> u64 {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next `seq` for a `/state` body: higher than every one taken before.
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn degraded(&self) -> Option<String> {
         self.degraded.lock().ok().and_then(|d| d.clone())
     }
@@ -1007,6 +1040,8 @@ async fn state(State(hub): State<Arc<Hub>>) -> Response {
     let degraded = hub.degraded();
     let warned = degraded.clone();
     let has_phone = hub.phone.is_some();
+    // Taken before the read: anything committed after it has a higher seq.
+    let seq = hub.next_seq();
     let body = match hub
         .db(move |s, now| {
             let doc_summary = docs::summary(s.dir(), now);
@@ -1022,7 +1057,7 @@ async fn state(State(hub): State<Arc<Hub>>) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json")],
-        body,
+        with_seq(&body, seq),
     )
         .into_response()
 }
@@ -1267,6 +1302,10 @@ fn body_json(body: &[u8]) -> Result<Value> {
 
 /// `POST /events`: saves one user action and applies it in one transaction.
 /// 200 `{event, item}`; 409 `{refused, reason, item}` (nothing saved); 400 a rejected body.
+/// A move also answers 200 `{unchanged, item}` when the item is already there, and every
+/// move's answer (saved, unchanged or refused) carries `state`, the `/state` view as the
+/// transaction leaves it, so the page sets its order from the hub without waiting for the
+/// stream.
 async fn events(
     State(hub): State<Arc<Hub>>,
     Extension(caller): Extension<Caller>,
@@ -1281,6 +1320,9 @@ async fn events(
         return error_response(Error::rejected("only the hub makes pings", "type"));
     }
     let dir = hub.dir.clone();
+    let rank = input.event_type == EventType::Rank;
+    let degraded = hub.degraded();
+    let has_phone = hub.phone.is_some();
     // The session is checked again inside the transaction: a revoke that lands while the
     // body is still arriving wins. A refused action rolls back entirely.
     let r = hub
@@ -1290,16 +1332,42 @@ async fn events(
             }
             let a = actions::apply_event(tx, now, device, input, &dir)?;
             let commit = matches!(a, actions::Applied::Saved { .. });
-            Ok((Some(a), commit))
+            let view = if rank {
+                let docs = docs::summary(&dir, now);
+                let v = view_json(tx, now, degraded.as_deref(), has_phone, docs)?;
+                Some(serde_json::from_str::<Value>(&v)?)
+            } else {
+                None
+            };
+            Ok((Some((a, view)), commit))
         })
         .await;
-    match r {
-        Ok(Some(a @ actions::Applied::Saved { .. })) => {
-            hub.wake_delivery();
-            json_response(StatusCode::OK, &a.to_json())
+    // Taken once the write has committed: a frame read before this has a lower seq, and one
+    // read after it shows this move already.
+    let seq = hub.next_seq();
+    if rank {
+        hub.answered
+            .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+    let answer = |a: &actions::Applied, view: Option<Value>| {
+        let mut v = a.to_json();
+        if let Some(mut view) = view {
+            view["seq"] = json!(seq);
+            v["state"] = view;
         }
-        Ok(Some(a @ actions::Applied::Refused { .. })) => {
-            json_response(StatusCode::CONFLICT, &a.to_json())
+        v
+    };
+    match r {
+        Ok(Some((a @ actions::Applied::Saved { .. }, view))) => {
+            hub.wake_delivery();
+            json_response(StatusCode::OK, &answer(&a, view))
+        }
+        // A move to where the item already is: nothing saved, nothing for the agent.
+        Ok(Some((a @ actions::Applied::Unchanged { .. }, view))) => {
+            json_response(StatusCode::OK, &answer(&a, view))
+        }
+        Ok(Some((a @ actions::Applied::Refused { .. }, view))) => {
+            json_response(StatusCode::CONFLICT, &answer(&a, view))
         }
         Ok(None) => revoked(),
         Err(e) => error_response(e),

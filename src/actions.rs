@@ -88,26 +88,52 @@ pub fn read_event(v: Value) -> Result<EventInput> {
             ));
         }
     }
-    // A move names only where it goes, and the level when it changes it (a drop under another
-    // header, or the card's level menu, which names no position); the hub records where it
-    // came from and its neighbours.
+    // A move names its new neighbour, the item it goes directly above (`before`) or below
+    // (`after`), and the level when it changes it (a drop under another header); the card's
+    // level menu names only the level (the top of it). The hub records where it came from and
+    // its neighbours. A page from before moves by neighbour sends a number: it is told to reload.
     if event_type == EventType::Rank {
+        if payload.get("position").is_some() {
+            return Err(Error::rejected(
+                "This page is older than the app. Reload it.",
+                "payload.position",
+            ));
+        }
         let o = payload.as_object();
         let known = o.is_some_and(|o| {
-            o.keys().any(|k| k == "position" || k == "level")
-                && o.keys().all(|k| k == "position" || k == "level")
+            o.keys()
+                .all(|k| k == "before" || k == "after" || k == "level")
         });
-        let position_ok = payload
-            .get("position")
-            .is_none_or(|p| p.as_i64().is_some_and(|p| p >= 1));
+        let before = payload.get("before");
+        let after = payload.get("after");
+        let id_ok = |v: Option<&Value>| {
+            v.is_none_or(|v| {
+                v.as_str()
+                    .is_some_and(|s| validate::item_id("payload", s).is_ok())
+            })
+        };
         let level_ok = payload
             .get("level")
             .is_none_or(|l| l.as_str().and_then(UrgencyLevel::parse).is_some());
-        if !known || !position_ok || !level_ok {
+        let some = before.is_some() || after.is_some() || payload.get("level").is_some();
+        if !known || !id_ok(before) || !id_ok(after) || !level_ok || !some {
             return Err(Error::rejected(
-                "payload is {position?, level?}: the place to move to (1 or more) and the level \
-                 (now, today, whenever or eventually), at least one",
-                "payload.position",
+                "payload is {before | after, level?} or {level}: the item it goes directly above \
+                 or below, and the level (now, today, whenever or eventually)",
+                "payload",
+            ));
+        }
+        if before.is_some() && after.is_some() {
+            return Err(Error::rejected(
+                "payload names before or after, not both",
+                "payload",
+            ));
+        }
+        let neighbour = before.or(after).and_then(Value::as_str);
+        if neighbour.is_some() && neighbour == item_id.as_deref() {
+            return Err(Error::rejected(
+                "an item cannot move next to itself",
+                "payload",
             ));
         }
     }
@@ -185,12 +211,16 @@ pub enum Applied {
         item: Option<Item>,
         changed: bool,
     },
+    /// A move to where the item already is: nothing saved and nothing sent to the agent.
+    /// Answered 200, unlike a refusal; `item` is the item as it is stored.
+    Unchanged { item: Item },
 }
 
 impl Applied {
     pub fn to_json(&self) -> Value {
         match self {
             Applied::Saved { event, item, .. } => json!({ "event": event, "item": item }),
+            Applied::Unchanged { item } => json!({ "unchanged": true, "item": item }),
             Applied::Refused {
                 reason,
                 item,
@@ -245,11 +275,12 @@ pub fn apply_event(
         let same = prev.event_type == event.event_type
             // An add's itemId is the item it created; the incoming add never has one.
             && (event.event_type == EventType::Add || prev.item_id == event.item_id)
-            // A move's saved payload adds where it came from: the position and the level are
+            // A move's saved payload adds where it came from: the neighbour and the level are
             // what was asked.
             && if event.event_type == EventType::Rank {
-                prev.payload.get("position") == event.payload.get("position")
-                    && prev.payload.get("level") == event.payload.get("level")
+                ["before", "after", "level"]
+                    .iter()
+                    .all(|k| prev.payload.get(k) == event.payload.get(k))
             } else {
                 prev.payload == event.payload
             };
@@ -383,13 +414,30 @@ pub fn apply_event(
             if input.seen_version != Some(it.content_rev) {
                 return Ok(changed_since_seen(it, EventType::Rank));
             }
-            let position = event.payload.get("position").and_then(Value::as_i64);
             let level = event
                 .payload
                 .get("level")
                 .and_then(Value::as_str)
                 .and_then(UrgencyLevel::parse);
-            event.payload = move_in_queue(conn, now, &it, position, level)?;
+            let neighbour = match (
+                event.payload.get("before").and_then(Value::as_str),
+                event.payload.get("after").and_then(Value::as_str),
+            ) {
+                (Some(b), _) => Some(Neighbour::Before(b)),
+                (None, Some(a)) => Some(Neighbour::After(a)),
+                (None, None) => None,
+            };
+            event.payload = match move_in_queue(conn, now, &it, neighbour, level)? {
+                Moved::To(p) => p,
+                Moved::Refused(reason) => {
+                    return Ok(Applied::Refused {
+                        reason,
+                        item: Some(it),
+                        changed: true,
+                    });
+                }
+                Moved::Unchanged => return Ok(Applied::Unchanged { item: it }),
+            };
             event.insert(conn)?;
             it
         }
@@ -626,36 +674,95 @@ fn reopen(conn: &Connection, now: Timestamp, it: &mut Item, event_id: &str) -> R
     Ok(())
 }
 
-/// The user's move: `it` to `position` (1-based in the whole queue order: the stored ranks),
-/// and to `level` when given and different (slice 7). A new level is the user's: marked set
-/// by the user, the agent's reason cleared, and the item goes to `position` kept inside that
-/// level, or to its top with no position (the card's menu). Without a new level the item
-/// stays in its own level, the position kept inside it. Returns the payload the event records:
-/// `{position?, level?, levelFrom?, from, to, above, below}`, where above and below are the
-/// open or doing items directly above and below it afterwards (null at either end). No alert:
-/// the user's own move interrupts nobody, `now` included.
+/// Where a move puts its item: directly above (`before`) or directly below (`after`) the
+/// named item.
+#[derive(Debug, Clone, Copy)]
+enum Neighbour<'a> {
+    Before(&'a str),
+    After(&'a str),
+}
+
+impl Neighbour<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Neighbour::Before(id) | Neighbour::After(id) => id,
+        }
+    }
+}
+
+/// A level as the page names it: "Today".
+fn level_name(l: UrgencyLevel) -> &'static str {
+    match l {
+        UrgencyLevel::Now => "Now",
+        UrgencyLevel::Today => "Today",
+        UrgencyLevel::Whenever => "Whenever",
+        UrgencyLevel::Eventually => "Eventually",
+    }
+}
+
+/// What [`move_in_queue`] made of a move.
+enum Moved {
+    /// Saved; the payload the event records.
+    To(Value),
+    /// The neighbour is no longer where the user saw it: nothing saved.
+    Refused(String),
+    /// The item is already there: nothing saved.
+    Unchanged,
+}
+
+/// The user's move: `it` directly above or below `neighbour`, and to `level` when given and
+/// different (slice 7). A new level is the user's: marked set by the user, the agent's reason
+/// cleared. With no neighbour (the card's level menu) the item goes to the top of its level.
+///
+/// The neighbour is judged as it stands now (a due deferral counts as open): it must be open
+/// or doing, and in the level the item ends in (its own, or the given one); otherwise the move
+/// is refused, naming it. The item never takes the neighbour's level. A move to where the item
+/// already is, among the open and doing items, is [`Moved::Unchanged`].
+///
+/// Returns the payload the event records: `{before?|after?, level?, levelFrom?, from, to,
+/// above, below}`, where before/after and level are as asked, from and to the stored ranks,
+/// and above and below the open or doing items directly above and below it afterwards (null at
+/// either end). No alert: the user's own move interrupts nobody, `now` included.
 fn move_in_queue(
     conn: &Connection,
     now: Timestamp,
     it: &Item,
-    position: Option<i64>,
+    neighbour: Option<Neighbour>,
     level: Option<UrgencyLevel>,
-) -> Result<Value> {
-    let len = store::queue(conn)?.len() as i64;
-    if let Some(p) = position
-        && p > len
-    {
-        return Err(Error::rejected(
-            format!("position must be 1 to {len}"),
-            "payload.position",
-        ));
+) -> Result<Moved> {
+    let target = level.unwrap_or(it.urgency.level);
+    let new_level = (target != it.urgency.level).then_some(target);
+    let shown: Vec<Item> = store::queue(conn)?
+        .into_iter()
+        .filter(|q| matches!(q.state_at(now), State::Open | State::Doing))
+        .collect();
+    if let Some(n) = neighbour {
+        let Some(other) = shown.iter().find(|q| q.id == n.id()) else {
+            return Ok(Moved::Refused(format!(
+                "{} is no longer in the queue",
+                n.id()
+            )));
+        };
+        if other.urgency.level != target {
+            return Ok(Moved::Refused(format!(
+                "{} is no longer in {}",
+                n.id(),
+                level_name(target)
+            )));
+        }
     }
-    let new_level = level.filter(|l| *l != it.urgency.level);
-    if new_level.is_none() && position.is_none() {
-        return Err(Error::rejected(
-            format!("{} is already {}", it.id, it.urgency.level),
-            "payload.level",
-        ));
+    if new_level.is_none() {
+        let at = shown.iter().position(|q| q.id == it.id);
+        let id_at = |i: Option<usize>| i.and_then(|i| shown.get(i)).map(|q| q.id.as_str());
+        let there = match neighbour {
+            Some(Neighbour::Before(b)) => id_at(at.map(|i| i + 1)) == Some(b),
+            Some(Neighbour::After(a)) => id_at(at.and_then(|i| i.checked_sub(1))) == Some(a),
+            // The card's menu with the level it already has.
+            None => true,
+        };
+        if there {
+            return Ok(Moved::Unchanged);
+        }
     }
     if let Some(l) = new_level {
         let mut moved = it.clone();
@@ -668,28 +775,11 @@ fn move_in_queue(
         moved.updated_at = now;
         validate::check_item(&moved)?;
         moved.save(conn)?;
-    } else {
-        // Kept inside its own level: a place that comes to where it is already is no move.
-        let items = store::queue(conn)?;
-        let lv = it.urgency.level.order();
-        let others: Vec<&Item> = items.iter().filter(|x| x.id != it.id).collect();
-        let top = others
-            .iter()
-            .take_while(|x| x.urgency.level.order() < lv)
-            .count() as i64;
-        let bottom = others
-            .iter()
-            .take_while(|x| x.urgency.level.order() <= lv)
-            .count() as i64;
-        let to = (position.unwrap_or(1) - 1).clamp(top, bottom) + 1;
-        if to == it.rank {
-            return Err(Error::rejected(
-                format!("{} is already at {to}", it.id),
-                "payload.position",
-            ));
-        }
     }
-    let to = ops::place(conn, now, &it.id, position)?;
+    let to = match neighbour {
+        Some(n) => ops::place_next_to(conn, now, &it.id, n.id(), matches!(n, Neighbour::After(_)))?,
+        None => ops::place(conn, now, &it.id, None)?,
+    };
     let shown: Vec<String> = store::queue(conn)?
         .into_iter()
         .filter(|q| matches!(q.state_at(now), State::Open | State::Doing))
@@ -704,8 +794,10 @@ fn move_in_queue(
         "above": above,
         "below": below,
     });
-    if let Some(p) = position {
-        out["position"] = json!(p);
+    match neighbour {
+        Some(Neighbour::Before(b)) => out["before"] = json!(b),
+        Some(Neighbour::After(a)) => out["after"] = json!(a),
+        None => {}
     }
     if let Some(l) = level {
         out["level"] = json!(l);
@@ -713,7 +805,7 @@ fn move_in_queue(
     if new_level.is_some() {
         out["levelFrom"] = json!(it.urgency.level);
     }
-    Ok(out)
+    Ok(Moved::To(out))
 }
 
 /// The user's message in the thread the event belongs to, linked to the event.

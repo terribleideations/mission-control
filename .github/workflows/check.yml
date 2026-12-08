@@ -1,0 +1,90 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+jobs:
+  hub:
+    name: hub (fmt, clippy, test)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (the version in .mise.toml)
+        run: |
+          v=$(sed -n 's/^rust = "\(.*\)"/\1/p' .mise.toml)
+          rustup toolchain install "$v" --profile minimal --component rustfmt,clippy
+          rustup default "$v"
+          rustc --version
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test
+
+  browser:
+    name: browser check
+    # macOS, as locally: on Ubuntu two cases differ (Linux fonts lay the page out differently).
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (the version in .mise.toml)
+        run: |
+          v=$(sed -n 's/^rust = "\(.*\)"/\1/p' .mise.toml)
+          rustup toolchain install "$v" --profile minimal
+          rustup default "$v"
+          rustc --version
+      - name: Tools (Node 22 or later, Chrome, sqlite3)
+        run: |
+          node --version
+          node -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)'
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
+          sqlite3 -version
+      - name: build
+        run: cargo build
+      - name: browser check
+        run: node scripts/browser-check/check.mjs
+
+  window:
+    name: mac window (fmt, clippy, build, check)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (the version in .mise.toml)
+        run: |
+          v=$(sed -n 's/^rust = "\(.*\)"/\1/p' .mise.toml)
+          rustup toolchain install "$v" --profile minimal --component rustfmt,clippy
+          rustup default "$v"
+          rustc --version
+      - name: fmt
+        run: cargo fmt --manifest-path mac/Cargo.toml --check
+      - name: clippy
+        run: cargo clippy --manifest-path mac/Cargo.toml --all-targets -- -D warnings
+      - name: build
+        run: |
+          cargo build
+          cargo build --manifest-path mac/Cargo.toml
+      - name: mac/check.sh
+        run: sh mac/check.sh

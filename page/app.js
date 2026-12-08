@@ -179,6 +179,7 @@
     focus: null, // {id, reason}: a card shown outside the queue (deferred, or refused)
     laterFor: null, // the item whose Later choices are open
     busy: false, // an action is on its way to the hub
+    stateSeq: 0, // the seq of the /state body shown: an older one (a move's answer after a newer frame) is dropped
     flash: null, // the last action's line, e.g. "Done on D-3 · delivered"; eventId tracks its state
     conn: 'connecting', // connecting | live | reconnecting | unpaired | forbidden
     forbidden: null, // why the hub refused this device (403), while conn is 'forbidden'
@@ -202,7 +203,7 @@
     inflight: null, // {id, opening, closed}: a state action on the card on screen, on its way
     adopt: null, // the screen key the stream moved to because that action closed its item
     saidShown: null, // the flash last scrolled into view on the card screen
-    moving: null, // {id, position, level}: the user's move on its way to the hub, shown already
+    moving: null, // {id, before | after, level}: the user's move on its way to the hub, shown already
     openAsked: null, // Mac window: an item to open (a notification click) before the first state
     // Narrow layout only (see "narrow"):
     mobile: 'list', // list | card: which of the two screens is on show
@@ -509,40 +510,13 @@
         else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
       }
       if (event === 'state' && data.length) {
-        const before = visible();
         // The first state of this connection (after connecting, or reconnecting).
         const fresh = app.conn !== 'live';
-        app.state = JSON.parse(data.join('\n'));
-        if (app.moving) applyMove(app.state, app.moving.id, app.moving.position, app.moving.level);
         live.backoff = 1000;
-        app.conn = 'live';
-        if (fresh) pageVersion.check();
-        // The open card moves on only for this page's own action (Done, Later, Not mine, Decide):
-        // then the next one opens, by the same rule as always. A change from anywhere else
-        // (the agent's wait, promote, close, withdraw, decide or rank; another device) leaves it
-        // open in its new state, pinned as a card opened from Waiting or Later is: the thread,
-        // the draft, the pictures, the focus and the caret stay (the reply box is the same
-        // element, never redrawn for the same item).
-        const f = app.inflight;
-        const mine = (id) => !!f && f.id === id && f.opening === app.opening;
-        // A card pinned on screen (opened from an alert, Later or Recently closed) that this
-        // page's own action has just closed: unpinned, and on to the next as for any card.
-        const pinned = app.focus && findItem(app.focus.id);
-        if (pinned && mine(pinned.id) && !f.closed && CLOSED.includes(pinned.state)) {
-          app.focus = null;
-          app.selectedId = nextAfter(pinned.id, before);
-          app.adopt = screenKey();
-        } else if (app.selectedId && !app.focus && !visible().some((x) => x.id === app.selectedId)) {
-          const left = app.selectedId;
-          const shown = paneShown() && app.screen === 'next' && byId('card').dataset.item === left;
-          app.selectedId = nextAfter(app.selectedId, before);
-          // This page's own action on that card, saved: still the same opening.
-          if (mine(left)) app.adopt = screenKey();
-          // Not this page's doing, and the card is on screen: it stays, pinned.
-          else if (shown && findItem(left)) app.focus = { id: left, reason: null };
-        }
-        alerts.update();
-        render();
+        takeState(JSON.parse(data.join('\n')), () => {
+          app.conn = 'live';
+          if (fresh) pageVersion.check();
+        });
         if (app.openAsked) {
           const id = app.openAsked;
           app.openAsked = null;
@@ -560,6 +534,48 @@
       }
     },
   };
+
+  // A new /state from the hub: from the stream, or with the answer to a move. The page never
+  // goes back in time: a body with a lower `seq` than the one shown (a move's answer that
+  // arrives after a newer frame) is dropped. The user's move still on its way is laid over it.
+  // `then` runs either way (the stream marks itself live there).
+  function takeState(next, then) {
+    if (next.seq && app.stateSeq && next.seq < app.stateSeq) {
+      if (then) then();
+      return;
+    }
+    if (next.seq) app.stateSeq = next.seq;
+    const before = visible();
+    app.state = next;
+    if (app.moving) applyMove(app.state, app.moving);
+    if (then) then();
+    // The open card moves on only for this page's own action (Done, Later, Not mine, Decide):
+    // then the next one opens, by the same rule as always. A change from anywhere else
+    // (the agent's wait, promote, close, withdraw, decide or rank; another device) leaves it
+    // open in its new state, pinned as a card opened from Waiting or Later is: the thread,
+    // the draft, the pictures, the focus and the caret stay (the reply box is the same
+    // element, never redrawn for the same item).
+    const f = app.inflight;
+    const mine = (id) => !!f && f.id === id && f.opening === app.opening;
+    // A card pinned on screen (opened from an alert, Later or Recently closed) that this
+    // page's own action has just closed: unpinned, and on to the next as for any card.
+    const pinned = app.focus && findItem(app.focus.id);
+    if (pinned && mine(pinned.id) && !f.closed && CLOSED.includes(pinned.state)) {
+      app.focus = null;
+      app.selectedId = nextAfter(pinned.id, before);
+      app.adopt = screenKey();
+    } else if (app.selectedId && !app.focus && !visible().some((x) => x.id === app.selectedId)) {
+      const left = app.selectedId;
+      const shown = paneShown() && app.screen === 'next' && byId('card').dataset.item === left;
+      app.selectedId = nextAfter(app.selectedId, before);
+      // This page's own action on that card, saved: still the same opening.
+      if (mine(left)) app.adopt = screenKey();
+      // Not this page's doing, and the card is on screen: it stays, pinned.
+      else if (shown && findItem(left)) app.focus = { id: left, reason: null };
+    }
+    alerts.update();
+    render();
+  }
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -2231,8 +2247,19 @@
       reopen: 'Reopen can\'t be undone',
       bring: 'Bring to queue can\'t be undone',
     },
+    // Where the item was: its state, level and Later time, and for an item in the queue the
+    // rows directly above and below it in its group, the neighbours ⌘Z puts it back between.
     snapshot(x) {
-      return { state: x.state, rank: x.rank, level: x.urgency ? x.urgency.level : null, until: x.deferUntil || null };
+      const level = x.urgency ? x.urgency.level : null;
+      const group = app.state && canMove(x) && level ? groupRows(app.state, level) : [];
+      const at = group.findIndex((y) => y.id === x.id);
+      return {
+        state: x.state,
+        level: level,
+        until: x.deferUntil || null,
+        above: at > 0 ? group[at - 1].id : null,
+        below: at >= 0 && at + 1 < group.length ? group[at + 1].id : null,
+      };
     },
     record(type, body, event, was) {
       undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
@@ -2305,15 +2332,17 @@
         if (!s.ok) return { undone: true, note: lead + ', but it is in Up next, not back in Doing', tone: 'warn' };
         return { undone: true, note: lead, tone: 'ok' };
       }
-      if (['done', 'drop', 'decide'].includes(e.type) && was.rank) {
-        const now = findItem(id);
-        if (now && (now.rank !== was.rank || (was.level && now.urgency.level !== was.level))) {
-          const ok = await moveTo(now, was.rank, was.level, { undoing: true });
-          const after = findItem(id);
-          if (!ok && after && after.rank !== was.rank) {
-            const where = 'at the top of ' + LEVEL_NAME[after.urgency.level] + ', not back in its place';
-            return { undone: true, note: (decided ? lead + ' ' + where + tail : lead + ', but it is ' + where), tone: 'warn' };
-          }
+      // Back between its old neighbours: directly above the one below it, else directly below
+      // the one above. Both refused (gone, or in another level now): it stays at the top of its
+      // level, where the reopen put it.
+      if (['done', 'drop', 'decide'].includes(e.type) && (was.below || was.above)) {
+        const back = (to) => moveTo(findItem(id), Object.assign(to, { level: was.level }), { undoing: true });
+        let ok = was.below ? await back({ before: was.below }) : false;
+        if (!ok && was.above) ok = await back({ after: was.above });
+        const after = findItem(id);
+        if (!ok && after) {
+          const where = 'at the top of ' + LEVEL_NAME[after.urgency.level] + ', not back in its place';
+          return { undone: true, note: decided ? lead + ' ' + where + tail : lead + ', but it is ' + where, tone: 'warn' };
         }
       }
       return { undone: true, note: lead + tail, tone: 'ok' };
@@ -2368,7 +2397,7 @@
       type === 'add'
         ? 'Add'
         : type === 'rank'
-          ? 'Moved ' + body.itemId + ' to ' + (body.payload.level ? LEVEL_NAME[body.payload.level] : body.payload.position)
+          ? 'Moved ' + body.itemId
           : ACTION_LABEL[type] + ' on ' + (body.itemId || 'general');
     app.busy = true;
     app.laterFor = null;
@@ -2421,13 +2450,26 @@
         threads.load(opts.draft);
       }
       // A message never changes the item, and the card it was sent from stays open. (A move
-      // is placed here; the other actions below, once judged where the user is.)
-      if (type === 'rank') placeItem(item);
+      // takes the hub's order from its answer, in moveTo; the other actions are placed below,
+      // once judged where the user is.)
+      // A move to where the item already is: nothing saved, and nothing to say.
+      if (res.body.unchanged) {
+        if (app.flash && app.flash.text === label + ' · unknown, retrying') app.flash = null;
+        render();
+        return true;
+      }
       // The user's own new item is not news to them, nor an alert: an item the user brought
       // back (Bring to queue, Reopen) never banners for their own move.
       if (item && app.known) app.known.add(item.id);
       if (item && item.alertedAt) store('alerted:' + item.id, item.alertedAt);
-      const name = type === 'add' ? 'Added ' + (item ? item.id : '') : label;
+      // "Moved D-12 to Today" for a new level, else "Moved D-12 to 3": the place the hub gave it.
+      const moved = type === 'rank' && res.body.event ? res.body.event.payload || {} : null;
+      const name =
+        type === 'add'
+          ? 'Added ' + (item ? item.id : '')
+          : moved
+            ? label + ' to ' + (moved.levelFrom ? LEVEL_NAME[moved.level] : moved.to)
+            : label;
       app.flash = { text: name, tone: 'ok', eventId: body.id };
       // A message or a move leaves the card on screen as it is.
       const stays = type === 'message' || type === 'rank';
@@ -2456,7 +2498,9 @@
         const notice = res.body.changed && res.body.item.kind === 'question';
         if (here) app.focus = { id: res.body.item.id, reason: notice ? null : res.body.reason };
       }
-      app.flash = { text: 'Not saved: ' + (res.body.reason || 'the item changed'), tone: 'error' };
+      // A move whose neighbour is gone, or in another level now: the hub's reason.
+      const gone = type === 'rank' && / is no longer in /.test(res.body.reason || '');
+      app.flash = gone ? { text: 'Not moved: ' + res.body.reason + '.', tone: 'error' } : { text: 'Not saved: ' + (res.body.reason || 'the item changed'), tone: 'error' };
     } else {
       app.flash = { text: 'Not saved: ' + (res.body.error || 'HTTP ' + res.status), tone: 'error' };
     }
@@ -2543,79 +2587,93 @@
   // ---------------------------------------------------------------------------------------
   // the user's own order: drag in Up next, or Alt+↑ / Alt+↓ on the open card
 
-  // `position` is the rank to move to, counted as the hub counts: the items not closed,
-  // deferred ones included (they keep their numbers). The hub keeps it inside the item's level
-  // (its new level, when `level` changes it): above the level, the top of it; below, the bottom.
+  // A move names the item's new neighbour, as the user sees it: `before` (the row it goes
+  // directly above) or `after` (directly below), and `level` when it changes the item's level;
+  // the level menu names the level alone (the top of it). The hub judges the neighbour as it
+  // stands when the move arrives, so the page's own numbers never decide the place.
   function canMove(it) {
     return !!it && (it.state === 'open' || it.state === 'doing');
   }
 
-  // The queue (deferred items included) in order, and where `it` lands at `position` (none:
-  // the top of its level) at `level`, as the hub places it.
-  function landing(s, it, position, level) {
-    const others = s.queue
-      .concat(s.deferred)
-      .filter((x) => x.id !== it.id)
-      .sort(queueOrder);
-    const lv = levelOrder(level);
-    const top = others.filter((x) => levelOrder(x.urgency.level) < lv).length;
-    const bottom = others.filter((x) => levelOrder(x.urgency.level) <= lv).length;
-    const at = Math.min(Math.max(position == null ? top : position - 1, top), bottom);
-    return { others: others, at: at };
+  // The rows of `level` the hub counts as neighbours (open or doing), in queue order.
+  function groupRows(s, level) {
+    return s.queue.filter((x) => canMove(x) && x.urgency.level === level).sort(queueOrder);
   }
 
-  // Moves `it` to `position` (and `level`, for a drop under another header or the level menu)
-  // at once, as the hub will (ranks stay 1..n), then sends the move. The card on screen stays
-  // the one it was. Not saved: the old order and level come back.
-  async function moveTo(it, position, level, opts) {
+  // The move as the hub makes it: `m.id` takes `m.level` (set by the user) when given, then
+  // goes directly above `m.before`, directly below `m.after`, or with neither to the top of
+  // its level; the rest keep their order, ranks 1..n. A neighbour that is not in that level
+  // any more changes nothing here: the hub refuses the move.
+  function applyMove(s, m) {
+    const all = s.queue.concat(s.deferred);
+    const it = all.find((x) => x.id === m.id);
+    if (!it) return;
+    const level = m.level || it.urgency.level;
+    const next = m.before || m.after;
+    const other = next && groupRows(s, level).find((x) => x.id === next);
+    if (next && !other) return;
+    if (level !== it.urgency.level) it.urgency = { level: level, setBy: 'user' };
+    const others = all.filter((x) => x.id !== it.id).sort(queueOrder);
+    let at;
+    if (other) {
+      at = others.indexOf(other) + (m.after ? 1 : 0);
+    } else {
+      const lv = levelOrder(level);
+      at = others.filter((x) => levelOrder(x.urgency.level) < lv).length;
+    }
+    others.splice(at, 0, it);
+    others.forEach((x, i) => (x.rank = i + 1));
+    s.queue.sort(queueOrder);
+  }
+
+  // Moves `it` at once, as the hub will, then sends the move: `to` is {before | after,
+  // level?} or {level}. The card on screen stays the one it was. The answer, saved, unchanged
+  // or refused, brings the hub's order (`state`), taken as a stream frame is. Not saved: the
+  // move is dropped and the order is the hub's.
+  async function moveTo(it, to, opts) {
     const s = app.state;
     // The state may have been replaced since the row was drawn: move the item as it is now.
     it = it && findItem(it.id);
     if (!s || app.busy || !canMove(it)) return false;
-    const to = level && level !== it.urgency.level ? level : null;
-    const all = s.queue.concat(s.deferred);
-    if (position != null && (position < 1 || position > all.length)) return false;
-    if (!to && (position == null || landing(s, it, position, it.urgency.level).at + 1 === it.rank)) return false;
-    const was = new Map(all.map((x) => [x.id, x.rank]));
-    const urgency = it.urgency;
+    const m = { id: it.id };
+    if (to.before) m.before = to.before;
+    else if (to.after) m.after = to.after;
+    if (to.level && to.level !== it.urgency.level) m.level = to.level;
+    if (!m.before && !m.after && !m.level) return false;
     const cur = current();
     if (cur && !app.focus) app.selectedId = cur.id;
-    applyMove(s, it.id, position, to);
     // A state pushed while the move is on its way (saved before it) would show the old order:
     // the move is laid over each one until the hub answers.
-    app.moving = { id: it.id, position: position, level: to };
+    app.moving = m;
+    applyMove(s, m);
     const payload = {};
-    if (position != null) payload.position = position;
-    if (to) payload.level = to;
-    const ok = await act('rank', it, payload, opts);
+    for (const k of ['before', 'after', 'level']) if (m[k]) payload[k] = m[k];
+    const result = {};
+    const ok = await act('rank', it, payload, Object.assign({ result: result }, opts));
     app.moving = null;
-    if (!ok) {
-      const now = app.state;
-      for (const x of now.queue.concat(now.deferred)) {
-        if (was.has(x.id)) x.rank = was.get(x.id);
-        if (x.id === it.id) x.urgency = urgency;
-      }
-      now.queue.sort(queueOrder);
-      render();
-    }
+    const fresh = result.body && result.body.state;
+    if (fresh) takeState(fresh);
+    else if (!ok) await reloadState();
     return ok;
   }
 
-  // The move as the hub makes it: `id` takes `level` (set by the user) when given, and the
-  // place `position` kept inside its level; the rest keep their order, ranks 1..n.
-  function applyMove(s, id, position, level) {
-    const it = s.queue.concat(s.deferred).find((x) => x.id === id);
-    if (!it) return;
-    if (level && level !== it.urgency.level) it.urgency = { level: level, setBy: 'user' };
-    const l = landing(s, it, position, it.urgency.level);
-    l.others.splice(l.at, 0, it);
-    l.others.forEach((x, i) => (x.rank = i + 1));
-    s.queue.sort(queueOrder);
+
+  // The hub's /state now, through the same path as the stream's: a move whose answer has no
+  // state (not a 200 or 409 from the hub: a rejected body, or no answer).
+  async function reloadState() {
+    try {
+      const r = await api.get('/state');
+      if (r.status === 200 && r.body) takeState(r.body);
+    } catch (e) {
+      // The stream brings the next one.
+    }
   }
 
-  // One place up (step -1) or down (step 1) among the rows the user sees, as a function to
-  // run, or null where there is none. Past a header the item takes the next group's level:
-  // up, it becomes the last of the group above; down, the first of the group below.
+  // The row `it` would go next to, one place up (step -1) or down (step 1) among the rows the
+  // user sees, as a function to run, or null where there is none. Inside its group, up is
+  // directly above the row above and down directly below the row below. Past a header the
+  // item takes that group's level: up, below the last row of the group above; down, above
+  // the first row of the group below.
   function stepMove(it, step) {
     if (!canMove(it) || app.focus) return null;
     const rows = visible().filter(canMove);
@@ -2623,10 +2681,8 @@
     const other = at < 0 ? null : rows[at + step];
     if (!other) return null;
     const level = other.urgency.level;
-    if (level === it.urgency.level) return () => moveTo(it, other.rank);
-    // The place among the others: just after `other` going up, just before it going down.
-    const before = other.rank - (it.rank < other.rank ? 1 : 0);
-    return () => moveTo(it, step < 0 ? before + 1 : before, level);
+    if (level === it.urgency.level) return () => moveTo(it, step < 0 ? { before: other.id } : { after: other.id });
+    return () => moveTo(it, step < 0 ? { after: other.id, level: level } : { before: other.id, level: level });
   }
 
   // Alt+↑ / Alt+↓ (and the phone card's Move up / Move down): one place up or down among the
@@ -2854,30 +2910,38 @@
       if (list.bottom > bottom + 1 && y > bottom - EDGE_PX) return Math.ceil(EDGE_SPEED * Math.min(1, (y - (bottom - EDGE_PX)) / EDGE_PX));
       return 0;
     },
-    // Where the row lands in `slot` (before targets[slot]): {position, level}, or null where it
-    // is already. The level is the group the slot is under; above every header (the very
-    // top), the top group's. The position is counted among the other items, as the hub does.
+    // Where the row lands in `slot` (before targets[slot]): {before | after, level}, or null
+    // where it is already. The level is the group the slot is under; above every header (the
+    // very top), the top group's. The neighbour is the group's row just below the slot, or at
+    // the end of the group the row just above it; whatever a filter hides or a Doing item
+    // ranked between them, the hub puts the item directly next to it.
     drop(d, slot) {
       const t = d.targets;
-      const above = t[slot - 1];
       const level = drag.levelAt(d, slot);
       if (!level) return null;
-      const r = d.it.rank;
-      const among = (li) => Number(li.dataset.rank) - (r < Number(li.dataset.rank) ? 1 : 0);
-      let position;
-      if (above && above.dataset.rank) {
-        position = among(above) + 1;
-      } else {
-        // Under a header (or at the very top): before the group's first row.
-        const first = t.slice(slot).find((li) => li.dataset.rank);
-        if (!first || first.dataset.level !== level) {
-          // The group holds only the held row: it is where it is.
-          return null;
-        }
-        position = among(first);
+      const id = d.it.id;
+      const row = (li) => li && li.dataset.item && li.dataset.level === level;
+      // The group's rows as shown, and where the held row and the slot fall among them.
+      const below = t.slice(slot).find((li) => row(li) && li.dataset.item !== id);
+      const above = t
+        .slice(0, slot)
+        .reverse()
+        .find((li) => row(li) && li.dataset.item !== id);
+      const same = level === d.it.urgency.level;
+      // The held row's own neighbours in its group, as shown (the targets leave it out).
+      const shown = visible().filter((x) => canMove(x) && x.state !== 'doing' && x.urgency.level === d.it.urgency.level);
+      const at = shown.findIndex((x) => x.id === id);
+      const was = { above: at > 0 ? shown[at - 1].id : null, below: at >= 0 && at + 1 < shown.length ? shown[at + 1].id : null };
+      if (below) {
+        if (same && was.below === below.dataset.item) return null;
+        return { before: below.dataset.item, level: level };
       }
-      if (level === d.it.urgency.level && position === r) return null;
-      return { position: position, level: level };
+      if (above) {
+        if (same && !was.below && was.above === above.dataset.item) return null;
+        return { after: above.dataset.item, level: level };
+      }
+      // The group holds only the held row (or none): the level alone.
+      return same ? null : { level: level };
     },
     show(slot) {
       const d = drag.on;
@@ -2914,7 +2978,7 @@
       // The click that ends a drag is not a tap on the row.
       drag.swallow = true;
       setTimeout(() => (drag.swallow = false), d.touch ? 400 : 0);
-      if (to) moveTo(d.it, to.position, to.level);
+      if (to) moveTo(d.it, to);
       else render();
     },
     swallow: false,
@@ -4783,7 +4847,7 @@
             click: () => {
               app.levelFor = null;
               render();
-              if (l !== it.urgency.level) moveTo(it, null, l);
+              if (l !== it.urgency.level) moveTo(it, { level: l });
             },
           },
         })

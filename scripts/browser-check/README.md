@@ -14,7 +14,7 @@ It prints `PASS` or `FAIL` for each check, then `ALL PASSED 434` or `FAILED n of
 
 Exit codes:
 - 0: every check passed.
-- 1: a check failed, or the run broke (including the 3-minute limit).
+- 1: a check failed, or the run broke (including the 15-minute limit).
 - 2: a prerequisite is missing.
 
 ## What it needs
@@ -25,6 +25,20 @@ Exit codes:
 - `MC_CHECK_TMP=<dir>` (optional) sets where the temp folder goes. The default is the OS temp folder. Keep the path short: the hub's Unix socket path must fit in 104 bytes.
 - `MC_CHECK_ACCENT=#rrggbb` (optional) runs the page with that accent in the settings file instead of the default #3ee08f. Every check runs; the ones about the accent (the theme check in V, the green ring, every contrast check) then test that theme. `MC_CHECK_ACCENT=#b79bff` is the second accent the second copy was checked with.
 - `MC_CHECK_SHOTS=<dir>` (optional) also saves a few screenshots there (a card, the status detail, General, the scrolled list, 380 px, a doc, the alert banner `alert-banner` and the phone strip `alert-strip-phone`, and the pictures: `pic-wide-thread`, `pic-wide-full`, `pic-wide-general`, `pic-wide-expired`, `pic-phone-thread`, `pic-phone-full`; the user's: `links-wide`, `attach-wide-box`, `attach-wide-thread`, `decision-pic-wide`, `attach-phone-box`, `attach-phone-thread`; slice 7's levels: `levels-mac`, `level-menu`, `level-set-by-you`, `phone-levels`, `phone-level-menu`), to look at the page.
+- `MC_CHECK_SLOW=<ms>` (optional, for checking the check) holds every answer to a `POST /events` that long before the page gets it, as a slow machine does: the store has the change first. The run's limit is then 30 minutes instead of 15. `MC_CHECK_SETTLE=0` (the same) turns `settled()` off. `MC_CHECK_CPU=<n>` (the same) runs the page n times slower through Chrome's CPU throttling, as on a slow CI runner; the limit is then 30 minutes too. With both, the cases that act on the page while it is still waiting for an answer fail, as they did on the CI runner.
+
+## Waiting for the page: `settled()`
+
+The hub saves an action before the page has its answer, and the page ignores input while an action is on its way (busy). So a case that waits for the store and then acts at once can act on a busy page, which a slow machine shows. `settled()` waits, up to 15 s, until the page has no request in flight:
+
+- The injected script wraps `window.fetch` and counts the page's requests, the stream's excepted. One counts until the page has read its answer and one task more, so what the page does with it (busy cleared, the undo recorded, the render) has happened. An answer the page never reads stops counting after 1 s.
+- It runs before every action the check takes on the page: a mouse press, a touch start, a key, `typeInto`, and any script it runs that clicks, submits or dispatches an event. And after the store-polling waits for the page's own actions (`becomes` and a few others).
+- It is skipped while a case holds or fakes requests on purpose (`delayEvents`, `delayAnswers`, `failEvents`, `fakeEvents`): there the busy page is what the case checks.
+- It only waits; nothing is retried. A page that still has a request in flight after 15 s is a failure of its own, `the page settled before <step>`.
+
+## A wait that times out fails
+
+`waitFor(what, f, ms)` waits up to `ms` (4 s by default) for `f`. If it times out, the check prints `(timed out waiting for <what>)` and adds a failure, `waited for <what>`, so a case can never pass on a wait that proved nothing. A wait whose timeout is meant takes `{ optional: true }`; none does now. A clean run has no timeouts, so its total is the number of cases; a failed run's total also counts the waits that timed out.
 
 ## What it starts, and cleans up
 
@@ -34,7 +48,7 @@ Exit codes:
 Since slice 7 an item added without a position goes to the top of its level. Most blocks were written when it went to the end, so the check's `run` sends an add that has no position with one past the end (the bottom of its level); block LV uses `runRaw`, which sends the body as it is.
 3. A settings file in the temp folder, passed as `MC_CONFIG`, like a copy's own: `agent_name = "Ada"`, `session = "ada"`, and a face (284 px), icon (600 px) and maskable icon (512 px) the check draws in the temp folder, so neither is the built-in mark's 512 px. The check never reads `~/.config/mission-control/config.toml`.
    `mc serve` on a free port, with `MC_AGENT_STATUS_CMD` reading a file in the temp folder for the agent's status, so the check never runs `claude agents` (it starts no claude process). Block V rewrites that file.
-4. Headless Chrome (`--headless=new`) with its own profile in the temp folder, on a DevTools port that Chrome picks itself.
+4. Headless Chrome (`--headless=new`) with its own profile in the temp folder, on a DevTools port that Chrome picks itself. Motion is emulated as `prefers-reduced-motion: no-preference` (the machine's own setting is printed), so a machine with Reduce Motion on, as a CI runner may be, checks the same; PD's reduced-motion case emulates `reduce`.
 
 When the run ends, passed or failed, or on Ctrl-C, it stops Chrome and the hub, then deletes the temp folder. It never touches the live store or any other Chrome profile.
 
@@ -103,7 +117,7 @@ The numbers are Codex review 3 findings.
   - With Later's choices open the Later button does not keep the focus; after a clicked choice the next card's box has it, and Space then presses nothing. The Later button and Space cases are regression guards: they pass without the change too.
   - A closed card opened with the pointer from Recently closed leaves nothing focused, not even the row.
 - **UN, ⌘Z undo and ⇧⌘Z redo** (focus-undo part B; real key presses, the hub's events and items say what happened):
-  - Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"; only the reopen names the Done (`undoes`), and the rank back sends no level.
+  - Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"; only the reopen names the Done (`undoes`), and the rank back names the row that was below it (`before`) and sends no level.
   - ⇧⌘Z does the Done again as a new event ("Redid Done on <id>"), and ⌘Z undoes the redone one.
   - ⌘Z with words typed in a reply box, in search, or in Add's title undoes the last action and leaves the words.
   - A sent message, Add, Reopen and Bring to queue are named stops that send nothing; after the message, the next ⌘Z undoes the Start before it.
@@ -160,10 +174,19 @@ The numbers are Codex review 3 findings.
   - The Up next column is 380–460 px wide at 1100 px.
   - Recently closed rows: the title comes first, bold, with the kind bar and the kind in the label. Chat's own thread list, the screens nav and the Chat screen are gone.
 - **M, the user's own order** (three `eventually` items, each put first, so the Eventually group is A, B, C at ranks r, r+1, r+2; A's card open):
-  - Dragging C with the mouse to above A shows one drop line, above A, while C is held. On drop the order is C, A, B at once; the hub saves a rank event with A's place (from r+2, to r, below A) and no level (the same group), and ranks C, A, B in a row. The card stays on A.
-  - Alt+↓ in A's reply box, with a draft there, moves A down one at once and saves position r+2. The draft stays and is not sent; the card stays on A.
-  - With /events answered 409 by the check, Alt+↑ sends one move (position r+1), the order goes back, the flash says "Not saved", and the card stays. Then Alt+↑ again moves A up one.
+  - Dragging C with the mouse to above A shows one drop line, above A, while C is held. On drop the order is C, A, B at once; the hub saves a rank event naming A (`before: A`; from r+2, to r, below A) and no level (the same group), and ranks C, A, B in a row. The card stays on A.
+  - Alt+↓ in A's reply box, with a draft there, moves A down one at once and saves `after: B`. The draft stays and is not sent; the card stays on A.
+  - With /events answered 409 by the check, Alt+↑ sends one move (`before: B`), the order goes back (the hub's /state, fetched again), the flash says "Not saved", and the card stays. Then Alt+↑ again moves A up one.
   - A plain click on a row still opens it.
+- **NB, moves by neighbour** (new `eventually` items, each put first; all closed at the end). Every move names the row it goes above (`before`), or at the end of a group the row it goes below (`after`):
+  - Straight after a Done (its answer in, the stream perhaps not), a mouse drag, Alt+↑ and Alt+↓ inside the group each land where the user put them, at the hub, naming the row below (drag, Alt+↑) or above (Alt+↓).
+  - Past a header, each straight after a Done: Alt+↑ on the first Eventually row goes directly below the last Whenever row, with `level: whenever`; Alt+↓ brings it back above the first Eventually row, with `level: eventually`.
+  - The level menu straight after a Done: the top of that level, `{level}` alone.
+  - Done, then ⌘Z at once: back between its old neighbours (`before` the row that was below it).
+  - With the To do filter on, a review between two to-dos is hidden; a drop above the lower to-do lands directly above it, below the hidden review.
+  - With a Doing item ranked between two rows shown, a drop above the lower row lands directly above it, below the Doing item.
+  - A neighbour closed (by `mc`) while the move is held on its way: the hub refuses it, the flash says "Not moved: <id> is no longer in the queue.", nothing is saved, and the page shows the hub's order from the refusal as soon as the note shows (sampled in the page every 5 ms), not after a later frame.
+  - Two quick Alt+↓, the second as soon as the first's answer is in (before the next frame): the row's place, sampled in the page every 5 ms, never goes back up; both moves are saved and nothing says "Not saved".
 - **V, the redesign:**
   - Images: each of `/img/avatar`, `/img/empty`, `/img/icon-192.png`, `/img/icon-512.png` and `/img/icon-maskable-512.png` answers 200 and decodes (`naturalWidth` > 0). The favicon is `/img/avatar`. The avatar is the configured face (284 px wide) and the empty picture the configured icon (600 px). On a card from the agent, the bar's face, General's avatar and the card's mark are all `/img/avatar`, loaded. The empty-queue state has `/img/empty` (240–280 px) and "Nothing waiting on you.".
   - Dark: `color-scheme` is dark, the page is #08161a and the card #0f2328.
@@ -220,9 +243,9 @@ The numbers are Codex review 3 findings.
   - At 390×844 the paperclip is in reach and asks for the four picture types (the photo picker); a picture sent from the phone shows in the thread.
 - **LV, the queue grouped by level** (slice 7; 23 checks; five items added without a position, two `today`, two `whenever`, one `eventually`, all titled "Zebra", and the list searched for them):
   - Each add lands at the top of its level. Under the search only the levels with rows shown have a header (Today, Whenever, Eventually). The user's own Add (the + field) lands first under Whenever and can be dragged.
-  - The card's urgency label is a menu button; the menu lists the four levels with the current one checked. Choosing Now moves the item first under the Now header at once, saves one rank event `{level: "now"}` (with `levelFrom`, no position), marks it set by the user, labels the card "NOW: set by you", flashes "Moved … to Now", and raises no alert. Then the four headers show in order.
+  - The card's urgency label is a menu button; the menu lists the four levels with the current one checked. Choosing Now moves the item first under the Now header at once, saves one rank event `{level: "now"}` (with `levelFrom`, no position and no neighbour), marks it set by the user, labels the card "NOW: set by you", flashes "Moved … to Now", and raises no alert. Then the four headers show in order.
   - Eventually rows are the last group, with the dark stripe (`#717f83`, 3 px) and a lighter, thinner title than a whenever row. The place numbers run on across the headers.
-  - A whenever row dragged to just under the Today header becomes `today` at that place (above the first today row), marked set by the user, as one rank event with the level and place, no alert; its card says "TODAY: set by you". A row dropped above the first header takes the top group's level (now) and is first; the Eventually header goes when its group empties.
+  - A whenever row dragged to just under the Today header becomes `today` at that place (above the first today row), marked set by the user, as one rank event with the level and the row it goes above, no alert; its card says "TODAY: set by you". A row dropped above the first header takes the top group's level (now) and is first; the Eventually header goes when its group empties.
   - Alt+↑ on the first Whenever row moves it past the header to the last row of Today (a rank event with the level); Alt+↓ brings it back to the first row of Whenever.
   - At 390×844 the card's level menu has four 44 px buttons; setting a level there moves the item and marks it. The phone list shows the four headers, and its contrast holds.
 - **KO, the open card stays open** (hotfix 2), with a draft, a picture and the caret mid-text in the box:
@@ -234,7 +257,7 @@ The numbers are Codex review 3 findings.
   - A tap opens the card. A finger moving 250 px before the hold scrolls the page and picks nothing up, even if it then stays down, still, past 400 ms.
   - A hold of 550 ms picks a row up: it lifts (`scale(1.03)`, a shadow) and calls `navigator.vibrate` once (stubbed to count). A `contextmenu` on it is prevented; the row is `user-select: none`.
   - While held: the other rows part to open a gap one row high (no line), no two rows overlap, the held row's background is opaque, it follows the finger, the page does not scroll, and the slide is 120 ms. Saves `phone-drag`.
-  - Each drop lands between the rows the gap was between: inside its level (one rank event with the place and no level; the release opens no card; the Mac's flash), under the Today header (the gap opens under it and the held row's stripe turns amber first; saves `phone-drag-header`; the level and `levelFrom`, set by you, no alert), and at the very top (the gap under the top header). With `prefers-reduced-motion: reduce` there is no slide and it still lands at the gap.
+  - Each drop lands between the rows the gap was between: inside its level (one rank event naming the row below the gap, or above it at the end of the group, and no level; the release opens no card; the Mac's flash), under the Today header (the gap opens under it and the held row's stripe turns amber first; saves `phone-drag-header`; the level and `levelFrom`, set by you, no alert), and at the very top (the gap under the top header). With `prefers-reduced-motion: reduce` there is no slide and it still lands at the gap.
   - A touchcancel, and a release over the General row (outside Up next), put the row back and send nothing.
   - The last row of the list, held at the bottom of the screen and moved to just under the sticky General row, scrolls the page until the list's top is in sight, then drops at the gap first under Whenever.
 - **PT, the phone card's title follows the fold** (14 checks; titles of 4+ lines, 200 characters (with a long why), one that fits in 2 lines, and a closed one, all "Owl"):

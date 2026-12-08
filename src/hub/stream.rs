@@ -26,7 +26,7 @@ use http_body::Frame;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{Caller, Config, Hub, view_json};
+use super::{Caller, Config, Hub, view_json, with_seq};
 use crate::error::Result;
 use crate::store::Store;
 
@@ -39,14 +39,21 @@ pub(super) async fn poll_loop(hub: Arc<Hub>, store: Store, start_version: i64, c
     let mut last_docs = crate::docs::summary(&cfg.dir, hub.now());
     let mut store = Some(store);
     let mut last_refresh = Instant::now();
+    // The last body read, without its seq: a body that reads the same is not sent again.
+    let mut last_body: Option<String> = None;
+    // The seq of the last frame sent.
+    let mut last_seq = 0u64;
     loop {
         tokio::time::sleep(cfg.poll_interval).await;
-        let force = last_refresh.elapsed() >= cfg.refresh_interval;
+        // A move answered since the last frame: send the view again, newer than the answer.
+        let behind = hub.answered() > last_seq;
+        let force = behind || last_refresh.elapsed() >= cfg.refresh_interval;
         let s = store.take().expect("poll store present");
         let now = hub.now();
         let degraded = hub.degraded();
         let has_phone = hub.phone.is_some();
         let prev_docs = last_docs.clone();
+        let h = hub.clone();
         let joined = tokio::task::spawn_blocking(move || {
             let r = poll_once(
                 &s,
@@ -56,6 +63,7 @@ pub(super) async fn poll_loop(hub: Arc<Hub>, store: Store, start_version: i64, c
                 now,
                 degraded.as_deref(),
                 has_phone,
+                &|| h.next_seq(),
             );
             (s, r)
         })
@@ -73,16 +81,14 @@ pub(super) async fn poll_loop(hub: Arc<Hub>, store: Store, start_version: i64, c
                     hub.commits.send_modify(|n| *n += 1);
                 }
                 last_version = Some(version);
-                if let Some(body) = body {
+                if let Some((body, seq)) = body {
                     last_refresh = Instant::now();
-                    hub.state.send_if_modified(|cur| {
-                        if **cur == *body {
-                            false
-                        } else {
-                            *cur = body.into();
-                            true
-                        }
-                    });
+                    if behind || last_body.as_deref() != Some(body.as_str()) {
+                        last_seq = seq;
+                        let sent = with_seq(&body, seq);
+                        last_body = Some(body);
+                        hub.state.send_modify(|cur| *cur = sent.into());
+                    }
                 }
             }
             Err(e) => {
@@ -94,8 +100,13 @@ pub(super) async fn poll_loop(hub: Arc<Hub>, store: Store, start_version: i64, c
     }
 }
 
+/// What a poll read: the data version, the docs summary, and the view with its seq when it was
+/// rebuilt.
+type Polled = (i64, crate::docs::Summary, Option<(String, u64)>);
+
 /// Reads the data version and the docs summary; rebuilds the view when either moved or when
-/// `force`.
+/// `force`, with the seq taken (`next_seq`) just before the read.
+#[allow(clippy::too_many_arguments)]
 fn poll_once(
     store: &Store,
     last: Option<i64>,
@@ -104,7 +115,8 @@ fn poll_once(
     now: crate::clock::Timestamp,
     degraded: Option<&str>,
     phone: bool,
-) -> Result<(i64, crate::docs::Summary, Option<String>)> {
+    next_seq: &dyn Fn() -> u64,
+) -> Result<Polled> {
     let version: i64 = store
         .conn()
         .query_row("PRAGMA data_version", [], |r| r.get(0))?;
@@ -112,8 +124,9 @@ fn poll_once(
     if !force && last == Some(version) && docs == *last_docs {
         return Ok((version, docs, None));
     }
+    let seq = next_seq();
     let body = store.read(|c| view_json(c, now, degraded, phone, docs.clone()))?;
-    Ok((version, docs, Some(body)))
+    Ok((version, docs, Some((body, seq))))
 }
 
 fn state_frame(body: &str) -> Bytes {

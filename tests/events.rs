@@ -950,6 +950,7 @@ fn two_adds_with_one_title_in_one_millisecond_stay_apart() {
                 item.expect("the item").id,
             ),
             Applied::Refused { reason, .. } => panic!("refused: {reason}"),
+            Applied::Unchanged { .. } => panic!("an add is never unchanged"),
         }
     };
     let (r1, ev1, it1) = run(&uuid(1));
@@ -1100,7 +1101,13 @@ async fn a_revoke_during_the_request_body_means_nothing_is_saved() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (tmp, dir) = fresh();
     seed(&dir, &[("D-1", Kind::Do, State::Open)]);
-    let hub = start_with(tmp, dir, Opts::default()).await;
+    // The body waits for `mc auth revoke`, a process spawn that has stalled ~10 s under load.
+    // This test is about the revoke, not the body timeout: give the body a minute.
+    let opts = Opts {
+        body_timeout: Duration::from_secs(60),
+        ..Opts::default()
+    };
+    let hub = start_with(tmp, dir, opts).await;
     let (token, sid) = hub.pair().await;
     let before = saved(&hub.dir);
     let mut body = ev(&uuid(1), "start", Some("D-1"), json!({}));

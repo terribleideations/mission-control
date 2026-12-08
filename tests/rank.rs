@@ -1,11 +1,13 @@
-//! The user's own move in the queue (`rank` events): `{position?, level?}`, the place to move
-//! to and the level to set (slice 7: a drop under another header, or the card's level menu).
-//! Applied by the hub at once, ranks kept dense, the move's context (from, to, the ids above
-//! and below, the level it left) recorded for the agent, no alert.
+//! The user's own move in the queue (`rank` events): `{before | after, level?}` or `{level}`,
+//! the item it goes directly above or below and the level to set (slice 7: a drop under
+//! another header, or the card's level menu). Applied by the hub at once, ranks kept dense, the
+//! move's context (from, to, the ids above and below, the level it left) recorded for the
+//! agent, no alert. The neighbour is judged as it stands when the move arrives.
 
 mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
 use common::hub::*;
 use common::*;
@@ -50,8 +52,8 @@ fn uuid(n: u32) -> String {
     format!("4d0c2a3b-0000-4000-8000-{n:012}")
 }
 
-fn mv(n: u32, item: &str, position: Value) -> Value {
-    json!({ "id": uuid(n), "type": "rank", "itemId": item, "payload": { "position": position } })
+fn mv(n: u32, item: &str, payload: Value) -> Value {
+    json!({ "id": uuid(n), "type": "rank", "itemId": item, "payload": payload })
 }
 
 /// The queue as (id, rank), in queue order.
@@ -90,10 +92,29 @@ fn five() -> Vec<(&'static str, Kind, State)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_applies_at_once_keeps_ranks_dense_and_records_its_context() {
     let (hub, token) = hub_with(&five(), &[]).await;
-    // R-4 from 4 to 2: below D-1, above Q-2.
-    let r = hub.post("/events", &token, &mv(1, "R-4", json!(2))).await;
+    // R-4 from 4 to 2: directly above Q-2.
+    let r = hub
+        .post("/events", &token, &mv(1, "R-4", json!({ "before": "Q-2" })))
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["item"]["rank"], 2);
+    // The answer carries the hub's order, as /state has it.
+    let shown: Vec<Value> = r.json()["state"]["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| it["id"].clone())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!("D-1"),
+            json!("R-4"),
+            json!("Q-2"),
+            json!("D-3"),
+            json!("D-5")
+        ]
+    );
     assert_eq!(
         ranks(&hub),
         [
@@ -109,20 +130,24 @@ async fn a_move_applies_at_once_keeps_ranks_dense_and_records_its_context() {
     assert_eq!(e["status"], "new", "waits for the agent");
     assert_eq!(
         e["payload"],
-        json!({ "position": 2, "from": 4, "to": 2, "above": "D-1", "below": "Q-2" })
+        json!({ "before": "Q-2", "from": 4, "to": 2, "above": "D-1", "below": "Q-2" })
     );
-    // To the top, and to the bottom: no neighbour on that side.
-    let r = hub.post("/events", &token, &mv(2, "D-5", json!(1))).await;
+    // To the top, and to the bottom (below the last row): no neighbour on that side.
+    let r = hub
+        .post("/events", &token, &mv(2, "D-5", json!({ "before": "D-1" })))
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         saved_event(&hub, &uuid(2))["payload"],
-        json!({ "position": 1, "from": 5, "to": 1, "above": null, "below": "D-1" })
+        json!({ "before": "D-1", "from": 5, "to": 1, "above": null, "below": "D-1" })
     );
-    let r = hub.post("/events", &token, &mv(3, "D-5", json!(5))).await;
+    let r = hub
+        .post("/events", &token, &mv(3, "D-5", json!({ "after": "D-3" })))
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         saved_event(&hub, &uuid(3))["payload"],
-        json!({ "position": 5, "from": 1, "to": 5, "above": "D-3", "below": null })
+        json!({ "after": "D-3", "from": 1, "to": 5, "above": "D-3", "below": null })
     );
     assert_eq!(order(&hub), ["D-1", "R-4", "Q-2", "D-3", "D-5"]);
     // mc inbox shows each move with its context.
@@ -143,7 +168,7 @@ async fn a_move_applies_at_once_keeps_ranks_dense_and_records_its_context() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn neighbours_are_what_the_user_sees_and_deferred_ranks_count() {
-    // D-3 is deferred and holds rank 3: positions count it, neighbours skip it.
+    // D-3 is deferred and holds rank 3: the page does not show it, so it is no neighbour.
     let (hub, token) = hub_with(
         &[
             ("D-1", Kind::Do, State::Open),
@@ -154,13 +179,132 @@ async fn neighbours_are_what_the_user_sees_and_deferred_ranks_count() {
         &[],
     )
     .await;
-    let r = hub.post("/events", &token, &mv(10, "D-1", json!(3))).await;
+    let r = hub
+        .post("/events", &token, &mv(10, "D-1", json!({ "after": "D-2" })))
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(order(&hub), ["D-2", "D-3", "D-1", "D-4"]);
+    assert_eq!(order(&hub), ["D-2", "D-1", "D-3", "D-4"]);
     assert_eq!(
         saved_event(&hub, &uuid(10))["payload"],
-        json!({ "position": 3, "from": 1, "to": 3, "above": "D-2", "below": "D-4" })
+        json!({ "after": "D-2", "from": 1, "to": 2, "above": "D-2", "below": "D-4" })
     );
+    // Directly above D-4 as the user sees it already: no move, though D-3 sits between.
+    let before = saved(&hub.dir);
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &mv(11, "D-1", json!({ "before": "D-4" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["unchanged"], true, "{}", r.body);
+    assert_eq!(saved(&hub.dir), before);
+    // A deferred item that is not due is not in the queue the user sees.
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &mv(12, "D-4", json!({ "before": "D-3" })),
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["changed"], true);
+    assert_eq!(saved(&hub.dir), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_deferral_is_a_neighbour_like_an_open_item() {
+    let (tmp, dir) = fresh();
+    seed(
+        &dir,
+        &[
+            ("D-1", Kind::Do, State::Open),
+            ("D-2", Kind::Do, State::Deferred),
+            ("D-3", Kind::Do, State::Open),
+        ],
+        &[],
+    );
+    // D-2's time has come; no write has released it yet.
+    Store::open(&dir)
+        .unwrap()
+        .write(|tx, _| {
+            tx.execute(
+                "UPDATE items SET defer_until = '2026-01-01T00:00:00.000Z' WHERE id = 'D-2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let hub = start_with(tmp, dir, Opts::default()).await;
+    let (token, _) = hub.pair().await;
+    let r = hub
+        .post("/events", &token, &mv(1, "D-3", json!({ "before": "D-2" })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(order(&hub), ["D-1", "D-3", "D-2"]);
+    assert_eq!(
+        saved_event(&hub, &uuid(1))["payload"],
+        json!({ "before": "D-2", "from": 3, "to": 2, "above": "D-1", "below": "D-2" })
+    );
+    assert_sound(&hub.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_neighbour_that_closed_or_changed_level_refuses_the_move_by_name() {
+    let (hub, token) = hub_with(&levelled(), &levels()).await;
+    // D-2 is done since the page drew it (the page's numbers would be stale too).
+    let (code, out, _) = mc_in(
+        &hub.dir,
+        &["item", "close", "D-2"],
+        &json!({ "state": "done", "receipt": "shipped" }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    let before = saved(&hub.dir);
+    let r = hub
+        .post("/events", &token, &mv(1, "D-3", json!({ "before": "D-2" })))
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["changed"], true, "{v}");
+    assert_eq!(v["reason"], "D-2 is no longer in the queue", "{v}");
+    assert_eq!(v["item"]["id"], "D-3", "{v}");
+    assert!(
+        v["state"]["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|it| it["id"] != "D-2"),
+        "the refusal carries the hub's order: {v}"
+    );
+    assert_eq!(saved(&hub.dir), before, "a refusal saves nothing");
+    // The agent moved D-5 to eventually: a drop next to it under Whenever is refused.
+    let v = stored(&hub, "D-5").version;
+    let (code, out, _) = mc_in(
+        &hub.dir,
+        &["item", "update", "D-5", "--version", &v.to_string()],
+        r#"{"urgency":{"level":"eventually","reason":"no date"}}"#,
+    );
+    assert_eq!(code, 0, "{out}");
+    let before = saved(&hub.dir);
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &mv(2, "D-3", json!({ "after": "D-5", "level": "whenever" })),
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["reason"], "D-5 is no longer in Whenever");
+    // Without a level the item stays in its own: a neighbour in another level is refused,
+    // and the item never takes the neighbour's level.
+    let r = hub
+        .post("/events", &token, &mv(3, "D-3", json!({ "before": "D-6" })))
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.json()["reason"], "D-6 is no longer in Today");
+    assert_eq!(saved(&hub.dir), before);
+    assert_eq!(stored(&hub, "D-3").urgency.level, UrgencyLevel::Today);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -171,28 +315,51 @@ async fn a_stale_card_is_refused_and_a_repeat_moves_nothing() {
         .unwrap()
         .unwrap()
         .content_rev;
-    let mut stale = mv(20, "D-5", json!(1));
+    // seenVersion is judged first, before the neighbour or a no-op.
+    let mut stale = mv(20, "D-5", json!({ "before": "D-1" }));
     stale["seenVersion"] = json!(rev + 1);
     let r = hub.post_raw("/events", &token, &stale).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.json()["changed"], true);
+    // D-5 is directly below R-4 already: a no-op, but stale, so refused.
+    let mut stale = mv(18, "D-5", json!({ "after": "R-4" }));
+    stale["seenVersion"] = json!(rev + 1);
+    let r = hub.post_raw("/events", &token, &stale).await;
+    assert_eq!(r.status, 409, "a stale no-op is still refused: {}", r.body);
+    assert!(
+        r.json()["reason"]
+            .as_str()
+            .unwrap()
+            .contains("changed since")
+    );
     assert_eq!(order(&hub), before, "nothing moved");
     // Without seenVersion: 400.
     let r = hub
-        .post_raw("/events", &token, &mv(21, "D-5", json!(1)))
+        .post_raw(
+            "/events",
+            &token,
+            &mv(21, "D-5", json!({ "before": "D-1" })),
+        )
         .await;
     assert_eq!(r.status, 400, "{}", r.body);
     assert_eq!(r.json()["field"], "seenVersion");
 
-    let r = hub.post("/events", &token, &mv(22, "D-5", json!(1))).await;
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &mv(22, "D-5", json!({ "before": "D-1" })),
+        )
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let moved = order(&hub);
     assert_eq!(moved[0], "D-5");
-    // The same event again: saved once, nothing moves again, even though D-5 is at 1 now.
-    let mut again = mv(22, "D-5", json!(1));
+    // The same event again: saved once, nothing moves again.
+    let mut again = mv(22, "D-5", json!({ "before": "D-1" }));
     again["seenVersion"] = json!(rev);
     let r = hub.post_raw("/events", &token, &again).await;
     assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.json().get("unchanged").is_none(), "{}", r.body);
     assert_eq!(order(&hub), moved);
     let n = export(&hub.dir)["events"]
         .as_array()
@@ -201,16 +368,51 @@ async fn a_stale_card_is_refused_and_a_repeat_moves_nothing() {
         .filter(|e| e["id"] == json!(uuid(22)))
         .count();
     assert_eq!(n, 1);
-    // The same id for another position is another action: refused.
-    let mut other = mv(22, "D-5", json!(3));
-    other["seenVersion"] = json!(rev);
-    let r = hub.post_raw("/events", &token, &other).await;
-    assert_eq!(r.status, 409, "{}", r.body);
-    assert_eq!(order(&hub), moved);
+    // The same id for another neighbour, or after for before, is another action: refused.
+    for payload in [json!({ "before": "Q-2" }), json!({ "after": "D-1" })] {
+        let mut other = mv(22, "D-5", payload);
+        other["seenVersion"] = json!(rev);
+        let r = hub.post_raw("/events", &token, &other).await;
+        assert_eq!(r.status, 409, "{}", r.body);
+        assert_eq!(order(&hub), moved);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_open_or_doing_items_move_and_only_to_a_real_place() {
+async fn a_move_to_where_the_item_is_saves_and_sends_nothing() {
+    let (hub, token) = hub_with(&levelled(), &levels()).await;
+    let before = saved(&hub.dir);
+    for (n, item, payload) in [
+        // Directly above its own next row, below its own previous one.
+        (1, "D-2", json!({ "before": "D-3" })),
+        (2, "D-3", json!({ "after": "D-2" })),
+        (3, "D-3", json!({ "after": "D-2", "level": "today" })),
+        // Across Doing: D-5 is directly below D-4 already.
+        (4, "D-5", json!({ "after": "D-4" })),
+        // The card's menu with the level it has.
+        (5, "D-1", json!({ "level": "now" })),
+    ] {
+        for _ in 0..2 {
+            // The same event id twice: a no-op both times, nothing saved either time.
+            let r = hub
+                .post("/events", &token, &mv(n, item, payload.clone()))
+                .await;
+            assert_eq!(r.status, 200, "{item} {payload}: {}", r.body);
+            let v = r.json();
+            assert_eq!(v["unchanged"], true, "{v}");
+            assert_eq!(v["item"]["id"], item, "{v}");
+            assert!(v.get("event").is_none(), "{v}");
+            assert!(v["state"]["queue"].is_array(), "{v}");
+            assert_eq!(saved(&hub.dir), before, "{item} {payload}");
+        }
+    }
+    let (code, out) = mc(&hub.dir, &["inbox", "read"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["events"], json!([]), "nothing for the agent: {out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_open_or_doing_items_move_and_only_by_a_well_formed_neighbour() {
     let (hub, token) = hub_with(
         &[
             ("D-1", Kind::Do, State::Open),
@@ -224,52 +426,99 @@ async fn only_open_or_doing_items_move_and_only_to_a_real_place() {
     .await;
     let before = saved(&hub.dir);
     let mut n = 30;
-    for (item, position, field, says) in [
-        ("D-3", json!(1), "itemId", "deferred"),
-        ("D-4", json!(1), "itemId", "done"),
-        ("D-1", json!(0), "payload.position", ""),
-        ("D-1", json!(-2), "payload.position", ""),
-        ("D-1", json!(1.5), "payload.position", ""),
-        ("D-1", json!("2"), "payload.position", ""),
-        ("D-1", json!(5), "payload.position", "1 to 4"),
-        ("D-1", json!(1), "payload.position", "already"),
-    ] {
-        n += 1;
-        let r = hub
-            .post("/events", &token, &mv(n, item, position.clone()))
-            .await;
-        assert_eq!(r.status, 400, "{item} to {position}: {}", r.body);
-        let v = r.json();
-        assert_eq!(v["field"], field, "{item} to {position}: {v}");
-        assert!(v["error"].as_str().unwrap().contains(says), "{v}");
-    }
-    // A level that is not one, an empty payload, or the level it has already: refused.
-    for (payload, field, says) in [
-        (json!({ "level": "soon" }), "payload.position", "eventually"),
-        (json!({ "level": 1 }), "payload.position", "eventually"),
-        (json!({}), "payload.position", ""),
+    for (item, payload, field, says) in [
+        ("D-3", json!({ "before": "D-1" }), "itemId", "deferred"),
+        ("D-4", json!({ "before": "D-1" }), "itemId", "done"),
+        // A page from before moves by neighbour.
         (
-            json!({ "level": "today" }),
-            "payload.level",
-            "already today",
+            "D-1",
+            json!({ "position": 2 }),
+            "payload.position",
+            "This page is older than the app. Reload it.",
+        ),
+        (
+            "D-1",
+            json!({ "position": 1, "level": "now" }),
+            "payload.position",
+            "This page is older than the app. Reload it.",
+        ),
+        (
+            "D-1",
+            json!({ "before": "D-5", "position": 2 }),
+            "payload.position",
+            "This page is older than the app. Reload it.",
+        ),
+        (
+            "D-1",
+            json!({ "before": "D-5", "after": "D-2" }),
+            "payload",
+            "not both",
+        ),
+        ("D-1", json!({ "before": "D-1" }), "payload", "itself"),
+        (
+            "D-1",
+            json!({ "after": "D-1", "level": "now" }),
+            "payload",
+            "itself",
+        ),
+        ("D-1", json!({}), "payload", "before"),
+        ("D-1", json!({ "before": 5 }), "payload", "before"),
+        ("D-1", json!({ "after": null }), "payload", "before"),
+        ("D-1", json!({ "before": "nope" }), "payload", "before"),
+        ("D-1", json!({ "level": "soon" }), "payload", "eventually"),
+        ("D-1", json!({ "level": 1 }), "payload", "eventually"),
+        // Other keys are refused too: the hub records the context itself.
+        (
+            "D-1",
+            json!({ "before": "D-5", "from": 1 }),
+            "payload",
+            "before",
         ),
     ] {
         n += 1;
-        let mut body = mv(n, "D-1", json!(1));
-        body["payload"] = payload.clone();
-        let r = hub.post("/events", &token, &body).await;
-        assert_eq!(r.status, 400, "{payload}: {}", r.body);
+        let r = hub
+            .post("/events", &token, &mv(n, item, payload.clone()))
+            .await;
+        assert_eq!(r.status, 400, "{item} {payload}: {}", r.body);
         let v = r.json();
-        assert_eq!(v["field"], field, "{payload}: {v}");
+        assert_eq!(v["field"], field, "{item} {payload}: {v}");
         assert!(v["error"].as_str().unwrap().contains(says), "{v}");
     }
-    // Other keys in the payload are refused too: the hub records the context itself.
-    let mut extra = mv(50, "D-1", json!(2));
-    extra["payload"]["from"] = json!(1);
-    let r = hub.post("/events", &token, &extra).await;
-    assert_eq!(r.status, 400, "{}", r.body);
-    assert_eq!(r.json()["field"], "payload.position");
     assert_eq!(saved(&hub.dir), before, "a refusal saves nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_saved_by_number_before_moves_by_neighbour_still_checks_and_exports() {
+    let (tmp, dir) = fresh();
+    seed(&dir, &five(), &[]);
+    Store::open(&dir)
+        .unwrap()
+        .write(|tx, _| {
+            let mut e = event(
+                "4d0c2a3b-0000-4000-8000-000000000999",
+                mc::model::EventType::Rank,
+                Some("R-4"),
+                mc::model::EventStatus::New,
+                "2026-12-01T11:00:00Z",
+            );
+            e.payload = json!({
+                "position": 2, "level": "today", "from": 4, "to": 2,
+                "above": "D-1", "below": "Q-2",
+            });
+            e.insert(tx)
+        })
+        .unwrap();
+    assert_sound(&dir);
+    let out = export(&dir);
+    let e = out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "rank")
+        .cloned()
+        .unwrap();
+    assert_eq!(e["payload"]["position"], 2, "{e}");
+    drop(tmp);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -285,7 +534,13 @@ async fn the_users_own_move_raises_no_alert() {
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     // D-5 above it, to the top.
-    let r = hub.post("/events", &token, &mv(60, "D-5", json!(1))).await;
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &mv(60, "D-5", json!({ "before": "D-1" })),
+        )
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let alerted: Vec<String> = mc::store::queue(hub.store().conn())
         .unwrap()
@@ -369,7 +624,7 @@ async fn a_drop_under_another_header_sets_the_level_at_that_place_once_and_quiet
         .post(
             "/events",
             &token,
-            &level_move(1, "D-5", json!({ "position": 3, "level": "today" })),
+            &level_move(1, "D-5", json!({ "before": "D-3", "level": "today" })),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -412,7 +667,7 @@ async fn a_drop_under_another_header_sets_the_level_at_that_place_once_and_quiet
     assert_eq!(
         events[0]["payload"],
         json!({
-            "position": 3, "level": "today", "levelFrom": "whenever",
+            "before": "D-3", "level": "today", "levelFrom": "whenever",
             "from": 5, "to": 3, "above": "D-2", "below": "D-3",
         })
     );
@@ -425,7 +680,7 @@ async fn a_drop_under_another_header_sets_the_level_at_that_place_once_and_quiet
         .post(
             "/events",
             &token,
-            &level_move(2, "D-6", json!({ "position": 1, "level": "now" })),
+            &level_move(2, "D-6", json!({ "before": "D-1", "level": "now" })),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -441,7 +696,7 @@ async fn a_drop_at_the_very_top_takes_the_top_groups_level() {
         .post(
             "/events",
             &token,
-            &level_move(1, "D-3", json!({ "position": 1, "level": "now" })),
+            &level_move(1, "D-3", json!({ "before": "D-1", "level": "now" })),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -459,7 +714,7 @@ async fn a_move_inside_its_group_changes_place_only() {
         .post(
             "/events",
             &token,
-            &level_move(1, "D-3", json!({ "position": 2, "level": "today" })),
+            &level_move(1, "D-3", json!({ "before": "D-2", "level": "today" })),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -468,15 +723,30 @@ async fn a_move_inside_its_group_changes_place_only() {
     assert_eq!(it.urgency, before.urgency, "not marked as set by the user");
     let e = saved_event(&hub, &uuid(1));
     assert!(e["payload"].get("levelFrom").is_none(), "{e}");
-    // A position alone (an older page) stays inside the item's level.
-    let r = hub.post("/events", &token, &mv(2, "D-5", json!(1))).await;
+    // A neighbour alone stays inside the item's level, a Doing item between or not.
+    let r = hub
+        .post("/events", &token, &mv(2, "D-5", json!({ "before": "D-4" })))
+        .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(order(&hub), ["D-1", "D-3", "D-2", "D-5", "D-4", "D-6"]);
     assert_eq!(stored(&hub, "D-5").urgency.level, UrgencyLevel::Whenever);
-    // Already at the top of its level: no move.
-    let r = hub.post("/events", &token, &mv(3, "D-5", json!(1))).await;
-    assert_eq!(r.status, 400, "{}", r.body);
-    assert!(r.json()["error"].as_str().unwrap().contains("already at"));
+    // The end of a group: below its last row, with that group's level.
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &level_move(3, "D-1", json!({ "after": "D-2", "level": "today" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(order(&hub), ["D-3", "D-2", "D-1", "D-5", "D-4", "D-6"]);
+    assert_eq!(
+        saved_event(&hub, &uuid(3))["payload"],
+        json!({
+            "after": "D-2", "level": "today", "levelFrom": "now",
+            "from": 1, "to": 3, "above": "D-2", "below": "D-5",
+        })
+    );
     assert_sound(&hub.dir);
 }
 
@@ -539,4 +809,93 @@ async fn the_level_menu_moves_the_item_to_the_top_of_its_new_level() {
     );
     assert_ne!(code, 0, "{out}");
     assert_sound(&hub.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_into_an_empty_level_takes_its_top() {
+    // All five are today: Now and Eventually are empty.
+    let (hub, token) = hub_with(&five(), &[]).await;
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &level_move(1, "D-1", json!({ "level": "eventually" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(order(&hub), ["Q-2", "D-3", "R-4", "D-5", "D-1"]);
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &level_move(2, "R-4", json!({ "level": "now" })),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(order(&hub), ["R-4", "Q-2", "D-3", "D-5", "D-1"]);
+    assert_eq!(
+        saved_event(&hub, &uuid(2))["payload"],
+        json!({
+            "level": "now", "levelFrom": "today",
+            "from": 3, "to": 1, "above": null, "below": "Q-2",
+        })
+    );
+    assert_sound(&hub.dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_state_body_carries_a_seq_that_orders_it() {
+    let (hub, token) = hub_with(&five(), &[]).await;
+    let seq = |v: &Value| v["seq"].as_u64().unwrap_or_else(|| panic!("no seq: {v}"));
+    let s1 = seq(&hub.get("/state", Some(&token)).await.json());
+    // A move's answer is taken after its write: later than any body read before it.
+    let r = hub
+        .post("/events", &token, &mv(1, "R-4", json!({ "before": "Q-2" })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let s2 = seq(&r.json()["state"]);
+    assert!(s2 > s1, "{s1} then {s2}");
+    // Unchanged and refused answers carry one too, each later again.
+    let r = hub
+        .post("/events", &token, &mv(2, "R-4", json!({ "before": "Q-2" })))
+        .await;
+    assert_eq!(r.json()["unchanged"], true, "{}", r.body);
+    let s3 = seq(&r.json()["state"]);
+    let r = hub
+        .post("/events", &token, &mv(3, "R-4", json!({ "before": "Q-9" })))
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    let s4 = seq(&r.json()["state"]);
+    let s5 = seq(&hub.get("/state", Some(&token)).await.json());
+    assert!(s2 < s3 && s3 < s4 && s4 < s5, "{s2} {s3} {s4} {s5}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_moves_answer_the_stream_sends_a_newer_state_even_if_unchanged() {
+    // A page that took a move's answer drops any frame older than it. Even when the move changed
+    // nothing (a no-op here), the stream follows with a frame newer than the answer, so a frame
+    // the page dropped is never the last one it could get.
+    let (hub, token) = hub_with(&five(), &[]).await;
+    // The status poller's first report changes the view once; wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while hub.get("/state", Some(&token)).await.json()["agent"].is_null() {
+        assert!(std::time::Instant::now() < deadline, "no status report");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut st = Stream::open(hub.port, stream_req(&hub, &token)).await;
+    st.state_where(Duration::from_secs(3), |v| v["seq"].is_u64())
+        .await;
+    // A saved move first, and its frames; then the stream is quiet.
+    let r = hub
+        .post("/events", &token, &mv(1, "R-4", json!({ "before": "Q-2" })))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!st.ends_within(Duration::from_millis(800)).await);
+    let r = hub
+        .post("/events", &token, &mv(2, "R-4", json!({ "before": "Q-2" })))
+        .await;
+    assert_eq!(r.json()["unchanged"], true, "{}", r.body);
+    let a = r.json()["state"]["seq"].as_u64().unwrap();
+    st.state_where(Duration::from_secs(3), |v| v["seq"].as_u64().unwrap() > a)
+        .await;
 }
