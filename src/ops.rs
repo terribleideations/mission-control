@@ -137,6 +137,28 @@ pub fn place(conn: &Connection, now: Timestamp, id: &str, position: Option<i64>)
     Ok(at as i64 + 1)
 }
 
+/// Puts `id` (saved, in the queue) directly above `next_to`, or directly below it with
+/// `below`, in the whole queue order. Both must be in the queue at the same level (the caller
+/// checks). Renumbers the queue and returns the item's rank.
+pub fn place_next_to(
+    conn: &Connection,
+    now: Timestamp,
+    id: &str,
+    next_to: &str,
+    below: bool,
+) -> Result<i64> {
+    let mut order: Vec<String> = queue_ids(conn)?.into_iter().filter(|x| x != id).collect();
+    let Some(i) = order.iter().position(|x| x == next_to) else {
+        return Err(Error::other(format!(
+            "internal: {next_to} is not in the queue"
+        )));
+    };
+    let at = if below { i + 1 } else { i };
+    order.insert(at, id.to_string());
+    store::renumber(conn, now, &order)?;
+    Ok(at as i64 + 1)
+}
+
 // ---------------------------------------------------------------------------------------------
 // mc item add
 

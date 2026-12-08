@@ -540,8 +540,9 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                 && only(&["title", "note"])
                 && obj.get("note").is_none_or(Value::is_string)
         }
-        // As the page sends it ({position?, level?}, at least one), or as saved with where it
-        // came from (slice 7 adds the level and the level it left).
+        // As the page sends it ({before | after, level?} or {level}), or as saved with where it
+        // came from (slice 7 adds the level and the level it left). Moves saved before moves
+        // by neighbour name a `position` instead; they stay valid.
         EventType::Rank => {
             let pos = |k: &str| obj.get(k).and_then(Value::as_i64).is_some_and(|n| n >= 1);
             let level = |k: &str| {
@@ -549,9 +550,15 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                     .is_none_or(|v| v.as_str().and_then(UrgencyLevel::parse).is_some())
             };
             let id_or_null = |k: &str| obj.get(k).is_none_or(|v| v.is_null() || v.is_string());
-            (obj.contains_key("position") || obj.contains_key("level"))
+            let place = ["position", "before", "after"]
+                .iter()
+                .filter(|k| obj.contains_key(**k))
+                .count();
+            (place == 1 || (place == 0 && obj.contains_key("level")))
                 && only(&[
                     "position",
+                    "before",
+                    "after",
                     "level",
                     "levelFrom",
                     "from",
@@ -560,6 +567,9 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                     "below",
                 ])
                 && obj.get("position").is_none_or(|_| pos("position"))
+                && ["before", "after"]
+                    .iter()
+                    .all(|k| obj.get(*k).is_none_or(Value::is_string))
                 && level("level")
                 && level("levelFrom")
                 && obj.get("from").is_none_or(|_| pos("from"))

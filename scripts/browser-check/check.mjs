@@ -241,7 +241,7 @@ const slowMs = Number(process.env.MC_CHECK_SLOW || 0);
 // MC_CHECK_CPU=<n>: the page runs n times slower (CDP CPU throttling), as on a slow CI runner.
 const cpuRate = Number(process.env.MC_CHECK_CPU || 0);
 const settleOn = process.env.MC_CHECK_SETTLE !== '0';
-const capMin = slowMs || cpuRate > 1 ? 30 : 10;
+const capMin = slowMs || cpuRate > 1 ? 30 : 15;
 const deadline = setTimeout(() => {
   console.error('browser-check: the run took over ' + capMin + ' minutes');
   // A run cut short ends with a FAILED line too, so it never looks unfinished.
@@ -1104,7 +1104,10 @@ try {
     // Done on an Up next item: reopened, back in its place and level; only the reopen names
     // the Done. Then ⇧⌘Z does it again, and ⌘Z undoes the redone Done.
     const a1 = unAdd('Undo: done in Up next');
-    unAdd('Undo: below it');
+    const a1Below = unAdd('Undo: below it');
+    // The page must show the row below before the Done: ⌘Z puts a1 back above the row the page
+    // had below it.
+    await waitFor('row ' + a1Below, async () => js(`!!document.querySelector('#upnext li[data-item="${a1Below}"]')`));
     await unOpen(a1);
     const a1Was = it(a1);
     await press('done');
@@ -1118,7 +1121,7 @@ try {
     const a1Now = it(a1);
     ok('UN ⌘Z after Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"', a1Now.state === 'open' && a1Now.rank === a1Was.rank && a1Now.urgency.level === a1Was.urgency.level && (await card()) === a1 && (await flash()) === 'Undid Done on ' + a1, { was: [a1Was.rank, a1Was.urgency.level], now: [a1Now.state, a1Now.rank, a1Now.urgency.level], card: await card(), flash: await flash() });
     const steps1 = sent().slice(n1).map((r) => r.body);
-    ok('UN only the first step names the action it undoes (reopen, then a rank back)', steps1.length === 2 && steps1[0].type === 'reopen' && steps1[0].payload.undoes === a1Done.id && steps1[1].type === 'rank' && !('undoes' in steps1[1].payload) && !('level' in steps1[1].payload), steps1);
+    ok('UN only the first step names the action it undoes (reopen, then a rank back above the row that was below it)', steps1.length === 2 && steps1[0].type === 'reopen' && steps1[0].payload.undoes === a1Done.id && steps1[1].type === 'rank' && !('undoes' in steps1[1].payload) && !('level' in steps1[1].payload) && steps1[1].payload.before === a1Below, steps1);
     await SZ();
     await sawFlash('Redid Done on ' + a1);
     await becomes(a1, 'done');
@@ -2217,7 +2220,7 @@ try {
   ok('M on drop the new order shows at once: C, A, B', (await upIds()).join() === [mC, mA, mB].join(), await upIds());
   await waitFor('the move saved', async () => rankOf(mC) === r0);
   const dragEv = findEvent((e) => e.type === 'rank' && e.itemId === mC);
-  ok('M the move is saved as a rank event with A\'s place, its context, and no level (same group)', !!dragEv && dragEv.payload.position === r0 && dragEv.payload.from === r0 + 2 && dragEv.payload.to === r0 && dragEv.payload.below === mA && !('level' in dragEv.payload), dragEv);
+  ok('M the move is saved as a rank event naming A as the row it goes above, its context, and no level (same group)', !!dragEv && dragEv.payload.before === mA && !('position' in dragEv.payload) && dragEv.payload.from === r0 + 2 && dragEv.payload.to === r0 && dragEv.payload.below === mA && !('level' in dragEv.payload), dragEv);
   ok('M the hub has C, A, B in a row', rankOf(mC) === r0 && rankOf(mA) === r0 + 1 && rankOf(mB) === r0 + 2, [rankOf(mC), rankOf(mA), rankOf(mB)]);
   ok('M the card stays on A, and the drop opened nothing', (await card()) === mA, await card());
   // Alt+↓ on the card, from the reply box with a draft in it: A goes down one, the draft stays.
@@ -2228,7 +2231,7 @@ try {
   ok('M Alt+↓ moves the card one place down at once: C, B, A', (await upIds()).join() === [mC, mB, mA].join(), await upIds());
   await waitFor('A down one', async () => rankOf(mA) === r0 + 2);
   const keyEv = findEvent((e) => e.type === 'rank' && e.itemId === mA);
-  ok('M Alt+↓ saves a rank event with B\'s place', !!keyEv && keyEv.payload.position === r0 + 2 && rankOf(mA) === r0 + 2, keyEv);
+  ok('M Alt+↓ saves a rank event naming B as the row it goes below', !!keyEv && keyEv.payload.after === mB && rankOf(mA) === r0 + 2, keyEv);
   ok('M the draft is not sent by a move, and the card stays on A', (await js(`document.querySelector('#card .card-composer textarea').value`)) === 'Draft stays put' && !(run(['export']).messages || []).some((m) => m.text === 'Draft stays put') && (await card()) === mA, await card());
   await typeInto('#card .card-composer textarea', '');
   // A refusal (409): the order goes back, and the flash says Not saved.
@@ -2240,7 +2243,7 @@ try {
   fakeEvents = null;
   ok('M a refused move reverts the order: C, B, A again', (await upIds()).join() === [mC, mB, mA].join() && rankOf(mA) === r0 + 2, await upIds());
   ok('M and the flash says Not saved', /^Not saved/.test((await text('#flash')) || ''), await text('#flash'));
-  ok('M the refused move was sent once, with position 2, and the card stayed on A', sentRanks() === sentBefore + 1 && requests.filter((r) => r.body && r.body.type === 'rank').pop().body.payload.position === r0 + 1 && (await card()) === mA, { sent: sentRanks() - sentBefore, card: await card() });
+  ok('M the refused move was sent once, above B, and the card stayed on A', sentRanks() === sentBefore + 1 && requests.filter((r) => r.body && r.body.type === 'rank').pop().body.payload.before === mB && (await card()) === mA, { sent: sentRanks() - sentBefore, card: await card() });
   // Once the hub takes it again, the same keys move it.
   await key('ArrowUp', 1, up);
   await waitFor('A up one', async () => rankOf(mA) === r0 + 1 && (await upIds()).join() === [mC, mA, mB].join());
@@ -2249,6 +2252,206 @@ try {
   await rowClick(mB);
   await waitFor('card B', async () => (await card()) === mB);
   ok('M a click (no drag) still opens the row', (await card()) === mB, await card());
+
+  // --- NB: moves by neighbour. Every move names the row it goes above (or below, at the end of
+  // a group), so a page whose numbers are stale (straight after a Done, which renumbers the
+  // queue) still lands the row where the user put it: a drag, Alt+↑/↓ inside a group and past a
+  // header, the level menu, ⌘Z after Done, a drag with a kind filter on or a Doing item ranked
+  // between the rows shown, and two quick moves, which never jump back. ---
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    const nbDown = { code: 'ArrowDown', windowsVirtualKeyCode: 40 };
+    const nbUp = { code: 'ArrowUp', windowsVirtualKeyCode: 38 };
+    const made = [];
+    // Each new item goes first in Eventually, so adding E4, E3, E2, E1 shows E1 E2 E3 E4.
+    const nbAdd = (title, kind) => {
+      const id = run(['item', 'add'], JSON.stringify({ kind: kind || 'do', title: 'Neighbour ' + title, why: 'moves by neighbour', urgency: { level: 'eventually' }, position: 1 })).item.id;
+      made.push(id);
+      return id;
+    };
+    const group = (ids) => ids.slice().reverse().map((t) => nbAdd(t)).reverse();
+    // The hub's order of a level (open and doing items), and the page's rows in it.
+    const hubOrder = (level) =>
+      (run(['export']).items || [])
+        .filter((i) => (i.state === 'open' || i.state === 'doing') && i.urgency.level === level)
+        .sort((a, b) => a.rank - b.rank)
+        .map((i) => i.id);
+    const pageOrder = (level) => js(`[...document.querySelectorAll('#upnext li.movable')].filter((l) => l.dataset.level === ${JSON.stringify(level)}).map((l) => l.dataset.item)`);
+    const startsWith = (got, want) => want.every((id, i) => got[i] === id);
+    const rankEvs = (id) => (run(['export']).events || []).filter((e) => e.itemId === id && e.type === 'rank');
+    // The last move saved for `id`; none, an empty one (its check fails, the run goes on).
+    const lastRank = (id) => rankEvs(id).pop() || { payload: {} };
+    const doneNow = async (id) => {
+      await openRow(id);
+      await waitFor('Done on ' + id, async () => click('#card [data-action=done]'));
+      await waitFor(id + ' done', async () => stateOf(id) === 'done', 6000);
+      // The answer is in; the stream may not have brought the new numbers yet.
+      await settled('the move after Done on ' + id);
+    };
+    const nbDrag = async (id, aboveId) => {
+      const at = (x) => js(`(() => { const li = document.querySelector('#upnext li[data-item="${x}"]'); li.scrollIntoView({ block: 'center' }); const b = li.getBoundingClientRect(); return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), top: Math.round(b.top) }; })()`);
+      // Both rows drawn before either is measured.
+      await waitFor('rows ' + id + ' and ' + aboveId, async () => js(`!!document.querySelector('#upnext li[data-item="${id}"]') && !!document.querySelector('#upnext li[data-item="${aboveId}"]')`));
+      await at(aboveId);
+      const r = await js(`(() => { const b = document.querySelector('#upnext li[data-item="${id}"]').getBoundingClientRect(); return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) }; })()`);
+      const t = await js(`Math.round(document.querySelector('#upnext li[data-item="${aboveId}"]').getBoundingClientRect().top) + 2`);
+      await mouse('mouseMoved', r.x, r.y, { buttons: 0 });
+      await mouse('mousePressed', r.x, r.y);
+      for (let i = 1; i <= 6; i++) await mouse('mouseMoved', r.x, Math.round(r.y + ((t - r.y) * i) / 6));
+      await mouse('mouseReleased', r.x, t);
+    };
+    const blurAll = () => js('document.activeElement && document.activeElement.blur && document.activeElement.blur()');
+
+    // Straight after a Done: a drag, Alt+↑ and Alt+↓ inside the group.
+    const [x1, x2, x3, e1, e2, e3, e4] = group(['X1', 'X2', 'X3', 'E1', 'E2', 'E3', 'E4']);
+    await waitFor('E1 to E4 shown', async () => startsWith(await pageOrder('eventually'), [x1, x2, x3, e1, e2, e3, e4]));
+    await doneNow(x1);
+    await nbDrag(e3, e1);
+    await waitFor('E3 above E1 at the hub', async () => startsWith(hubOrder('eventually'), [x2, x3, e3, e1, e2, e4]));
+    ok('NB a drag straight after a Done lands where it was dropped, named by the row below it', startsWith(hubOrder('eventually'), [x2, x3, e3, e1, e2, e4]) && lastRank(e3).payload.before === e1 && !('position' in lastRank(e3).payload), { hub: hubOrder('eventually'), ev: lastRank(e3) });
+    await doneNow(x2);
+    await openRow(e2);
+    await blurAll();
+    await key('ArrowUp', 1, nbUp);
+    await waitFor('E2 above E1 at the hub', async () => startsWith(hubOrder('eventually'), [x3, e3, e2, e1, e4]));
+    ok('NB Alt+↑ straight after a Done goes directly above the row above', startsWith(hubOrder('eventually'), [x3, e3, e2, e1, e4]) && lastRank(e2).payload.before === e1, { hub: hubOrder('eventually'), ev: lastRank(e2) });
+    await doneNow(x3);
+    await openRow(e2);
+    await blurAll();
+    await key('ArrowDown', 1, nbDown);
+    await waitFor('E2 below E1 at the hub', async () => startsWith(hubOrder('eventually'), [e3, e1, e2, e4]));
+    ok('NB Alt+↓ straight after a Done goes directly below the row below', startsWith(hubOrder('eventually'), [e3, e1, e2, e4]) && lastRank(e2).payload.after === e1, { hub: hubOrder('eventually'), ev: lastRank(e2) });
+    await settled('the step after Alt+↓');
+    ok('NB the page shows the hub\'s order', startsWith(await pageOrder('eventually'), [e3, e1, e2, e4]), await pageOrder('eventually'));
+
+    // Past a header, straight after a Done: Alt+↑ on the first Eventually row puts it below the
+    // last Whenever row, as whenever; Alt+↓ brings it back above the first Eventually row.
+    const x4 = nbAdd('X4');
+    await doneNow(x4);
+    const lastW = (await pageOrder('whenever')).pop();
+    await openRow(e3);
+    await blurAll();
+    await key('ArrowUp', 1, nbUp);
+    const belowLastW = () => {
+      const w = hubOrder('whenever');
+      return w.indexOf(e3) > 0 && w.indexOf(e3) === w.indexOf(lastW) + 1;
+    };
+    await waitFor('E3 whenever', async () => belowLastW());
+    ok('NB Alt+↑ past a header goes below the last row of the group above, with its level', belowLastW() && lastRank(e3).payload.after === lastW && lastRank(e3).payload.level === 'whenever', { ev: lastRank(e3), lastW });
+    const x5 = nbAdd('X5');
+    await doneNow(x5);
+    await openRow(e3);
+    await blurAll();
+    await key('ArrowDown', 1, nbDown);
+    await waitFor('E3 eventually', async () => startsWith(hubOrder('eventually'), [e3, e1, e2, e4]));
+    ok('NB Alt+↓ past a header goes above the first row of the group below, with its level', startsWith(hubOrder('eventually'), [e3, e1, e2, e4]) && lastRank(e3).payload.before === e1 && lastRank(e3).payload.level === 'eventually', lastRank(e3));
+
+    // The level menu straight after a Done: the top of the level, by the level alone.
+    const x6 = nbAdd('X6');
+    await doneNow(x6);
+    await openRow(e4);
+    await waitFor('the level menu', async () => click('#card [data-action=level]'));
+    await waitFor('Whenever in the menu', async () => click('#card .level-menu [data-level=whenever]'));
+    await waitFor('E4 first in Whenever', async () => hubOrder('whenever')[0] === e4);
+    const menuEv = lastRank(e4);
+    ok('NB the level menu straight after a Done moves the item to the top of that level, naming no row', hubOrder('whenever')[0] === e4 && menuEv.payload.level === 'whenever' && !('before' in menuEv.payload) && !('after' in menuEv.payload), menuEv);
+
+    // Done, then ⌘Z at once: back between its old neighbours.
+    await settled('the step before Done and ⌘Z');
+    const eWas = hubOrder('eventually');
+    await openRow(e1);
+    await waitFor('Done on ' + e1, async () => click('#card [data-action=done]'));
+    await waitFor(e1 + ' done', async () => stateOf(e1) === 'done', 6000);
+    await blurAll();
+    await key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    await waitFor(e1 + ' back', async () => stateOf(e1) === 'open' && hubOrder('eventually').join() === eWas.join());
+    ok('NB Done then ⌘Z at once puts the item back in its old place', hubOrder('eventually').join() === eWas.join() && lastRank(e1).payload.before === e2, { was: eWas, now: hubOrder('eventually'), ev: lastRank(e1) });
+    await settled('the step after ⌘Z');
+
+    // A drag with a kind filter on: a review between two to-dos is hidden. F2 dropped above
+    // T2 lands directly above T2, below the hidden review.
+    const tB = nbAdd('T2'); // added first: the last of the three
+    const rv = nbAdd('R', 'review');
+    const tA = nbAdd('T1');
+    const f2 = nbAdd('F2');
+    // Eventually now starts F2, T1, R, T2.
+    await waitFor('F2 T1 R T2', async () => startsWith(hubOrder('eventually'), [f2, tA, rv, tB]));
+    await click('#filters [data-filter=do]');
+    await waitFor('the review hidden', async () => !(await pageOrder('eventually')).includes(rv) && startsWith(await pageOrder('eventually'), [f2, tA, tB]));
+    await nbDrag(f2, tB);
+    await waitFor('F2 above T2 at the hub', async () => startsWith(hubOrder('eventually'), [tA, rv, f2, tB]));
+    ok('NB with a kind filter on, a drop lands directly above the row shown below it, past the hidden row', startsWith(hubOrder('eventually'), [tA, rv, f2, tB]) && lastRank(f2).payload.before === tB, { hub: hubOrder('eventually'), ev: lastRank(f2) });
+    await click('#filters [data-filter=all]');
+    await settled('the step after the filter drag');
+
+    // A Doing item ranked between the two rows shown: G3 dropped above G2 goes directly above
+    // G2, below the Doing item.
+    const [g1, gd, g2, g3] = group(['G1', 'GD', 'G2', 'G3']);
+    await openRow(gd);
+    await waitFor('Start on ' + gd, async () => click('#card [data-action=start]'));
+    await waitFor(gd + ' doing', async () => stateOf(gd) === 'doing', 6000);
+    await settled('the drag after a start');
+    await waitFor('G1 G2 G3 shown in a row', async () => startsWith(await pageOrder('eventually'), [g1, g2, g3]));
+    await nbDrag(g3, g2);
+    await waitFor('G3 above G2 at the hub', async () => startsWith(hubOrder('eventually'), [g1, gd, g3, g2]));
+    ok('NB a drop with a Doing item ranked between the rows shown lands directly above the row below it', startsWith(hubOrder('eventually'), [g1, gd, g3, g2]) && lastRank(g3).payload.before === g2, { hub: hubOrder('eventually'), ev: lastRank(g3) });
+    await settled('the step after the Doing drag');
+
+    // A neighbour closed while the move is on its way: the hub refuses it by name, the page
+    // says "Not moved: …" and shows the hub's order from the refusal.
+    const [h1, h2] = group(['H1', 'H2']);
+    await waitFor('H1 H2 shown', async () => startsWith(await pageOrder('eventually'), [h1, h2]));
+    await openRow(h2);
+    await blurAll();
+    await settled('the move whose neighbour closes');
+    // What the page shows when "Not moved" first appears: the refusal's own state, at once.
+    await js(`(() => {
+      window.__nbRefused = null;
+      window.__nbWatch = setInterval(() => {
+        const f = document.getElementById('flash');
+        if (f && /^Not moved/.test(f.innerText) && !window.__nbRefused) {
+          window.__nbRefused = [...document.querySelectorAll('#upnext li.movable')].filter((l) => l.dataset.level === 'eventually').map((l) => l.dataset.item);
+          clearInterval(window.__nbWatch);
+        }
+      }, 5);
+    })()`);
+    delayEvents = 800;
+    await key('ArrowUp', 1, nbUp);
+    run(['item', 'close', h1], JSON.stringify({ state: 'done', receipt: 'closed under a move' }));
+    await waitFor('the refusal', async () => /^Not moved/.test((await text('#flash')) || ''), 8000);
+    delayEvents = 0;
+    await settled('the step after the refused move');
+    const hNote = await text('#flash');
+    const atOnce = await js('window.__nbRefused');
+    ok('NB a move whose neighbour closed meanwhile is refused by name: "Not moved: <id> is no longer in the queue." and the hub\'s order shows as the note does', hNote === 'Not moved: ' + h1 + ' is no longer in the queue.' && rankEvs(h2).length === 0 && !(await pageOrder('eventually')).includes(h1) && (await pageOrder('eventually'))[0] === h2 && !!atOnce && !atOnce.includes(h1), { hNote, atOnce, order: await pageOrder('eventually') });
+
+    // Two quick moves: the second Alt+↓ as soon as the first's answer is in, before the next
+    // frame. The page samples Q1's place every 5 ms: it never goes back up, and both are saved.
+    const [q1, q2, q3, q4] = group(['Q1', 'Q2', 'Q3', 'Q4']);
+    await waitFor('Q1 to Q4 shown', async () => startsWith(await pageOrder('eventually'), [q1, q2, q3, q4]));
+    await openRow(q1);
+    await blurAll();
+    await js(`(() => {
+      const at = () => [...document.querySelectorAll('#upnext li.movable')].filter((l) => l.dataset.level === 'eventually').map((l) => l.dataset.item).indexOf(${JSON.stringify(q1)});
+      window.__nbPlaces = [at()];
+      window.__nbTimer = setInterval(() => { const p = at(); if (p !== window.__nbPlaces[window.__nbPlaces.length - 1]) window.__nbPlaces.push(p); }, 5);
+    })()`);
+    await key('ArrowDown', 1, nbDown);
+    // key() waits until the page has the first move's answer.
+    await key('ArrowDown', 1, nbDown);
+    await waitFor('Q1 two down at the hub', async () => startsWith(hubOrder('eventually'), [q2, q3, q1, q4]));
+    await settled('the step after two quick moves');
+    await sleep(500);
+    const places = await js(`(() => { clearInterval(window.__nbTimer); return window.__nbPlaces; })()`);
+    const back = places.some((p, i) => i > 0 && p < places[i - 1]);
+    ok('NB two quick moves: both are saved, and the row never jumps back', startsWith(hubOrder('eventually'), [q2, q3, q1, q4]) && startsWith(await pageOrder('eventually'), [q2, q3, q1, q4]) && !back && places[places.length - 1] === 2 && rankEvs(q1).length === 2 && !/^Not saved/.test((await text('#flash')) || ''), { places, hub: hubOrder('eventually'), evs: rankEvs(q1).map((e) => e.payload), flash: await text('#flash') });
+
+    // Leave the queue as it was.
+    for (const id of made) if (!['done', 'dropped', 'withdrawn'].includes(stateOf(id))) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'moves by neighbour check' }));
+    await settled('the step after the neighbour checks');
+  }
 
   // --- V: the redesign: images, dark palette and contrast, one status, General in the list -----
   await toNext();
@@ -4079,7 +4282,7 @@ try {
     const t1 = lvItem(lvT1);
     await waitFor('T1 under Now', async () => (await firstIn('now')) === lvT1);
     const menuEv = findEvent((e) => e.type === 'rank' && e.itemId === lvT1 && e.payload.level === 'now');
-    ok('LV choosing Now moves it to the top of the Now group, marked set by the user, as one rank event with the level', t1.urgency.setBy === 'user' && (await firstIn('now')) === lvT1 && !!menuEv && menuEv.payload.levelFrom === 'today' && !('position' in menuEv.payload), { urgency: t1.urgency, menuEv });
+    ok('LV choosing Now moves it to the top of the Now group, marked set by the user, as one rank event with the level', t1.urgency.setBy === 'user' && (await firstIn('now')) === lvT1 && !!menuEv && menuEv.payload.levelFrom === 'today' && !('position' in menuEv.payload) && !('before' in menuEv.payload) && !('after' in menuEv.payload), { urgency: t1.urgency, menuEv });
     await waitFor('the label', async () => /set by you/.test((await text('#card .urgency')) || ''));
     ok('LV the card says "set by you" in place of the reason', (await text('#card .urgency')) === 'NOW: set by you', await text('#card .urgency'));
     ok('LV the flash names the level', (await text('#flash')) === 'Moved ' + lvT1 + ' to Now · saved', await text('#flash'));
@@ -4111,7 +4314,7 @@ try {
     const dropEv = findEvent((e) => e.type === 'rank' && e.itemId === lvMine);
     await waitFor('mine under Today', async () => (await firstIn('today')) === lvMine);
     ok('LV a whenever row dropped under the Today header becomes today, at the place it was dropped (above T2)', mine.urgency.level === 'today' && mine.urgency.setBy === 'user' && mine.rank === t2Before && (await firstIn('today')) === lvMine, { mine, t2Before });
-    ok('LV the drop reaches the agent as one rank event with the level and place, and raises no alert', (inbox().events || []).filter((e) => e.itemId === lvMine && e.type === 'rank').length === 1 && dropEv.payload.level === 'today' && dropEv.payload.levelFrom === 'whenever' && dropEv.payload.position === t2Before && !mine.alertedAt && (await noAlert(lvMine)), dropEv);
+    ok('LV the drop reaches the agent as one rank event with the level and the row it goes above, and raises no alert', (inbox().events || []).filter((e) => e.itemId === lvMine && e.type === 'rank').length === 1 && dropEv.payload.level === 'today' && dropEv.payload.levelFrom === 'whenever' && dropEv.payload.before === lvT2 && !mine.alertedAt && (await noAlert(lvMine)), dropEv);
     await openRow(lvMine);
     ok('LV its card shows "set by you"', (await text('#card .urgency')) === 'TODAY: set by you', await text('#card .urgency'));
     // Dropped at the very top (above the first header): first, with the top group's level.
@@ -4290,7 +4493,9 @@ try {
     await waitFor('A drawn at the gap', async () => landedAt(pdA, g1));
     const evA = pdRanks(pdA)[0];
     const aRank = pdItem(pdA).rank;
-    ok('PD dropped inside its level: one rank event with the place and no level, landing where the gap was', !!evA && evA.payload.position === aRank && !('level' in evA.payload) && pdItem(pdA).urgency.level === 'whenever' && (await landedAt(pdA, g1)), { evA, g1, order: await order() });
+    // The row below the gap when it is one, else (the end of the group) the row above it.
+    const nbA = g1.after && !g1.after.startsWith('#') ? { before: g1.after } : { after: g1.before };
+    ok('PD dropped inside its level: one rank event naming the row below the gap (or above it, at the end of the group) and no level, landing where the gap was', !!evA && evA.payload.before === nbA.before && evA.payload.after === nbA.after && !('level' in evA.payload) && pdItem(pdA).urgency.level === 'whenever' && (await landedAt(pdA, g1)), { evA, g1, order: await order() });
     ok('PD the release does not open the card, and the flash is the Mac\'s', !(await onCard()) && (await text('#flash')) === 'Moved ' + pdA + ' to ' + aRank + ' · saved', { card: await onCard(), flash: await text('#flash') });
 
     // Across a header: B (first of Whenever) held over the first Today row: the gap opens under
@@ -4309,7 +4514,7 @@ try {
     await waitFor('B first under Today', async () => (await pdFirstIn('today')) === pdB);
     const evB = pdRanks(pdB)[0];
     const b = pdItem(pdB);
-    ok('PD dropped under another header: one rank event with the level and place, set by you, no alert, where the gap was', pdRanks(pdB).length === 1 && evB.payload.level === 'today' && evB.payload.levelFrom === 'whenever' && evB.payload.position === tRank && b.urgency.setBy === 'user' && !b.alertedAt && (await landedAt(pdB, g2)) && (await text('#flash')) === 'Moved ' + pdB + ' to Today · saved', { evB, tRank, flash: await text('#flash') });
+    ok('PD dropped under another header: one rank event with the level and the row it goes above, set by you, no alert, where the gap was', pdRanks(pdB).length === 1 && evB.payload.level === 'today' && evB.payload.levelFrom === 'whenever' && evB.payload.before === pdT && b.urgency.setBy === 'user' && !b.alertedAt && (await landedAt(pdB, g2)) && (await text('#flash')) === 'Moved ' + pdB + ' to Today · saved', { evB, tRank, flash: await text('#flash') });
 
     // At the very top, above the first header: the gap opens under the top header; first, with
     // the top group's level.
@@ -4362,7 +4567,6 @@ try {
     // Auto-scroll: the last row of a long list, held near the top edge, reaches the top.
     const last = pdFill[0];
     const firstW = await pdFirstIn('whenever');
-    const wRank = pdItem(firstW).rank;
     await js('window.scrollTo(0, document.documentElement.scrollHeight)');
     await sleep(200);
     p = await hold(last, 'nearest');
@@ -4383,7 +4587,7 @@ try {
     // The page draws the move before the hub has saved it.
     await waitFor('the move saved', async () => pdRanks(last).length === 1, 10000);
     await settled('the step after the move');
-    ok('PD held near the top edge, the list scrolls, and a row from the bottom of a long list reaches the top, where the gap was', syBottom > 500 && scrolled && syTop < syBottom - 500 && gapOk(g5) && g5.before === '#whenever' && (await landedAt(last, g5)) && (await pdFirstIn('whenever')) === last && pdRanks(last).length === 1 && pdRanks(last)[0].payload.position === wRank && pdItem(last).urgency.level === 'whenever', { syBottom, syTop, scrolled, g5, ev: pdRanks(last)[0], wRank, n: pdRanks(last).length, level: pdItem(last).urgency.level, first: await pdFirstIn('whenever'), landed: await landedAt(last, g5), order: (await order()).slice(0, 8) });
+    ok('PD held near the top edge, the list scrolls, and a row from the bottom of a long list reaches the top, where the gap was', syBottom > 500 && scrolled && syTop < syBottom - 500 && gapOk(g5) && g5.before === '#whenever' && (await landedAt(last, g5)) && (await pdFirstIn('whenever')) === last && pdRanks(last).length === 1 && pdRanks(last)[0].payload.before === firstW && pdItem(last).urgency.level === 'whenever', { syBottom, syTop, scrolled, g5, ev: pdRanks(last)[0], firstW, n: pdRanks(last).length, level: pdItem(last).urgency.level, first: await pdFirstIn('whenever'), landed: await landedAt(last, g5), order: (await order()).slice(0, 8) });
 
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });

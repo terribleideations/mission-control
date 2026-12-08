@@ -625,8 +625,18 @@ async fn state_has_the_queue_filters_deferred_closed_and_counts() {
 
     // The stream carries the same body (once the poller has published the status report).
     let mut st = Stream::open(hub.port, stream_req(&hub, &token)).await;
-    let s = st.state_where(Duration::from_secs(3), |s| *s == v).await;
-    assert_eq!(s, v);
+    // Each body has its own seq (the order of bodies); the rest is the same.
+    let bare = |v: &Value| {
+        let mut v = v.clone();
+        assert!(v["seq"].is_u64(), "no seq: {v}");
+        v.as_object_mut().unwrap().remove("seq");
+        v
+    };
+    let want = bare(&v);
+    let s = st
+        .state_where(Duration::from_secs(3), |s| bare(s) == want)
+        .await;
+    assert_eq!(bare(&s), want);
 }
 
 // ---------------------------------------------------------------------------------------------

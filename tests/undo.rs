@@ -329,7 +329,7 @@ async fn a_pair_the_hub_cannot_verify_is_invalid() {
     .await;
     act(&hub, &token, 1, "done", "D-1", json!({})).await;
     act(&hub, &token, 2, "start", "D-2", json!({})).await;
-    act(&hub, &token, 4, "rank", "D-3", json!({ "position": 1 })).await;
+    act(&hub, &token, 4, "rank", "D-3", json!({ "before": "D-2" })).await;
     // A hub ping, straight into the store.
     Store::open(&hub.dir)
         .unwrap()
@@ -384,7 +384,7 @@ async fn a_pair_the_hub_cannot_verify_is_invalid() {
             17,
             "rank",
             "D-3",
-            json!({ "position": 1 }),
+            json!({ "before": "D-2" }),
             &uuid(4),
         )
         .await,

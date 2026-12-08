@@ -573,7 +573,14 @@ async fn content_carries_ids_action_and_the_users_text_and_nothing_of_the_item()
     all.push(n6);
 
     // A move: ids and numbers only, never a title.
-    let moved = act(&hub, &token, "rank", Some("D-1"), json!({ "position": 1 })).await;
+    let moved = act(
+        &hub,
+        &token,
+        "rank",
+        Some("D-1"),
+        json!({ "before": "D-3" }),
+    )
+    .await;
     let n7 = a.note(Duration::from_secs(6)).await.unwrap();
     assert_eq!(n7["meta"]["event_id"], json!(moved));
     assert_eq!(
@@ -1591,7 +1598,10 @@ async fn nothing_is_resent_while_the_agent_is_waiting_for_the_user() {
         },
     )
     .await;
-    eventually(Duration::from_secs(3), "waiting", || {
+    // Each status poll spawns `sh` (about 270 ms, slower under the full suite): the waits for a
+    // poll in this test are 10 s, as 3 s was missed under load. Test-speed part C replaces these
+    // real-time waits.
+    eventually(Duration::from_secs(10), "waiting", || {
         status(&hub)["agent"]["state"] == json!("waiting")
     })
     .await;
@@ -1601,7 +1611,7 @@ async fn nothing_is_resent_while_the_agent_is_waiting_for_the_user() {
     );
     let (mut a, _) = ada(&hub).await;
     let e = message(&hub, &token, Some("D-1"), "while a dialog is open").await;
-    assert_eq!(event_id(&a.note(Duration::from_secs(3)).await.unwrap()), e);
+    assert_eq!(event_id(&a.note(Duration::from_secs(10)).await.unwrap()), e);
     hub.advance(Duration::from_secs(600));
     assert!(
         a.notes_for(Duration::from_millis(2000)).await.is_empty(),
@@ -1609,8 +1619,9 @@ async fn nothing_is_resent_while_the_agent_is_waiting_for_the_user() {
     );
     assert_eq!(event_row(&hub.dir, &e)["sendCount"], json!(1));
     agents.ada("idle");
+    // The status poll must see idle, then the re-send go out (10 s, as above).
     let n = a
-        .note(Duration::from_secs(3))
+        .note(Duration::from_secs(10))
         .await
         .expect("re-sent once idle");
     assert_eq!(event_id(&n), e);
