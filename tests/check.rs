@@ -20,7 +20,7 @@ fn corrupt(dir: &Path, sql: &str) {
 }
 
 fn problems(dir: &Path) -> Vec<String> {
-    mc::check::check_dir(dir).unwrap()
+    mc::check::check_dir(dir, &mc::config::default_link_hosts()).unwrap()
 }
 
 #[test]

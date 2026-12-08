@@ -12,13 +12,14 @@
 //!
 //! Every command that writes opens the store with [`Store::open_for_write`].
 
-use std::io::Read;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
-use crate::clock::Timestamp;
+use crate::clock::{Timestamp, Zone};
 use crate::config::Settings;
 use crate::error::{Error, Result};
 use crate::model::{ClientKind, DecisionVia, OutcomeKind};
@@ -372,20 +373,86 @@ impl From<Error> for Output {
     }
 }
 
-/// Parses arguments and runs the command. Never panics on bad input; returns the exit code.
-pub fn main_with_args(args: impl IntoIterator<Item = String>) -> i32 {
+/// What `mc` runs with besides its arguments: the environment, the working folder and the
+/// user's time zone. [`run`] reads these and nothing of the process's own; `main` fills them
+/// in from the process.
+#[derive(Debug, Clone)]
+pub struct Env {
+    vars: BTreeMap<String, String>,
+    cwd: PathBuf,
+    zone: Zone,
+}
+
+impl Env {
+    /// `vars`: the environment variables; `cwd`: the folder relative paths are taken from;
+    /// `zone`: the user's time zone (`mc snapshot`, `mc item list --brief`).
+    pub fn new(vars: impl IntoIterator<Item = (String, String)>, cwd: PathBuf, zone: Zone) -> Env {
+        Env {
+            vars: vars.into_iter().collect(),
+            cwd,
+            zone,
+        }
+    }
+
+    pub fn var(&self, k: &str) -> Option<String> {
+        self.vars.get(k).cloned()
+    }
+
+    /// `path` made absolute against the working folder, as [`std::path::absolute`] does
+    /// against the process's.
+    fn absolute(&self, path: &Path) -> Result<PathBuf> {
+        Ok(std::path::absolute(self.cwd.join(path))?)
+    }
+}
+
+/// What one `mc` run printed, and its exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs `mc` with `args` (the program name first), `env` and `stdin`, and returns its exit
+/// code and what it wrote to stdout and stderr: [`run_with`], with the output collected.
+///
+/// `mc serve` and `mc channel` run until they are stopped, and the adapter (`mc channel`)
+/// talks MCP on the process's own stdin and stdout: those two are for `main`.
+pub fn run(args: impl IntoIterator<Item = String>, env: &Env, stdin: &[u8]) -> Outcome {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let code = run_with(args, env, &mut &stdin[..], &mut stdout, &mut stderr);
+    Outcome {
+        code,
+        stdout,
+        stderr,
+    }
+}
+
+/// Parses arguments and runs the command, reading `stdin` only if the command takes input and
+/// writing to `stdout` and `stderr`. Never panics on bad input; returns the exit code. Reads
+/// nothing of the process's: the environment, the working folder and the zone are `env`'s.
+pub fn run_with(
+    args: impl IntoIterator<Item = String>,
+    env: &Env,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    // Output that cannot be written (a closed pipe) does not change the exit code, as with
+    // the print macros before.
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind;
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-                print!("{e}");
+                let _ = write!(stdout, "{e}");
                 return 0;
             }
             // Usage errors are exit 1 with JSON, so they are not mistaken for a rejected write.
             // clap's own message quotes the offending argument, so only its kind is printed.
             let kind = e.kind().as_str().unwrap_or("invalid arguments");
-            println!(
+            let _ = writeln!(
+                stdout,
                 "{}",
                 json!({ "error": format!("usage error: {kind}; see mc --help") })
             );
@@ -395,30 +462,51 @@ pub fn main_with_args(args: impl IntoIterator<Item = String>) -> i32 {
     // The channel adapter's stdout is the MCP stream: its own result goes to stderr.
     let is_channel = matches!(cli.command, Command::Channel(_));
     // The settings first: a settings file with a mistake stops every command.
-    let out = match Settings::load() {
+    let out = match Settings::load_with(&|k: &str| env.var(k)) {
         Ok(settings) => {
-            crate::config::install(settings.clone());
-            dispatch(cli.command, &settings)
+            let mut io = Io {
+                env,
+                stdin,
+                stdout: &mut *stdout,
+                stderr: &mut *stderr,
+            };
+            dispatch(cli.command, &settings, &mut io)
         }
         Err(e) => e.into(),
     };
-    if is_channel {
-        eprintln!("{}", out.json);
+    let _ = if is_channel {
+        writeln!(stderr, "{}", out.json)
     } else {
-        println!("{}", out.json);
-    }
+        writeln!(stdout, "{}", out.json)
+    };
     out.code
 }
 
-pub fn dispatch(command: Command, settings: &Settings) -> Output {
-    match run(command, settings) {
+/// A run's surroundings, for the commands: its [`Env`] and its streams.
+struct Io<'a> {
+    env: &'a Env,
+    stdin: &'a mut dyn Read,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+}
+
+impl Io<'_> {
+    /// Stdin as JSON ([`read_input`]).
+    fn input(&mut self) -> Result<Value> {
+        read_input(&mut *self.stdin)
+    }
+}
+
+fn dispatch(command: Command, settings: &Settings, io: &mut Io) -> Output {
+    match run_command(command, settings, io) {
         Ok(out) => out,
         Err(e) => e.into(),
     }
 }
 
-fn run(command: Command, settings: &Settings) -> Result<Output> {
+fn run_command(command: Command, settings: &Settings, io: &mut Io) -> Result<Output> {
     let dir = settings.state_dir.clone();
+    let hosts = settings.link_hosts.as_slice();
     match command {
         Command::Init => {
             let store = Store::init(&dir)?;
@@ -428,7 +516,7 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
             })))
         }
         Command::Check => {
-            let problems = check::check_dir(&dir)?;
+            let problems = check::check_dir(&dir, hosts)?;
             if problems.is_empty() {
                 Ok(Output::ok(json!({ "ok": true })))
             } else {
@@ -444,13 +532,14 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
         }
         Command::Snapshot => {
             let store = Store::open(&dir)?;
-            let snap = store.read(snapshot::snapshot)?;
+            let zone = io.env.zone;
+            let snap = store.read(|c| snapshot::snapshot_at(c, Timestamp::now(), zone))?;
             Ok(Output::ok(serde_json::to_value(snap)?))
         }
-        Command::Item(cmd) => run_item(cmd, dir),
+        Command::Item(cmd) => run_item(cmd, dir, hosts, io),
         Command::Say(a) => {
-            let mut input = ops::read_say(read_input()?)?;
-            let pictures = read_pictures(&a.image)?;
+            let mut input = ops::read_say(io.input()?)?;
+            let pictures = read_pictures(&a.image, io.env)?;
             let mut store = Store::open_for_write(&dir)?;
             input.images = save_pictures(&dir, &pictures)?;
             // If the message is not saved, its copies are left to the 7-day sweep
@@ -461,12 +550,12 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
         }
         Command::Queue(QueueCommand::Rank) => {
             let mut store = Store::open_for_write(&dir)?;
-            let ids = ops::read_rank(read_input()?)?;
+            let ids = ops::read_rank(io.input()?)?;
             write(&mut store, |tx, now| ops::rank(tx, now, ids))
         }
-        Command::Serve(a) => serve(a.resolve(settings)?, settings),
+        Command::Serve(a) => serve(a.resolve(settings)?, settings, io),
         Command::Open(a) => open(dir, a.port.resolve(settings)?, a.print),
-        Command::Pair(a) => pair_phone(dir, a, settings),
+        Command::Pair(a) => pair_phone(dir, a, settings, io),
         Command::Config => Ok(Output::ok(settings.to_json())),
         Command::Auth(AuthCommand::List) => {
             let store = Store::open(&dir)?;
@@ -486,13 +575,13 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
                 .collect();
             Ok(Output::ok(json!({ "sessions": list })))
         }
-        Command::Inbox(cmd) => run_inbox(cmd, dir),
-        Command::Status(a) => status(dir, a.resolve(settings)?),
+        Command::Inbox(cmd) => run_inbox(cmd, dir, io.env),
+        Command::Status(a) => status(dir, a.resolve(settings)?, io.env),
         Command::Channel(a) => {
             if !channel::is_session_name(&a.session) {
                 return Err(Error::other("--session must be 1-64 of A-Z a-z 0-9 . _ -"));
             }
-            crate::adapter::run(dir, a.session)?;
+            crate::adapter::run(dir, a.session, &|k: &str| io.env.var(k))?;
             Ok(Output::ok(json!({ "ok": true, "stopped": "stdin closed" })))
         }
         Command::Doc(DocCommand::Share(a)) => {
@@ -500,7 +589,7 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
             drop(Store::open(&dir)?);
             Ok(Output::ok(crate::docs::share(
                 &dir,
-                &a.path,
+                &io.env.cwd.join(&a.path),
                 a.name.as_deref(),
             )?))
         }
@@ -528,8 +617,7 @@ fn run(command: Command, settings: &Settings) -> Result<Output> {
 
 /// `mc serve`: binds 127.0.0.1:<port>, prints `{"listening": "127.0.0.1:<port>"}` and serves
 /// until the process is stopped. Returns only on failure.
-fn serve(port: u16, settings: &Settings) -> Result<Output> {
-    use std::io::Write;
+fn serve(port: u16, settings: &Settings, io: &mut Io) -> Result<Output> {
     let dir = settings.state_dir.clone();
     // Refuse a missing or damaged store before binding. (Half-set phone settings were refused
     // when the settings were read.)
@@ -570,9 +658,16 @@ fn serve(port: u16, settings: &Settings) -> Result<Output> {
         if let Some(l) = &phone_listener {
             out["phone"] = json!(l.local_addr()?.to_string());
         }
-        println!("{out}");
-        let _ = std::io::stdout().flush();
+        let _ = writeln!(io.stdout, "{out}");
+        let _ = io.stdout.flush();
         let mut cfg = hub::Config::new(dir);
+        if let Some(c) = io
+            .env
+            .var("MC_AGENT_STATUS_CMD")
+            .filter(|c| !c.trim().is_empty())
+        {
+            cfg.status_cmd = c;
+        }
         cfg.phone = phone;
         cfg.session = settings.session.clone();
         cfg.settings = settings.clone();
@@ -603,7 +698,7 @@ fn open(dir: PathBuf, port: u16, print: bool) -> Result<Output> {
 
 /// `mc pair --phone`: writes a one-time phone pairing code and prints its URL on the phone
 /// host as JSON on stdout, and as a QR code on stderr (so stdout stays one JSON object).
-fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings) -> Result<Output> {
+fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Result<Output> {
     if !a.phone {
         return Err(Error::other(
             "mc pair pairs the phone: use mc pair --phone (the Mac's browser pairs with mc open)",
@@ -618,7 +713,8 @@ fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings) -> Result<Output> 
     let mut store = Store::open_for_write(&dir)?;
     let code = store.write(|tx, now| auth::create_pair_code(tx, now, ClientKind::Phone))?;
     let url = phone.pair_url(&code.code);
-    eprintln!(
+    let _ = writeln!(
+        io.stderr,
         "Scan with the phone's camera (valid 60 s, once):\n{}",
         crate::phone::qr_terminal(&url)?
     );
@@ -627,13 +723,13 @@ fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings) -> Result<Output> 
     ))
 }
 
-fn run_item(cmd: ItemCommand, dir: PathBuf) -> Result<Output> {
+fn run_item(cmd: ItemCommand, dir: PathBuf, hosts: &[String], io: &mut Io) -> Result<Output> {
     if let ItemCommand::Show(a) = &cmd {
         if a.ids.iter().any(|id| !validate::is_item_id(id)) {
             return Err(Error::other("id is not an item id like Q-41"));
         }
         let store = Store::open(&dir)?;
-        let (state, now) = (std::path::absolute(&dir)?, Timestamp::now());
+        let (state, now) = (io.env.absolute(&dir)?, Timestamp::now());
         let show = |c: &rusqlite::Connection, id: &str| {
             let mut v = ops::show(c, id, a.all)?;
             ops::show_pictures(c, &mut v, &state, now)?;
@@ -662,17 +758,17 @@ fn run_item(cmd: ItemCommand, dir: PathBuf) -> Result<Output> {
             ))
         })?;
         let store = Store::open(&dir)?;
-        let now = crate::clock::Timestamp::now();
-        return Ok(Output::ok(store.read(|c| {
-            ops::list(c, now, state, a.brief, crate::clock::Zone::detect())
-        })?));
+        let (now, zone) = (crate::clock::Timestamp::now(), io.env.zone);
+        return Ok(Output::ok(
+            store.read(|c| ops::list(c, now, state, a.brief, zone))?,
+        ));
     }
     let mut store = Store::open_for_write(&dir)?;
     match cmd {
         ItemCommand::Add(a) => {
-            let input = validate::read_new_item(read_input()?, a.import)?;
+            let input = validate::read_new_item(io.input()?, a.import)?;
             write(&mut store, |tx, now| match &a.answers {
-                None => ops::add(tx, now, input),
+                None => ops::add(tx, now, input, hosts),
                 Some(e) => {
                     // Checked first: a closed event is exit 4 with nothing saved.
                     let ev = channel::open_answer_in(tx, e, input.blocks.as_deref())?;
@@ -685,7 +781,7 @@ fn run_item(cmd: ItemCommand, dir: PathBuf) -> Result<Output> {
                     // A Reply on a closed item may be what needs the terminal: the new item
                     // then blocks that closed item.
                     let closed_ok = ev.event_type == crate::model::EventType::Message;
-                    let mut out = ops::add_blocking(tx, now, input, closed_ok)?;
+                    let mut out = ops::add_blocking(tx, now, input, closed_ok, hosts)?;
                     let ev = channel::close(tx, now, e, OutcomeKind::NeedsTerminal, None)?;
                     out["answered"] = serde_json::to_value(ev)?;
                     Ok(out)
@@ -694,23 +790,23 @@ fn run_item(cmd: ItemCommand, dir: PathBuf) -> Result<Output> {
         }
         ItemCommand::Update(a) => {
             let id = validate::item_id("id", &a.id)?;
-            let patch = validate::read_update(read_input()?)?;
+            let patch = validate::read_update(io.input()?)?;
             write(&mut store, |tx, now| {
                 answered(tx, now, &id, a.answers.as_deref(), |tx| {
-                    ops::update(tx, now, &id, a.version, patch)
+                    ops::update(tx, now, &id, a.version, patch, hosts)
                 })
             })
         }
         ItemCommand::Close(a) => {
             let id = validate::item_id("id", &a.id)?;
-            let input = ops::read_close(read_input()?)?;
+            let input = ops::read_close(io.input()?)?;
             write(&mut store, |tx, now| {
                 let ev = match &a.answers {
                     Some(e) => Some(channel::open_answer(tx, e, &id)?),
                     None => None,
                 };
                 answered(tx, now, &id, a.answers.as_deref(), |tx| {
-                    ops::close(tx, now, &id, input, ev.as_ref())
+                    ops::close(tx, now, &id, input, ev.as_ref(), hosts)
                 })
             })
         }
@@ -721,32 +817,32 @@ fn run_item(cmd: ItemCommand, dir: PathBuf) -> Result<Output> {
         }
         ItemCommand::Decide(a) => {
             let id = validate::item_id("id", &a.id)?;
-            let text = ops::read_decide(read_input()?)?;
+            let text = ops::read_decide(io.input()?)?;
             let via = match a.via {
                 DecideVia::Telegram => DecisionVia::Telegram,
                 DecideVia::Session => DecisionVia::Session,
             };
             write(&mut store, |tx, now| {
                 answered(tx, now, &id, a.answers.as_deref(), |tx| {
-                    ops::decide(tx, now, &id, text, via, a.answers.as_deref())
+                    ops::decide(tx, now, &id, text, via, a.answers.as_deref(), hosts)
                 })
             })
         }
         ItemCommand::Wait(a) => {
             let id = validate::item_id("id", &a.id)?;
-            let input = ops::read_wait(read_input()?)?;
+            let input = ops::read_wait(io.input()?)?;
             write(&mut store, |tx, now| {
                 answered(tx, now, &id, a.answers.as_deref(), |tx| {
-                    ops::wait(tx, now, &id, a.version, input, a.answers.as_deref())
+                    ops::wait(tx, now, &id, a.version, input, a.answers.as_deref(), hosts)
                 })
             })
         }
         ItemCommand::Promote(a) => {
             let id = validate::item_id("id", &a.id)?;
-            let input = ops::read_promote(read_input()?)?;
+            let input = ops::read_promote(io.input()?)?;
             write(&mut store, |tx, now| {
                 answered(tx, now, &id, a.answers.as_deref(), |tx| {
-                    ops::promote(tx, now, &id, input, a.answers.as_deref())
+                    ops::promote(tx, now, &id, input, a.answers.as_deref(), hosts)
                 })
             })
         }
@@ -775,9 +871,9 @@ fn answered(
     Ok(out)
 }
 
-fn run_inbox(cmd: InboxCommand, dir: PathBuf) -> Result<Output> {
+fn run_inbox(cmd: InboxCommand, dir: PathBuf, env: &Env) -> Result<Output> {
     if let InboxCommand::Read = cmd {
-        let state = std::path::absolute(&dir)?;
+        let state = env.absolute(&dir)?;
         return Ok(Output::ok(
             Store::open(&dir)?.read(|c| channel::inbox(c, &state))?,
         ));
@@ -805,7 +901,7 @@ fn run_inbox(cmd: InboxCommand, dir: PathBuf) -> Result<Output> {
 
 /// `mc status`: reads the store, and asks the hub whether it is up, over the state folder's
 /// socket (`/healthz`). With the hub down, it says whether something else holds the port.
-fn status(dir: PathBuf, port: u16) -> Result<Output> {
+fn status(dir: PathBuf, port: u16, env: &Env) -> Result<Output> {
     let store = Store::open(&dir)?;
     // The same check the hub runs; a damaged store refuses writes everywhere.
     let degraded = store.quick_check()?;
@@ -832,7 +928,7 @@ fn status(dir: PathBuf, port: u16) -> Result<Output> {
     // With the hub down nothing is connected, whatever the store last recorded.
     let channel_state = if up { channel.state } else { "off" };
     Ok(Output::ok(json!({
-        "stateDir": std::path::absolute(&dir)?.display().to_string(),
+        "stateDir": env.absolute(&dir)?.display().to_string(),
         "hub": { "up": up, "port": port, "portInUse": port_in_use },
         "adapter": { "connected": up && channel.adapter },
         "channel": channel_state,
@@ -854,7 +950,7 @@ fn write(
 /// `mc say --image`: reads and checks every picture before anything is written. One refused
 /// file refuses them all, naming which (by its place among the --image options, never its
 /// path, which an error must not repeat) and why.
-fn read_pictures(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
+fn read_pictures(paths: &[PathBuf], env: &Env) -> Result<Vec<Vec<u8>>> {
     use crate::uploads;
     if paths.len() > uploads::MAX_PER_MESSAGE {
         return Err(Error::rejected(
@@ -871,7 +967,7 @@ fn read_pictures(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            uploads::read_source(p)
+            uploads::read_source(&env.cwd.join(p))
                 .map(|(bytes, _)| bytes)
                 .map_err(|why| Error::rejected(format!("--image {} of {n}: {why}", i + 1), "image"))
         })
@@ -892,9 +988,9 @@ fn save_pictures(dir: &std::path::Path, pictures: &[Vec<u8>]) -> Result<Vec<Stri
 
 /// Reads stdin as JSON and runs the secret scan over every string in it, before anything else
 /// looks at the values (so no later error message can repeat a secret).
-fn read_input() -> Result<Value> {
+fn read_input(stdin: &mut dyn Read) -> Result<Value> {
     let mut raw = String::new();
-    std::io::stdin()
+    stdin
         .read_to_string(&mut raw)
         .map_err(|_| Error::rejected("stdin is not UTF-8 text", "(body)"))?;
     parse_input(&raw)

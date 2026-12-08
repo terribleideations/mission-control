@@ -15,7 +15,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +43,11 @@ pub const DEFAULT_LINK_HOSTS: &[&str] = &[
     "google.com",
     "claude.ai",
 ];
+/// [`DEFAULT_LINK_HOSTS`] as the settings hold them.
+pub fn default_link_hosts() -> Vec<String> {
+    DEFAULT_LINK_HOSTS.iter().map(|h| h.to_string()).collect()
+}
+
 /// The longest agent or app name, in characters.
 pub const NAME_MAX: usize = 40;
 /// The smallest side, in pixels, of `face`.
@@ -181,17 +185,13 @@ impl Settings {
             phone_port: DEFAULT_PHONE_PORT,
             phone_host: None,
             tailscale_login: None,
-            link_hosts: DEFAULT_LINK_HOSTS.iter().map(|h| h.to_string()).collect(),
+            link_hosts: default_link_hosts(),
             sources,
         }
     }
 
-    /// The settings from this process's environment and the file it names.
-    pub fn load() -> Result<Settings> {
-        Settings::load_with(&|k: &str| std::env::var(k).ok())
-    }
-
-    /// [`Settings::load`] with the environment given as a lookup (tests).
+    /// The settings from the environment `env` gives (`mc` passes its [`crate::cli::Env`]) and
+    /// the file it names.
     pub fn load_with(env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
         // An empty or blank variable counts as unset, as it always has.
         let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
@@ -698,28 +698,6 @@ impl Theme {
             t = self.tint.hex(),
             o = self.on_accent.hex(),
         )
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The process's settings
-
-static INSTALLED: OnceLock<Settings> = OnceLock::new();
-static DEFAULT_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
-
-/// Makes `s` this process's settings, read where no settings are passed down (the link hosts
-/// in validation). The first call wins; `mc` makes it once, at start.
-pub fn install(s: Settings) {
-    let _ = INSTALLED.set(s);
-}
-
-/// The link hosts of this process's settings, or the defaults when none were installed.
-pub fn link_hosts() -> &'static [String] {
-    match INSTALLED.get() {
-        Some(s) => &s.link_hosts,
-        None => {
-            DEFAULT_HOSTS.get_or_init(|| DEFAULT_LINK_HOSTS.iter().map(|h| h.to_string()).collect())
-        }
     }
 }
 

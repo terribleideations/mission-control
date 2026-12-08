@@ -91,6 +91,7 @@ fn user_action(dir: &Path, n: u32, t: EventType, item: &str, payload: Value) -> 
                 Device::Mac,
                 input,
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();
@@ -1330,6 +1331,7 @@ fn prune_after_90_days_never_open_waiting_or_decided() {
                 seen_version: None,
             },
             std::path::Path::new("/nonexistent"),
+            &mc::config::default_link_hosts(),
         )
     })
     .unwrap();

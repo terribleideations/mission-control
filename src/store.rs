@@ -97,12 +97,15 @@ impl Store {
         Ok(integrity_message(problems))
     }
 
-    /// The hub's periodic check: [`Store::quick_check`], then the whole of `mc check`.
-    pub fn full_check(&self) -> Result<Option<String>> {
+    /// The hub's periodic check: [`Store::quick_check`], then the whole of `mc check` (item
+    /// links on `hosts`, the settings' link hosts).
+    pub fn full_check(&self, hosts: &[String]) -> Result<Option<String>> {
         if let Some(m) = self.quick_check()? {
             return Ok(Some(m));
         }
-        Ok(integrity_message(crate::check::check(&self.conn).len()))
+        Ok(integrity_message(
+            crate::check::check(&self.conn, hosts).len(),
+        ))
     }
 
     /// Refuses every write from now on with `reason` (None: allows them again). The hub sets

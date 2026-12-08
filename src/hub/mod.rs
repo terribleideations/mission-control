@@ -129,10 +129,7 @@ impl Config {
             delivery: channel::Timing::default(),
             adapter_heartbeat: Duration::from_secs(15),
             status_interval: Duration::from_secs(10),
-            status_cmd: match std::env::var("MC_AGENT_STATUS_CMD") {
-                Ok(c) if !c.trim().is_empty() => c,
-                _ => DEFAULT_STATUS_CMD.to_string(),
-            },
+            status_cmd: DEFAULT_STATUS_CMD.to_string(),
             session: crate::config::DEFAULT_SESSION.to_string(),
             body_timeout: Duration::from_secs(10),
             max_connections: 64,
@@ -357,6 +354,8 @@ pub(crate) struct Hub {
     degraded: Mutex<Option<String>>,
     /// Phone access, if set up.
     phone: Option<Phone>,
+    /// The settings' link hosts: an item's links and a doc's anchors must be on one.
+    link_hosts: Arc<[String]>,
     /// The page shell, made from the settings when the hub started.
     shell: page::Shell,
 }
@@ -519,7 +518,9 @@ pub async fn serve_locked(
     // A damaged store is served read-only, with the warning, rather than not at all: the
     // whole of `mc check` runs first, and a view that still cannot be built (a row that does
     // not decode) is served as an empty one carrying the warning.
-    let mut degraded = store.full_check().unwrap_or_else(|e| Some(unreadable(&e)));
+    let mut degraded = store
+        .full_check(&cfg.settings.link_hosts)
+        .unwrap_or_else(|e| Some(unreadable(&e)));
     store.refuse_writes(degraded.clone());
     if degraded.is_none()
         && let Err(e) = store.write_at(now, |tx, now| channel::set_adapter(tx, now, false, None))
@@ -570,6 +571,7 @@ pub async fn serve_locked(
         send_fault: cfg.send_fault.clone(),
         degraded: Mutex::new(degraded),
         phone: cfg.phone.clone(),
+        link_hosts: cfg.settings.link_hosts.clone().into(),
         shell,
     });
     tokio::spawn(stream::poll_loop(
@@ -835,9 +837,10 @@ impl Hub {
     /// (or a check that cannot run) sets the degraded flag: every write is refused (503 on the page's routes), and
     /// `/state` carries the warning. A later check that passes clears it.
     pub(crate) async fn check_integrity(self: &Arc<Self>) {
+        let hosts = self.link_hosts.clone();
         let r = self
-            .db(|s, _| {
-                let found = match s.full_check() {
+            .db(move |s, _| {
+                let found = match s.full_check(&hosts) {
                     Ok(f) => f,
                     Err(e) => Some(format!(
                         "the store could not be checked ({e}); writes are refused until it is \
@@ -1183,10 +1186,11 @@ async fn doc(State(hub): State<Arc<Hub>>, uri: axum::http::Uri) -> Response {
             "name",
         ));
     }
+    let hosts = hub.link_hosts.clone();
     let r = hub
         .db(move |s, now| {
             let dir = s.dir().to_path_buf();
-            s.read(|c| docs::get(&dir, c, &name, now))
+            s.read(|c| docs::get(&dir, c, &name, now, &hosts))
         })
         .await;
     match r {
@@ -1323,6 +1327,7 @@ async fn events(
     let rank = input.event_type == EventType::Rank;
     let degraded = hub.degraded();
     let has_phone = hub.phone.is_some();
+    let hosts = hub.link_hosts.clone();
     // The session is checked again inside the transaction: a revoke that lands while the
     // body is still arriving wins. A refused action rolls back entirely.
     let r = hub
@@ -1330,7 +1335,7 @@ async fn events(
             if !caller.live(tx)? {
                 return Ok((None, false));
             }
-            let a = actions::apply_event(tx, now, device, input, &dir)?;
+            let a = actions::apply_event(tx, now, device, input, &dir, &hosts)?;
             let commit = matches!(a, actions::Applied::Saved { .. });
             let view = if rank {
                 let docs = docs::summary(&dir, now);

@@ -106,6 +106,7 @@ fn act_at(dir: &Path, now: Timestamp, id: &str, t: EventType, item: Option<&str>
                 seen_version,
             },
             std::path::Path::new("/nonexistent"),
+            &mc::config::default_link_hosts(),
         )
     })
     .unwrap()
@@ -852,15 +853,8 @@ fn revoke_checks_the_id_shape_and_never_echoes_it() {
     let before = export(&dir);
     let long = "a".repeat(64);
     for bad in [GITHUB_PAT, "s-zzzzzzzz", "s-1234", long.as_str()] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mc"))
-            .env("MC_CONFIG", "none")
-            .args(["auth", "revoke", bad])
-            .env("MC_STATE_DIR", &dir)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(2), "{text}");
+        let (code, _, text) = mc_in(&dir, &["auth", "revoke", bad], "");
+        assert_eq!(code, 2, "{text}");
         assert!(!text.contains(bad), "echoed: {text}");
     }
     // The right shape, but no such session: refused without the id either.
@@ -1423,6 +1417,7 @@ fn a_repeated_later_returns_the_item_as_committed() {
                 Device::Mac,
                 input(1),
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();
@@ -1436,6 +1431,7 @@ fn a_repeated_later_returns_the_item_as_committed() {
                 Device::Mac,
                 input(1),
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();

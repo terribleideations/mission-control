@@ -8,8 +8,29 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
-/// Runs `mc` with an empty environment but `HOME` and `env`, `stdin` as its input.
+/// Runs `mc` (in this process) with an empty environment but `HOME` and `env`, `stdin` as its
+/// input.
 fn mc_clean(home: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> (i32, Value) {
+    let vars = std::iter::once(("HOME", home.to_str().unwrap()))
+        .chain(env.iter().copied())
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+    let env = mc::cli::Env::new(
+        vars,
+        std::env::current_dir().unwrap(),
+        mc::clock::Zone::Fixed(time::UtcOffset::UTC),
+    );
+    let argv = std::iter::once("mc")
+        .chain(args.iter().copied())
+        .map(String::from);
+    let out = mc::cli::run(argv, &env, stdin.as_bytes());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("mc {args:?} printed non-JSON ({e}): {stdout:?}"));
+    (out.code, json)
+}
+
+/// [`mc_clean`] through the built binary: how the settings reach a real process.
+fn mc_clean_bin(home: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> (i32, Value) {
     use std::io::Write;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mc"));
     cmd.env_clear().env("HOME", home).args(args);
@@ -72,7 +93,7 @@ fn mc_config_shows_the_file_and_the_environment_over_it() {
         "agent_name = \"Ada\"\nsession = \"ada\"\nport = 9000\n\
          state_dir = \"~/work-state\"\n",
     );
-    let (code, out) = mc_clean(home.path(), &[("MC_PORT", "9100")], &["config"], "");
+    let (code, out) = mc_clean_bin(home.path(), &[("MC_PORT", "9100")], &["config"], "");
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["file"], json!(file.display().to_string()));
     let s = &out["settings"];
@@ -87,14 +108,14 @@ fn mc_config_shows_the_file_and_the_environment_over_it() {
     // MC_CONFIG names another file; `none` reads none.
     let other = home.path().join("other.toml");
     std::fs::write(&other, "agent_name = \"Other\"\n").unwrap();
-    let (_, out) = mc_clean(
+    let (_, out) = mc_clean_bin(
         home.path(),
         &[("MC_CONFIG", other.to_str().unwrap())],
         &["config"],
         "",
     );
     assert_eq!(out["settings"]["agent_name"]["value"], "Other");
-    let (_, out) = mc_clean(home.path(), &[("MC_CONFIG", "none")], &["config"], "");
+    let (_, out) = mc_clean_bin(home.path(), &[("MC_CONFIG", "none")], &["config"], "");
     assert_eq!(out["file"], Value::Null);
     assert_eq!(out["settings"]["agent_name"]["value"], "Chief of Staff");
 }
@@ -114,7 +135,7 @@ fn a_settings_file_with_a_mistake_stops_mc_and_the_hub() {
         &["config"][..],
         &["snapshot"][..],
     ] {
-        let (code, out) = mc_clean(home.path(), &[("MC_STATE_DIR", &state_s)], args, "");
+        let (code, out) = mc_clean_bin(home.path(), &[("MC_STATE_DIR", &state_s)], args, "");
         assert_eq!(code, 1, "{args:?}: {out}");
         let e = out["error"].as_str().unwrap();
         assert!(
@@ -370,12 +391,15 @@ async fn with_no_settings_nothing_says_gilfoyle() {
     }
     let home = tempfile::tempdir().unwrap();
     for args in [&["--help"][..], &["config"][..]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_mc"))
-            .env_clear()
-            .env("HOME", home.path())
-            .args(args)
-            .output()
-            .unwrap();
+        let env = mc::cli::Env::new(
+            [("HOME".to_string(), home.path().display().to_string())],
+            std::env::current_dir().unwrap(),
+            mc::clock::Zone::Fixed(time::UtcOffset::UTC),
+        );
+        let argv = std::iter::once("mc")
+            .chain(args.iter().copied())
+            .map(String::from);
+        let out = mc::cli::run(argv, &env, b"");
         let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
         assert!(!text.contains("gilfoyle"), "mc {args:?}: {text}");
     }

@@ -273,6 +273,7 @@ fn stored_message(dir: &Path, item: Option<&str>, text: &str) -> String {
                 mc::model::Device::Mac,
                 input,
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();
@@ -2001,6 +2002,7 @@ fn stored_event(dir: &Path, t: EventType, item: &str, payload: Value, seen: Opti
                 mc::model::Device::Mac,
                 input,
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();

@@ -162,8 +162,9 @@ pub fn place_next_to(
 // ---------------------------------------------------------------------------------------------
 // mc item add
 
-pub fn add(conn: &Connection, now: Timestamp, input: NewItem) -> Result<Value> {
-    add_blocking(conn, now, input, false)
+/// `hosts`: the settings' link hosts, which the item's links must be on.
+pub fn add(conn: &Connection, now: Timestamp, input: NewItem, hosts: &[String]) -> Result<Value> {
+    add_blocking(conn, now, input, false, hosts)
 }
 
 /// [`add`]. `closed_target_ok`: `blocks` may name a done, dropped or withdrawn item. Only for
@@ -174,6 +175,7 @@ pub fn add_blocking(
     now: Timestamp,
     input: NewItem,
     closed_target_ok: bool,
+    hosts: &[String],
 ) -> Result<Value> {
     let last = store::queue(conn)?.len() as i64 + 1;
     // A waiting item has no place in the queue: its rank is a placeholder, like a closed
@@ -244,7 +246,7 @@ pub fn add_blocking(
         it.waiting_since = Some(now);
     }
     input.content.apply(&mut it);
-    validate::finish_item(&mut it)?;
+    validate::finish_item(&mut it, hosts)?;
     if !input.waiting {
         it.rank = slot(conn, it.urgency.level, input.position)?;
     }
@@ -321,6 +323,7 @@ pub fn update(
     id: &str,
     version: i64,
     patch: ItemPatch,
+    hosts: &[String],
 ) -> Result<Value> {
     let mut it = load(conn, id, "id")?;
     if it.version != version {
@@ -359,7 +362,7 @@ pub fn update(
     let was_level = it.urgency.level;
     // An urgency given here is the agent's: it replaces a level the user set (and its mark).
     patch.apply(&mut it);
-    validate::finish_item(&mut it)?;
+    validate::finish_item(&mut it, hosts)?;
     it.version += 1;
     it.updated_at = now;
     it.save(conn)?;
@@ -445,6 +448,7 @@ pub fn close(
     id: &str,
     input: CloseInput,
     answering: Option<&crate::model::Event>,
+    hosts: &[String],
 ) -> Result<Value> {
     let mut it = load(conn, id, "id")?;
     let from = it.state_at(now);
@@ -488,7 +492,7 @@ pub fn close(
         it.version += 1;
         it.updated_at = now;
         it.settled_at = Some(now);
-        validate::check_item(&it)?;
+        validate::check_item(&it, hosts)?;
         it.save(conn)?;
         return Ok(json!({ "item": item_json(&final_row(conn, now, id)?) }));
     }
@@ -514,7 +518,7 @@ pub fn close(
             it.state = state;
             it.receipt = Some(receipt);
             it.closed_at = Some(now);
-            validate::check_item(&it)?;
+            validate::check_item(&it, hosts)?;
             it.save(conn)?;
             // Close the gap it left.
             store::renumber(conn, now, &queue_ids(conn)?)?;
@@ -531,11 +535,11 @@ pub fn close(
                 // Back at its old rank among the items that are open now, kept inside its
                 // level.
                 let old_rank = it.rank;
-                validate::check_item(&it)?;
+                validate::check_item(&it, hosts)?;
                 it.save(conn)?;
                 place(conn, now, id, Some(old_rank))?;
             } else {
-                validate::check_item(&it)?;
+                validate::check_item(&it, hosts)?;
                 it.save(conn)?;
             }
         }
@@ -615,6 +619,7 @@ pub fn wait(
     version: i64,
     input: WaitInput,
     answering: Option<&str>,
+    hosts: &[String],
 ) -> Result<Value> {
     let mut it = load(conn, id, "id")?;
     if it.version != version {
@@ -650,7 +655,7 @@ pub fn wait(
     it.settled_at = Some(now);
     it.version += 1;
     it.updated_at = now;
-    validate::finish_item(&mut it)?;
+    validate::finish_item(&mut it, hosts)?;
     it.save(conn)?;
     // Close the gap it left in the queue.
     store::renumber(conn, now, &queue_ids(conn)?)?;
@@ -741,6 +746,7 @@ pub fn promote(
     id: &str,
     input: PromoteInput,
     answering: Option<&str>,
+    hosts: &[String],
 ) -> Result<Value> {
     let mut it = load(conn, id, "id")?;
     let from = it.state_at(now);
@@ -834,7 +840,7 @@ pub fn promote(
     it.version += 1;
     it.updated_at = now;
     it.rank = last;
-    validate::finish_item(&mut it)?;
+    validate::finish_item(&mut it, hosts)?;
     it.save(conn)?;
     place(conn, now, id, input.position)?;
     let alert = raise_alerts(conn, now, Some(id))?;
@@ -1288,6 +1294,7 @@ pub fn decide(
     text: String,
     via: DecisionVia,
     answers: Option<&str>,
+    hosts: &[String],
 ) -> Result<Value> {
     let mut it = load(conn, id, "id")?;
     let due = it.deferral_due(now);
@@ -1311,7 +1318,7 @@ pub fn decide(
             ));
         }
     };
-    crate::actions::decide(conn, now, &mut it, text.clone(), via, answers)?;
+    crate::actions::decide(conn, now, &mut it, text.clone(), via, answers, hosts)?;
     let m = Message {
         id: new_message_id(),
         at: now,

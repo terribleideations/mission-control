@@ -2,7 +2,6 @@
 //! TempDir store, and a raw HTTP/1.1 client over TcpStream or UnixStream.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -599,19 +598,11 @@ pub fn ids(v: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs `mc` (in this process) with `MC_PORT` set.
 pub fn mc_with_port(dir: &Path, port: u16, args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_mc"))
-        .env("MC_CONFIG", "none")
-        .args(args)
-        .env("MC_STATE_DIR", dir)
-        .env("MC_PORT", port.to_string())
-        .output()
-        .expect("run mc");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    (
-        out.status.code().unwrap(),
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}")),
-    )
+    let port = port.to_string();
+    let (code, json, _) = super::mc_run(&super::run_env(dir, &[("MC_PORT", &port)]), args, "");
+    (code, json)
 }
 
 /// Every data route of Appendix A on the TCP port, as (method, path).

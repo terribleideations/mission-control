@@ -69,7 +69,10 @@ fn share_copies_the_file_and_prints_the_link() {
     );
     // The link is one an item may carry.
     assert_eq!(
-        mc::validate::check_url(out["link"].as_str().unwrap()),
+        mc::validate::check_url(
+            out["link"].as_str().unwrap(),
+            &mc::config::default_link_hosts()
+        ),
         Ok(())
     );
     let id = add(
@@ -316,7 +319,8 @@ fn assert_safe(html: &str) {
             if k == "href" {
                 let v = v.replace("&amp;", "&");
                 assert!(
-                    v.starts_with('#') || mc::validate::check_url(&v).is_ok(),
+                    v.starts_with('#')
+                        || mc::validate::check_url(&v, &mc::config::default_link_hosts()).is_ok(),
                     "href {v} in {html}"
                 );
             }
@@ -364,7 +368,7 @@ fn raw_html_and_scripts_render_as_text() {
             "&lt;script&gt; and &lt;script&gt;",
         ),
     ] {
-        let html = render(md);
+        let html = render(md, &mc::config::default_link_hosts());
         assert_safe(&html);
         assert!(html.contains(must_have), "{md:?} -> {html}");
         let lower = html.to_ascii_lowercase();
@@ -414,7 +418,7 @@ fn only_allowed_links_become_anchors() {
         ("[x](#setup)", Some("#setup")),
         ("[x](#a\"onclick=\"y)", None),
     ] {
-        let html = render(md);
+        let html = render(md, &mc::config::default_link_hosts());
         assert_safe(&html);
         let anchors: Vec<_> = tags(&html)
             .into_iter()
@@ -449,15 +453,27 @@ fn only_allowed_links_become_anchors() {
         }
     }
     // A refused link keeps its text; a title with quotes is dropped, not written.
-    assert_eq!(render("[click me](javascript:x)"), "<p>click me</p>");
-    let html = render("[x](https://github.com/a \"t\\\" onmouseover=\\\"alert(1)\")");
+    assert_eq!(
+        render(
+            "[click me](javascript:x)",
+            &mc::config::default_link_hosts()
+        ),
+        "<p>click me</p>"
+    );
+    let html = render(
+        "[x](https://github.com/a \"t\\\" onmouseover=\\\"alert(1)\")",
+        &mc::config::default_link_hosts(),
+    );
     assert_safe(&html);
     assert!(
         !html.contains("onmouseover") && !html.contains("title"),
         "{html}"
     );
     // Images are their alt text, never an <img>.
-    let html = render("![a <b> diagram](https://github.com/x.png)");
+    let html = render(
+        "![a <b> diagram](https://github.com/x.png)",
+        &mc::config::default_link_hosts(),
+    );
     assert_safe(&html);
     assert_eq!(html, "<p>[a &lt;b&gt; diagram]</p>");
 }
@@ -481,7 +497,7 @@ fn a_fenced_blocks_language_is_its_codes_class_and_nothing_else_is() {
             "<pre><code class=\"language-objective-c_2\">",
         ),
     ] {
-        let html = render(md);
+        let html = render(md, &mc::config::default_link_hosts());
         assert_safe(&html);
         assert!(html.contains(want), "{md:?} -> {html}");
     }
@@ -496,7 +512,7 @@ fn a_fenced_blocks_language_is_its_codes_class_and_nothing_else_is() {
         "```\u{e9}t\u{e9}\nx\n```",
         "```aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nx\n```",
     ] {
-        let html = render(md);
+        let html = render(md, &mc::config::default_link_hosts());
         assert_safe(&html);
         assert!(html.starts_with("<pre><code>"), "{md:?} -> {html}");
         assert!(!html.contains("class"), "{md:?} -> {html}");
@@ -506,10 +522,16 @@ fn a_fenced_blocks_language_is_its_codes_class_and_nothing_else_is() {
         Some("a".repeat(32))
     );
     // An indented block and raw HTML stay plain <pre><code>.
-    let html = render("text\n\n    indented code\n");
+    let html = render(
+        "text\n\n    indented code\n",
+        &mc::config::default_link_hosts(),
+    );
     assert!(html.contains("<pre><code>indented code"), "{html}");
     assert!(!html.contains("class"), "{html}");
-    let html = render("<div class=\"language-rust\">\nx\n</div>\n");
+    let html = render(
+        "<div class=\"language-rust\">\nx\n</div>\n",
+        &mc::config::default_link_hosts(),
+    );
     assert_safe(&html);
     assert!(html.starts_with("<pre><code>&lt;div class="), "{html}");
     assert!(!html.contains("<code class"), "{html}");
@@ -520,7 +542,7 @@ fn markdown_renders_with_tables_strikethrough_and_tasks() {
     let md = "# Title\n\n## Sub\n\nSome *em*, **strong**, ~~gone~~ and `code`.  \nNext line.\n\n\
               > quoted\n\n3. three\n4. four\n\n- [ ] open\n- [x] done\n\n\
               | a | b |\n|:--|--:|\n| 1 | 2 |\n\n---\n\n```rust\nfn main() {}\n```\n";
-    let html = render(md);
+    let html = render(md, &mc::config::default_link_hosts());
     assert_safe(&html);
     for want in [
         "<h1>Title</h1>",
@@ -543,11 +565,15 @@ fn markdown_renders_with_tables_strikethrough_and_tasks() {
     // Every allowed tag shows up somewhere in these, so the list is not wider than needed.
     let seen: Vec<String> = tags(
         &(html
-            + &render("[a](#b)\n\n###### h6\n\n##### h5\n\n#### h4\n\n### h3")
+            + &render(
+                "[a](#b)\n\n###### h6\n\n##### h5\n\n#### h4\n\n### h3",
+                &mc::config::default_link_hosts(),
+            )
             + &mc::docs::render_doc(
                 "![x](a.png)",
                 "d.md",
                 &[("a.png".to_string(), "0123456789abcdef-0.png".to_string())].into(),
+                &mc::config::default_link_hosts(),
             )),
     )
     .into_iter()
@@ -861,7 +887,11 @@ fn a_secret_in_the_name_or_hidden_by_escapes_refuses_the_share() {
         );
         assert!(!raw.contains("R7bX2mQ9"), "{raw}");
         // What the viewer would have shown is the token itself.
-        assert!(render(&text).contains(GITHUB_PAT), "{}", render(&text));
+        assert!(
+            render(&text, &mc::config::default_link_hosts()).contains(GITHUB_PAT),
+            "{}",
+            render(&text, &mc::config::default_link_hosts())
+        );
     }
     // A link's target is scanned too.
     let src = source(

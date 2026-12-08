@@ -241,13 +241,15 @@ impl Applied {
 /// hub's.
 /// A message or decide also adds the user's message to the thread, linked by `event_id`.
 /// `state` is the state folder: the pictures a message or decision names must be live in its
-/// `uploads/` ([`live_pictures`]).
+/// `uploads/` ([`live_pictures`]). `hosts`: the settings' link hosts, which an item's links
+/// must be on.
 pub fn apply_event(
     conn: &Connection,
     now: Timestamp,
     device: Device,
     input: EventInput,
     state: &Path,
+    hosts: &[String],
 ) -> Result<Applied> {
     let mut event = Event {
         id: input.id.clone(),
@@ -385,7 +387,15 @@ pub fn apply_event(
             // the 7-day sweep and "picture expired" apply once.
             let pictures = live_pictures(state, &event.payload, now)?;
             event.insert(conn)?;
-            decide(conn, now, &mut it, text.clone(), via, Some(&event.id))?;
+            decide(
+                conn,
+                now,
+                &mut it,
+                text.clone(),
+                via,
+                Some(&event.id),
+                hosts,
+            )?;
             // An empty Decide: the thread's marker is "Decided", with no words.
             let marker = if text.is_empty() {
                 "Decided".to_string()
@@ -427,7 +437,7 @@ pub fn apply_event(
                 (None, Some(a)) => Some(Neighbour::After(a)),
                 (None, None) => None,
             };
-            event.payload = match move_in_queue(conn, now, &it, neighbour, level)? {
+            event.payload = match move_in_queue(conn, now, &it, neighbour, level, hosts)? {
                 Moved::To(p) => p,
                 Moved::Refused(reason) => {
                     return Ok(Applied::Refused {
@@ -442,7 +452,7 @@ pub fn apply_event(
             it
         }
         EventType::Add => {
-            let it = add_user_item(conn, now, &event)?;
+            let it = add_user_item(conn, now, &event, hosts)?;
             event.item_id = Some(it.id.clone());
             event.insert(conn)?;
             it
@@ -479,9 +489,9 @@ pub fn apply_event(
             }
             event.insert(conn)?;
             if matches!(t, EventType::Reopen | EventType::Bring) {
-                reopen(conn, now, &mut it, &event.id)?;
+                reopen(conn, now, &mut it, &event.id, hosts)?;
             } else {
-                change_state(conn, now, &mut it, to, until, Some(&event.id))?;
+                change_state(conn, now, &mut it, to, until, Some(&event.id), hosts)?;
             }
             it
         }
@@ -633,6 +643,7 @@ pub fn change_state(
     to: State,
     until: Option<Timestamp>,
     state_event: Option<&str>,
+    hosts: &[String],
 ) -> Result<()> {
     it.state = to;
     it.state_event = state_event.map(str::to_string);
@@ -642,7 +653,7 @@ pub fn change_state(
     if to.is_closed() {
         it.closed_at = Some(now);
     }
-    validate::check_item(it)?;
+    validate::check_item(it, hosts)?;
     it.save(conn)?;
     if to.is_closed() {
         // Close the gap it left.
@@ -657,7 +668,13 @@ pub fn change_state(
 /// has no decision; the thread keeps both), and so is what it waited on. `state_event` becomes
 /// this event, so a late receipt or decision for an older action on the item is refused as
 /// superseded. `alerted_at` stays: the user's own move interrupts nobody.
-fn reopen(conn: &Connection, now: Timestamp, it: &mut Item, event_id: &str) -> Result<()> {
+fn reopen(
+    conn: &Connection,
+    now: Timestamp,
+    it: &mut Item,
+    event_id: &str,
+    hosts: &[String],
+) -> Result<()> {
     it.state = State::Open;
     it.state_event = Some(event_id.to_string());
     it.version += 1;
@@ -667,7 +684,7 @@ fn reopen(conn: &Connection, now: Timestamp, it: &mut Item, event_id: &str) -> R
     it.decision = None;
     it.receipt = None;
     ops::clear_waiting(it);
-    validate::check_item(it)?;
+    validate::check_item(it, hosts)?;
     it.save(conn)?;
     ops::place(conn, now, &it.id, None)?;
     *it = store::item(conn, &it.id)?.expect("item still there");
@@ -729,6 +746,7 @@ fn move_in_queue(
     it: &Item,
     neighbour: Option<Neighbour>,
     level: Option<UrgencyLevel>,
+    hosts: &[String],
 ) -> Result<Moved> {
     let target = level.unwrap_or(it.urgency.level);
     let new_level = (target != it.urgency.level).then_some(target);
@@ -773,7 +791,7 @@ fn move_in_queue(
         };
         moved.version += 1;
         moved.updated_at = now;
-        validate::check_item(&moved)?;
+        validate::check_item(&moved, hosts)?;
         moved.save(conn)?;
     }
     let to = match neighbour {
@@ -861,15 +879,21 @@ pub fn decide(
     text: String,
     via: DecisionVia,
     state_event: Option<&str>,
+    hosts: &[String],
 ) -> Result<()> {
     it.decision = Some(Decision { text, at: now, via });
-    change_state(conn, now, it, State::Decided, None, state_event)
+    change_state(conn, now, it, State::Decided, None, state_event, hosts)
 }
 
 /// The user's own item: kind do, an ordinary ranked item at the top of the `whenever` level
 /// (slice 7: there is no unranked item any more). The agent receives the add event and may
 /// move it; the user can move it at once.
-fn add_user_item(conn: &Connection, now: Timestamp, event: &Event) -> Result<Item> {
+fn add_user_item(
+    conn: &Connection,
+    now: Timestamp,
+    event: &Event,
+    hosts: &[String],
+) -> Result<Item> {
     let s = |k: &str| event.payload.get(k).and_then(Value::as_str);
     let title = s("title").unwrap_or_default().trim().to_string();
     let why = s("note").map(why_from_note).filter(|w| !w.is_empty());
@@ -913,7 +937,7 @@ fn add_user_item(conn: &Connection, now: Timestamp, event: &Event) -> Result<Ite
         waiting_since: None,
         content_rev: 1,
     };
-    validate::finish_item(&mut it)?;
+    validate::finish_item(&mut it, hosts)?;
     // The scan saw the note as typed; the why is that note re-spaced and cut, which can turn
     // text the scan let pass into a match. Scan what will be shown, before either record.
     for (field, text) in [("payload.title", &it.title), ("payload.note", &it.why)] {

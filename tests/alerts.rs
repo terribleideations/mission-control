@@ -118,6 +118,7 @@ fn user_action(dir: &Path, n: u32, t: EventType, item: &str, payload: Value) -> 
                 Device::Mac,
                 input,
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();
@@ -289,8 +290,10 @@ fn after_five_minutes_without_activity_an_alert_says_the_user_is_away() {
     let t0 = Timestamp::now();
     let add = |s: &mut Store, at: Timestamp, title: &str| -> Value {
         let input = mc::validate::read_new_item(now_body(title, Some(1)), false).unwrap();
-        s.write_at(at, |tx, now| mc::ops::add(tx, now, input))
-            .unwrap()["alert"]
+        s.write_at(at, |tx, now| {
+            mc::ops::add(tx, now, input, &mc::config::default_link_hosts())
+        })
+        .unwrap()["alert"]
             .clone()
     };
     // No activity ever recorded: away.
@@ -323,7 +326,7 @@ fn after_five_minutes_without_activity_an_alert_says_the_user_is_away() {
     let input = mc::validate::read_new_item(do_body("last", None), false).unwrap();
     let out = s
         .write_at(t0.plus(Duration::seconds(900)), |tx, now| {
-            mc::ops::add(tx, now, input)
+            mc::ops::add(tx, now, input, &mc::config::default_link_hosts())
         })
         .unwrap();
     assert_eq!(
@@ -466,7 +469,7 @@ fn check_finds_a_bad_terminal() {
             .unwrap();
         c.execute_batch(sql).unwrap();
         drop(c);
-        let got = mc::check::check_dir(&dir).unwrap();
+        let got = mc::check::check_dir(&dir, &mc::config::default_link_hosts()).unwrap();
         assert!(got.iter().any(|p| p.contains(want)), "{sql}: {got:#?}");
     }
 }
@@ -656,6 +659,7 @@ fn a_general_thread_unknown_shows_on_its_message_and_in_the_header() {
                 seen_version: None,
             },
             std::path::Path::new("/nonexistent"),
+            &mc::config::default_link_hosts(),
         )
     })
     .unwrap();

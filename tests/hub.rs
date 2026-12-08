@@ -454,9 +454,13 @@ async fn stream_pushes_an_item_added_by_mc_within_two_seconds() {
     let first = st.state_where(Duration::from_secs(2), |_| true).await;
     assert!(state_queue_ids(&first).is_empty());
 
+    // Another process, the real `mc`, writes while the hub holds the store.
     let dir = hub.dir.clone();
     let id = tokio::task::spawn_blocking(move || {
-        add(&dir, &add_body("review", "FF-9 Review the gateway"))
+        let body = add_body("review", "FF-9 Review the gateway").to_string();
+        let (code, out, _) = mc_bin_in(&dir, &["item", "add"], &body);
+        assert_eq!(code, 0, "{out}");
+        out["item"]["id"].as_str().unwrap().to_string()
     })
     .await
     .unwrap();
@@ -1034,7 +1038,7 @@ fn seed_items(dir: &std::path::Path, n: usize, from: usize) {
                     add_body("do", &format!("Filler item {i} to make the queue long")),
                     false,
                 )?;
-                mc::ops::add(tx, now, input)?;
+                mc::ops::add(tx, now, input, &mc::config::default_link_hosts())?;
             }
             Ok(())
         })

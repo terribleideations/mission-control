@@ -936,6 +936,7 @@ fn two_adds_with_one_title_in_one_millisecond_stay_apart() {
                     Device::Mac,
                     input,
                     std::path::Path::new("/nonexistent"),
+                    &mc::config::default_link_hosts(),
                 )
             })
             .unwrap()
