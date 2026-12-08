@@ -216,8 +216,10 @@ let code = 1;
 // store has the change first), as on a slow machine. MC_CHECK_SETTLE=0: no settled() (below),
 // to show what it is for. Both for checking the check; a normal run uses neither.
 const slowMs = Number(process.env.MC_CHECK_SLOW || 0);
+// MC_CHECK_CPU=<n>: the page runs n times slower (CDP CPU throttling), as on a slow CI runner.
+const cpuRate = Number(process.env.MC_CHECK_CPU || 0);
 const settleOn = process.env.MC_CHECK_SETTLE !== '0';
-const capMin = slowMs ? 30 : 10;
+const capMin = slowMs || cpuRate > 1 ? 30 : 10;
 const deadline = setTimeout(() => {
   console.error('browser-check: the run took over ' + capMin + ' minutes');
   // A run cut short ends with a FAILED line too, so it never looks unfinished.
@@ -343,26 +345,27 @@ try {
   // settled(): before the check acts on the page, the page has no request in flight (an action
   // the store already has may still be waiting for its answer, and the page ignores input
   // while it is busy). Skipped while a case holds or fakes requests on purpose: there the
-  // busy page is what it checks. It only waits; a page that never settles is logged, and the
-  // case's own check decides.
+  // busy page is what it checks. A page with a request in flight for 15 s is a failure of its
+  // own ("the page settled before <step>").
   const deliberate = () => !!(delayEvents || delayAnswers || failEvents || fakeEvents);
-  const settled = async () => {
+  const settled = async (step) => {
     if (!settleOn || deliberate()) return true;
     for (let t = 0; t < 15000; t += 25) {
       const r = await rawSend('Runtime.evaluate', { expression: 'window.__inflight || 0', returnByValue: true });
       if (!r.result || r.result.exceptionDetails || r.result.result.value === 0) return true;
       await sleep(25);
     }
-    console.log('  (timed out waiting for the page to settle)');
+    console.log('  (timed out waiting for the page to settle before ' + step + ')');
+    ok('the page settled before ' + step, false, null);
     return false;
   };
   const acts = (method, p) => (method === 'Input.dispatchMouseEvent' && p && p.type === 'mousePressed') || (method === 'Input.dispatchTouchEvent' && p && p.type === 'touchStart');
   const send = async (method, params) => {
-    if (acts(method, params)) await settled();
+    if (acts(method, params)) await settled(params.type === 'touchStart' ? 'a touch' : 'a mouse press');
     return rawSend(method, params);
   };
   const js = async (expr) => {
-    if (/\.click\(|requestSubmit\(|dispatchEvent\(/.test(expr)) await settled();
+    if (/\.click\(|requestSubmit\(|dispatchEvent\(/.test(expr)) await settled('a script click: ' + expr.replace(/\s+/g, ' ').slice(0, 80));
     const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true });
     if (r.result.exceptionDetails) throw new Error(expr + ' -> ' + JSON.stringify(r.result.exceptionDetails));
     return r.result.result.value;
@@ -385,12 +388,17 @@ try {
   const focused = () => js(`(() => { const a = document.activeElement; if (!a || a === document.body) return 'body'; if (a.classList.contains('reply')) return (a.closest('#general') ? 'general' : 'card:' + document.getElementById('card').dataset.item) + (a.readOnly ? ':ro' : ''); return a.tagName + (a.id ? '#' + a.id : '') + (a.dataset.action ? '[' + a.dataset.action + ']' : ''); })()`);
   const text = (sel) => js(`(() => { const b = document.querySelector(${JSON.stringify(sel)}); return b && !b.closest('[hidden]') ? b.innerText : null; })()`);
   const card = () => js(`document.getElementById('card').dataset.item`);
-  const waitFor = async (what, f, ms = 4000) => {
+  // Waits up to `ms` for `f`. A wait that times out is a failure of its own ("waited for
+  // <what>"), so a case can never pass on a wait that proved nothing; `{ optional: true }`
+  // (in place of or after `ms`) marks one whose timeout is meant. Returns whether it came.
+  const waitFor = async (what, f, ms = 4000, opts = {}) => {
+    if (typeof ms === 'object') [ms, opts] = [4000, ms];
     for (let t = 0; t < ms; t += 100) {
       if (await f()) return true;
       await sleep(100);
     }
     console.log('  (timed out waiting for', what + ')');
+    if (!opts.optional) ok('waited for ' + what, false, null);
     return false;
   };
   // Doing and Up next only (Later and Recently closed rows share the .row class).
@@ -439,7 +447,7 @@ try {
     await click(sel);
   };
   const typeInto = async (sel, v) => {
-    await settled();
+    await settled('typing into ' + sel);
     return typeIntoNow(sel, v);
   };
   const typeIntoNow = (sel, v) => js(`(() => { const t = document.querySelector(${JSON.stringify(sel)}); t.focus(); t.value = ${JSON.stringify(v)}; t.dispatchEvent(new Event('input')); return t.value; })()`);
@@ -453,6 +461,7 @@ try {
   const findEvent = (pred) => (inbox().events || []).find(pred);
 
   await send('Page.enable');
+  if (cpuRate > 1) await send('Emulation.setCPUThrottlingRate', { rate: cpuRate });
   const fetchPatterns = [{ urlPattern: '*/events*', requestStage: 'Request' }, { urlPattern: '*/presence*', requestStage: 'Request' }].concat(slowMs ? [{ urlPattern: '*/events*', requestStage: 'Response' }] : []);
   await send('Fetch.enable', { patterns: fetchPatterns });
   // Notification permission starts undecided; the page's first click asks, and the answer is yes.
@@ -728,7 +737,7 @@ try {
   const k1 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test one', why: 'keys', urgency: { level: 'whenever' } })).item.id;
   const k2 = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Key test two', why: 'keys', urgency: { level: 'whenever' } })).item.id;
   const key = async (k, mods, extra) => {
-    await settled();
+    await settled('the key ' + k);
     return Promise.all(['keyDown', 'keyUp'].map((type) => send('Input.dispatchKeyEvent', Object.assign({ type, key: k, modifiers: mods }, extra || {}))));
   };
   const enter = { code: 'Enter', windowsVirtualKeyCode: 13 };
@@ -1051,7 +1060,7 @@ try {
     const press = (a) => waitFor('button ' + a, async () => click(`#card [data-action=${a}]`));
     const becomes = async (id, st) => {
       const got = await waitFor(id + ' ' + st, async () => stateOf(id) === st, 6000);
-      if (got) await settled();
+      if (got) await settled('the step after ' + id + ' became ' + st);
       return got;
     };
     const blur = () => js('document.activeElement && document.activeElement.blur()');
@@ -1150,7 +1159,7 @@ try {
     await typeInto('#add-title', 'Undo: added here');
     await js(`document.getElementById('add').requestSubmit()`);
     await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
-    await settled();
+    await settled('the step after the Add');
     n0 = sent().length;
     await Z();
     await sawFlash('Add can\'t be undone');
@@ -1294,18 +1303,25 @@ try {
     const dFrom = await rowAt(y2);
     const dTo = await rowAt(y1);
     const dMouse = (type, x, y, extra) => send('Input.dispatchMouseEvent', Object.assign({ type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, pointerType: 'mouse' }, extra || {}));
+    // What the drag saw, for the failure's detail: the rows where measured and at the press, the
+    // order, and whether the drag started.
+    const upOrder = () => js(`[...document.querySelectorAll('#upnext .row .row-id')].map((x) => x.innerText)`);
+    const dSeen = { measured: { from: dFrom, to: dTo }, order0: await upOrder() };
     await dMouse('mouseMoved', dFrom.x, dFrom.y, { buttons: 0 });
     await dMouse('mousePressed', dFrom.x, dFrom.y);
+    dSeen.atPress = { from: await rowAt(y2), to: await rowAt(y1), under: await js(`(() => { const e = document.elementFromPoint(${dFrom.x}, ${dFrom.y}); const r = e && e.closest('.row'); return r ? r.querySelector('.row-id').innerText : (e ? e.tagName : null); })()`) };
     for (let i = 1; i <= 6; i++) await dMouse('mouseMoved', dFrom.x, Math.round(dFrom.y + ((dTo.top + 2 - dFrom.y) * i) / 6));
+    dSeen.started = await js(`({ dragOn: document.getElementById('upnext').classList.contains('drag-on'), held: (document.querySelector('#upnext li.dragging') || {}).dataset ? document.querySelector('#upnext li.dragging').dataset.item : null, lines: document.querySelectorAll('#upnext .drop-before, #upnext .drop-after').length })`);
     await dMouse('mouseReleased', dFrom.x, dTo.top + 2);
+    dSeen.order1 = await upOrder();
     await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
-    await settled();
+    await settled('the step after the drag');
     n0 = sent().length;
     await blur();
     await Z();
     await sawFlash('Undid Done on ' + x1);
     const xStep = sent().slice(n0).map((r) => r.body);
-    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y1) === unRank(y2) + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep });
+    ok('UN ⌘Z after a Done and then a drag undoes the Done; the drag stays', stateOf(x1) === 'open' && unRank(y1) === unRank(y2) + 1 && xStep[0].type === 'reopen' && xStep[0].payload.undoes === x1Done.id && !xStep.some((b) => b.itemId === y2), { x1: stateOf(x1), ranks: [unRank(y2), unRank(y1), y1Rank], steps: xStep, ids: { x1, y1, y2 }, dSeen });
 
     // A follow-up step the hub refuses: the note says where the item ended up.
     const f1 = unAdd('Undo: the start is refused');
@@ -1413,7 +1429,7 @@ try {
     await typeInto(dwBox, 'Go with the second one');
     await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
     await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.itemId === dw1 && m.text === 'Go with the second one'));
-    await settled();
+    await settled('the step after the reply');
     await click('#card .card-composer [data-action=decide]');
     await waitFor(dw1 + ' decided', async () => stateOf(dw1) === 'decided');
     // In Waiting: the decided question's card.
@@ -1917,6 +1933,7 @@ try {
   await waitFor('card back on ' + target, async () => (await card()) === target);
   await click(moreBtn);
   await waitFor('its row', async () => (await rowBadge(qItem)) === '2');
+  await waitFor('the title counts it', async () => (await tCount()) === 2);
   ok('W Show all: its row shows 2 and the title counts it', (await rowBadge(qItem)) === '2' && (await tCount()) === 2, { row: await rowBadge(qItem), title: await title() });
   await collapse();
   await waitFor('collapsed', async () => (await tCount()) === 0);
@@ -2739,20 +2756,21 @@ try {
   await send('Page.reload');
   await waitFor('403 screen', async () => (await text('#gate')) !== null);
   await shot('phone-403');
-  const gate = () => js(`(() => { const g = document.getElementById('gate'), r = g.getBoundingClientRect(); return { shown: !g.hidden, full: Math.round(r.width) === 390 && Math.round(r.height) === 844, title: document.getElementById('gate-title').innerText, text: document.getElementById('gate-text').innerText }; })()`);
+  // Null while a reload has no #gate yet.
+  const gate = () => js(`(() => { const g = document.getElementById('gate'); if (!g || !document.getElementById('gate-title')) return null; const r = g.getBoundingClientRect(); return { shown: !g.hidden, full: Math.round(r.width) === 390 && Math.round(r.height) === 844, title: document.getElementById('gate-title').innerText, text: document.getElementById('gate-text').innerText }; })()`);
   let g = await gate();
-  ok('P a 403 shows a full-screen message, and the token is kept', g.shown && g.full && g.title === 'Not paired for this address' && /mc open/.test(g.text) && (await js(`localStorage.getItem('mc.token')`)) === token, g);
+  ok('P a 403 shows a full-screen message, and the token is kept', !!g && g.shown && g.full && g.title === 'Not paired for this address' && /mc open/.test(g.text) && (await js(`localStorage.getItem('mc.token')`)) === token, g);
   fakeStream = { status: 403, body: { error: "not the user's tailnet identity" } };
   await send('Page.reload');
-  await waitFor('403 login screen', async () => (await gate()).title === 'Not this account');
+  await waitFor('403 login screen', async () => ((await gate()) || {}).title === 'Not this account');
   g = await gate();
-  ok('P a 403 for the tailnet login says to switch Tailscale accounts', g.shown && /Tailscale/.test(g.text), g);
+  ok('P a 403 for the tailnet login says to switch Tailscale accounts', !!g && g.shown && /Tailscale/.test(g.text), g);
   fakeStream = { status: 401, body: { error: 'not paired; run mc open' } };
   await send('Page.reload');
-  await waitFor('401 screen', async () => (await gate()).title === 'Not paired');
+  await waitFor('401 screen', async () => ((await gate()) || {}).title === 'Not paired');
   await shot('phone-401');
   g = await gate();
-  ok('P a 401 shows the full-screen "Not paired" message', g.shown && g.full && /mc open/.test(g.text), g);
+  ok('P a 401 shows the full-screen "Not paired" message', !!g && g.shown && g.full && /mc open/.test(g.text), g);
   fakeStream = null;
   await send('Fetch.enable', { patterns: fetchPatterns });
   await js(`localStorage.setItem('mc.token', ${JSON.stringify(token)})`);
@@ -4318,7 +4336,7 @@ try {
     await waitFor('the last row first of Whenever', async () => (await pdFirstIn('whenever')) === last);
     // The page draws the move before the hub has saved it.
     await waitFor('the move saved', async () => pdRanks(last).length === 1, 10000);
-    await settled();
+    await settled('the step after the move');
     ok('PD held near the top edge, the list scrolls, and a row from the bottom of a long list reaches the top, where the gap was', syBottom > 500 && scrolled && syTop < syBottom - 500 && gapOk(g5) && g5.before === '#whenever' && (await landedAt(last, g5)) && (await pdFirstIn('whenever')) === last && pdRanks(last).length === 1 && pdRanks(last)[0].payload.position === wRank && pdItem(last).urgency.level === 'whenever', { syBottom, syTop, scrolled, g5, ev: pdRanks(last)[0], wRank, n: pdRanks(last).length, level: pdItem(last).urgency.level, first: await pdFirstIn('whenever'), landed: await landedAt(last, g5), order: (await order()).slice(0, 8) });
 
     await send('Emulation.setTouchEmulationEnabled', { enabled: false });

@@ -25,7 +25,7 @@ Exit codes:
 - `MC_CHECK_TMP=<dir>` (optional) sets where the temp folder goes. The default is the OS temp folder. Keep the path short: the hub's Unix socket path must fit in 104 bytes.
 - `MC_CHECK_ACCENT=#rrggbb` (optional) runs the page with that accent in the settings file instead of the default #3ee08f. Every check runs; the ones about the accent (the theme check in V, the green ring, every contrast check) then test that theme. `MC_CHECK_ACCENT=#b79bff` is the second accent the second copy was checked with.
 - `MC_CHECK_SHOTS=<dir>` (optional) also saves a few screenshots there (a card, the status detail, General, the scrolled list, 380 px, a doc, the alert banner `alert-banner` and the phone strip `alert-strip-phone`, and the pictures: `pic-wide-thread`, `pic-wide-full`, `pic-wide-general`, `pic-wide-expired`, `pic-phone-thread`, `pic-phone-full`; the user's: `links-wide`, `attach-wide-box`, `attach-wide-thread`, `decision-pic-wide`, `attach-phone-box`, `attach-phone-thread`; slice 7's levels: `levels-mac`, `level-menu`, `level-set-by-you`, `phone-levels`, `phone-level-menu`), to look at the page.
-- `MC_CHECK_SLOW=<ms>` (optional, for checking the check) holds every answer to a `POST /events` that long before the page gets it, as a slow machine does: the store has the change first. The run's limit is then 30 minutes instead of 10. `MC_CHECK_SETTLE=0` (the same) turns `settled()` off. With both, the cases that act on the page while it is still waiting for an answer fail, as they did on the CI runner.
+- `MC_CHECK_SLOW=<ms>` (optional, for checking the check) holds every answer to a `POST /events` that long before the page gets it, as a slow machine does: the store has the change first. The run's limit is then 30 minutes instead of 10. `MC_CHECK_SETTLE=0` (the same) turns `settled()` off. `MC_CHECK_CPU=<n>` (the same) runs the page n times slower through Chrome's CPU throttling, as on a slow CI runner; the limit is then 30 minutes too. With both, the cases that act on the page while it is still waiting for an answer fail, as they did on the CI runner.
 
 ## Waiting for the page: `settled()`
 
@@ -34,7 +34,11 @@ The hub saves an action before the page has its answer, and the page ignores inp
 - The injected script wraps `window.fetch` and counts the page's requests, the stream's excepted. One counts until the page has read its answer and one task more, so what the page does with it (busy cleared, the undo recorded, the render) has happened. An answer the page never reads stops counting after 1 s.
 - It runs before every action the check takes on the page: a mouse press, a touch start, a key, `typeInto`, and any script it runs that clicks, submits or dispatches an event. And after the store-polling waits for the page's own actions (`becomes` and a few others).
 - It is skipped while a case holds or fakes requests on purpose (`delayEvents`, `delayAnswers`, `failEvents`, `fakeEvents`): there the busy page is what the case checks.
-- It only waits. If the page never settles it says so, and the case's own check decides. Nothing is retried.
+- It only waits; nothing is retried. A page that still has a request in flight after 15 s is a failure of its own, `the page settled before <step>`.
+
+## A wait that times out fails
+
+`waitFor(what, f, ms)` waits up to `ms` (4 s by default) for `f`. If it times out, the check prints `(timed out waiting for <what>)` and adds a failure, `waited for <what>`, so a case can never pass on a wait that proved nothing. A wait whose timeout is meant takes `{ optional: true }`; none does now. A clean run has no timeouts, so its total is the number of cases; a failed run's total also counts the waits that timed out.
 
 ## What it starts, and cleans up
 
