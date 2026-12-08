@@ -33,6 +33,7 @@ mod stream;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -72,6 +73,48 @@ pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 /// fail, as a database error would.
 pub type SendFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// How many passes each of the hub's background loops has finished. A test that checks that
+/// something does not happen waits for passes of the loop that would do it, not for seconds.
+/// Nothing in the hub reads them.
+#[derive(Debug, Default)]
+pub struct Passes {
+    /// [`adapter::delivery_loop`]: one per round, whether or not an agent is connected.
+    pub delivery: AtomicU64,
+    /// The stream's poller: one per poll of the store.
+    pub poll: AtomicU64,
+    /// The agent status loop: one per run of the status command, its result recorded.
+    pub status: AtomicU64,
+    /// The deferral timer.
+    pub deferral: AtomicU64,
+    /// The docs and pictures purge timer.
+    pub docs_purge: AtomicU64,
+    /// The adapter connections' watchers: one per check that keeps a connection (its
+    /// heartbeat sent).
+    pub adapter_watch: AtomicU64,
+    /// Adapter connections opened: one per well-formed `GET /adapter`, counted before it waits
+    /// for the delivery lock.
+    pub adapter_opens: AtomicU64,
+    /// The agent connections' setups (ping, then replay): one per setup that ended, however
+    /// it ended.
+    pub setups: AtomicU64,
+    /// TCP connections accepted, counted before each waits for a slot under the cap.
+    pub accepted: AtomicU64,
+    /// TCP connections given a slot under the cap.
+    pub served: AtomicU64,
+    /// TCP connections that ended, their slot free again.
+    pub closed: AtomicU64,
+    /// Requests the guard let through to their route.
+    pub admitted: AtomicU64,
+    /// Writes to the store begun ([`Hub::write`]), counted before each waits for the lock.
+    pub writes: AtomicU64,
+}
+
+impl Passes {
+    pub(crate) fn done(counter: &AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The hub's settings. [`Config::new`] gives the production values.
 #[derive(Clone)]
 pub struct Config {
@@ -87,6 +130,9 @@ pub struct Config {
     pub refresh_interval: Duration,
     /// Delivery: the quiet period for burst actions and the idle re-send interval.
     pub delivery: channel::Timing,
+    /// How often the delivery loop looks for due events. `None` (production): a quarter of
+    /// the shorter of the quiet period and the re-send interval, from 50 ms to 1 s.
+    pub delivery_tick: Option<Duration>,
     /// Heartbeats to the adapter; 3 of them without hearing from it drop the connection.
     pub adapter_heartbeat: Duration,
     /// How often the agent status command runs.
@@ -111,6 +157,8 @@ pub struct Config {
     pub prune_interval: Duration,
     /// Tests only; None in production.
     pub send_fault: Option<SendFault>,
+    /// The loops' pass counts ([`Passes`]), for tests.
+    pub passes: Arc<Passes>,
     /// Phone access (`MC_PHONE_HOST` and `MC_TAILSCALE_LOGIN`); `None`: none at all.
     pub phone: Option<Phone>,
     /// The names, pictures, accent and link hosts the page shell is made from
@@ -127,6 +175,7 @@ impl Config {
             heartbeat_interval: Duration::from_secs(15),
             refresh_interval: Duration::from_secs(60),
             delivery: channel::Timing::default(),
+            delivery_tick: None,
             adapter_heartbeat: Duration::from_secs(15),
             status_interval: Duration::from_secs(10),
             status_cmd: DEFAULT_STATUS_CMD.to_string(),
@@ -138,6 +187,7 @@ impl Config {
             docs_purge_interval: Duration::from_secs(3600),
             prune_interval: Duration::from_secs(24 * 3600),
             send_fault: None,
+            passes: Arc::default(),
             phone: None,
             settings: crate::config::Settings::builtin(dir.clone()),
             dir,
@@ -346,6 +396,8 @@ pub(crate) struct Hub {
     agent: Mutex<channel::AgentState>,
     session: String,
     timing: channel::Timing,
+    delivery_tick: Option<Duration>,
+    passes: Arc<Passes>,
     adapter_heartbeat: Duration,
     ping_wait: Duration,
     send_fault: Option<SendFault>,
@@ -391,6 +443,7 @@ impl Hub {
         f: impl FnOnce(&rusqlite::Transaction<'_>, Timestamp) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<T> {
         let hub = self.clone();
+        Passes::done(&hub.passes.writes);
         tokio::task::spawn_blocking(move || {
             let mut store = hub
                 .store
@@ -412,6 +465,7 @@ impl Hub {
 struct Capped {
     inner: TcpListener,
     permits: Arc<Semaphore>,
+    passes: Arc<Passes>,
 }
 
 impl axum::serve::Listener for Capped {
@@ -420,16 +474,19 @@ impl axum::serve::Listener for Capped {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = axum::serve::Listener::accept(&mut self.inner).await;
+        Passes::done(&self.passes.accepted);
         let permit = self
             .permits
             .clone()
             .acquire_owned()
             .await
             .expect("the semaphore is never closed");
+        Passes::done(&self.passes.served);
         (
             CappedIo {
                 io,
                 _permit: permit,
+                passes: self.passes.clone(),
             },
             addr,
         )
@@ -443,6 +500,13 @@ impl axum::serve::Listener for Capped {
 struct CappedIo {
     io: TcpStream,
     _permit: OwnedSemaphorePermit,
+    passes: Arc<Passes>,
+}
+
+impl Drop for CappedIo {
+    fn drop(&mut self) {
+        Passes::done(&self.passes.closed);
+    }
 }
 
 impl AsyncRead for CappedIo {
@@ -566,6 +630,8 @@ pub async fn serve_locked(
         agent: Mutex::new(channel::AgentState::Down),
         session: cfg.session.clone(),
         timing: cfg.delivery,
+        delivery_tick: cfg.delivery_tick,
+        passes: cfg.passes.clone(),
         adapter_heartbeat: cfg.adapter_heartbeat,
         ping_wait: cfg.ping_wait,
         send_fault: cfg.send_fault.clone(),
@@ -595,13 +661,18 @@ pub async fn serve_locked(
     let listener = Capped {
         inner: listener,
         permits: permits.clone(),
+        passes: cfg.passes.clone(),
     };
     let on_socket = axum::serve(socket, socket_router(hub.clone()));
     let on_tcp = axum::serve(listener, router(hub.clone(), guard::Place::Local));
     let on_phone = async move {
         match phone {
             Some(inner) => {
-                let l = Capped { inner, permits };
+                let l = Capped {
+                    inner,
+                    permits,
+                    passes: hub.passes.clone(),
+                };
                 axum::serve(l, router(hub, guard::Place::Phone)).await
             }
             None => std::future::pending().await,
@@ -782,6 +853,7 @@ async fn docs_purge_loop(hub: Arc<Hub>, every: Duration) {
         if let Err(e) = r {
             eprintln!("{}", json!({ "error": format!("docs purge: {e}") }));
         }
+        Passes::done(&hub.passes.docs_purge);
     }
 }
 
@@ -892,6 +964,7 @@ async fn deferral_loop(hub: Arc<Hub>, every: Duration) {
         if let Err(e) = r {
             eprintln!("{}", json!({ "error": format!("deferral timer: {e}") }));
         }
+        Passes::done(&hub.passes.deferral);
     }
 }
 

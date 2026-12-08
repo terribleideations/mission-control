@@ -1002,3 +1002,12 @@ Signed off by the design session (test speed, part B). Each program launch costs
 - The settings are per run: the link hosts reach validation, `mc check`, the hub's integrity check and the doc renderer as an argument (the hub keeps the list from its `Config`). There is no `config::install`.
 - `mc serve` writes its `listening` line to the stream it is given. `mc channel` (the adapter) talks MCP on the process's own stdin and stdout; its timings (`MC_ADAPTER_*_MS`) and the hub's status command (`MC_AGENT_STATUS_CMD`) come from `Env`.
 - Tests use `common::mc` / `mc_in` (in-process, `MC_CONFIG=none`, the store at the TempDir, the zone UTC). The real binary stays (`mc_bin`, `mc_bin_in` and a few local helpers) for: `mc serve` and `mc channel`; `mc` writing and reading while a hub or another writer holds the store; a settings-file mistake with its file and line, and the flag/env/file/default order; every exit code (`tests/cli.rs`); stdout as one JSON object with the QR on stderr (`mc pair --phone`); and the zone read from `TZ` (`tests/waiting.rs`).
+
+## Tests do not wait for time to pass
+
+Signed off by the design session (test speed, part C).
+
+- A test that checks something does not happen waits for passes of the loop that would do it, not for seconds. The hub counts them in `hub::Passes` (`Config::passes`): the delivery, poll, status, deferral and purge loops, the adapter watcher's checks, adapter connections opened and setups ended, TCP connections accepted, served and closed, requests the guard let in, and store writes begun. Nothing in the hub reads them. `TestHub::after_passes(loop, n)` waits for `n` (at least 2) more passes; `TestHub::reach` waits for a count.
+- A wait for something that must happen ends as soon as it does; its bound (`PATIENT`, 60 s) only matters on failure.
+- Time the hub judges by (quiet periods, re-sends, expiry) moves with `TestHub::advance`, not by sleeping. The test hubs' delivery tick is 50 ms (`Config::delivery_tick`; `None`, the production tick, in the burst test, which checks it).
+- Still real time: SQLite's busy wait in the store's lock tests, the 5 ms pauses that give two writes different timestamps, and the hub, adapter and watcher processes the tests start.

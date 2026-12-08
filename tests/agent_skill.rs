@@ -349,9 +349,11 @@ fn the_watcher_keeps_its_deadline_over_a_restart() {
         std::thread::sleep(Duration::from_millis(20));
     }
     stop(child);
-    let first = w.deadline();
     // A restart a few seconds later keeps the deadline it had, rather than starting a new hour.
-    std::thread::sleep(Duration::from_millis(2100));
+    // "A few seconds later" without waiting: the deadline moves 5 s earlier, as if it had been
+    // set 5 s ago; a new hour from now could not equal it.
+    let first = w.deadline() - 5;
+    fs::write(w.state.join("next-sweep"), first.to_string()).unwrap();
     let mut child = w.start(&["3600"]);
     w.stays_quiet(&mut child, 2);
     stop(child);

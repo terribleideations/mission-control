@@ -785,10 +785,11 @@ async fn state_carries_the_docs_count_and_newest_time() {
     let mut st = Stream::open(hub.port, stream_req(&hub, &mac)).await;
     st.state_where(Duration::from_secs(5), |v| v["docs"]["count"] == 0)
         .await;
-    // Once the hub's own startup writes have settled (the status poller's first result), a
-    // doc written straight into the folder, with no store connection at all: the live view
-    // follows the folder itself within a poll or two, not only a commit.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Once the hub's own startup writes have settled (the status poller's first result, then
+    // two polls that see it), a doc written straight into the folder, with no store connection
+    // at all: the live view follows the folder itself within a poll or two, not only a commit.
+    hub.reach(Loop::Status, 1).await;
+    hub.after_passes(Loop::Poll, 2).await;
     st.drain();
     fs::write(hub.dir.join("docs/plan.md"), "# Plan\n").unwrap();
     let v = st

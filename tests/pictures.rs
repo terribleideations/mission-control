@@ -656,7 +656,7 @@ async fn a_picture_expiring_while_the_hub_runs_goes_within_the_purge_interval() 
     let path = format!("/uploads/{name}");
     assert_eq!(hub.get(&path, Some(&token)).await.status, 200);
     hub.advance(6 * DAY);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub.after_passes(Loop::DocsPurge, 2).await;
     assert_eq!(hub.get(&path, Some(&token)).await.status, 200);
     assert!(hub.dir.join("uploads").join(&name).exists());
     // Past its 7 days: not served at once, and removed by the timer.

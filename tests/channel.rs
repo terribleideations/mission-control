@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::hub::*;
@@ -24,11 +25,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 /// Appears in every seeded item's title, why and link, and must never reach the session.
 const MARKER: &str = "zq7MARKERx41";
 
-/// The bound on a wait for something that must happen (a response, a send the hub has
-/// recorded). The wait ends as soon as it does; the bound only matters when it never comes, so
-/// it is long enough for a loaded machine (spawning `mc channel`, the delivery loop's tick).
-/// Waits that assert nothing arrives keep their own short windows.
-const PATIENT: Duration = Duration::from_secs(60);
+// Waits for something that must happen are bounded by `PATIENT` (common/hub.rs), long enough
+// for a loaded machine: they end as soon as it does. A check that nothing arrives waits for
+// rounds of the hub's loop that would send it ([`Adapter::nothing_more`]), not for seconds.
 
 // ---------------------------------------------------------------------------------------------
 // The adapter under test, driven as an MCP client
@@ -40,6 +39,8 @@ struct Adapter {
     /// Notifications read while waiting for a response, in order; [`Adapter::note`] takes
     /// them first.
     pending: VecDeque<Value>,
+    /// Its stderr, a line each.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Adapter {
@@ -56,17 +57,49 @@ impl Adapter {
             .env_remove("MC_AGENT_STATUS_CMD")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("spawn mc channel");
         let stdin = child.stdin.take().unwrap();
         let out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = err.next_line().await {
+                log2.lock().unwrap().push(line);
+            }
+        });
         Adapter {
             child,
             stdin,
             out,
             pending: VecDeque::new(),
+            log,
+        }
+    }
+
+    /// Lines of its stderr so far that contain `what`.
+    fn logged(&self, what: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains(what))
+            .count()
+    }
+
+    /// Waits until `n` lines of its stderr contain `what`: the adapter's own loop, counted.
+    async fn until_logged(&self, what: &str, n: usize) {
+        let deadline = Instant::now() + PATIENT;
+        while self.logged(what) < n {
+            assert!(
+                Instant::now() < deadline,
+                "{n} lines with {what:?}: {:?}",
+                self.log.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -134,17 +167,36 @@ impl Adapter {
         Some(v["params"].clone())
     }
 
-    /// Every channel notification that arrives within `d`.
-    async fn notes_for(&mut self, d: Duration) -> Vec<Value> {
-        let deadline = Instant::now() + d;
+    /// The next `n` channel notifications.
+    async fn notes(&mut self, n: usize) -> Vec<Value> {
         let mut out = Vec::new();
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match self.note(left).await {
-                Some(n) => out.push(n),
-                None => break,
+        while out.len() < n {
+            match self.note(PATIENT).await {
+                Some(v) => out.push(v),
+                None => panic!("{} of {n} notifications: {out:#?}", out.len()),
             }
         }
         out
+    }
+
+    /// The notifications already on its stdout, without waiting.
+    async fn queued(&mut self) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some(n) = self.note(Duration::ZERO).await {
+            out.push(n);
+        }
+        out
+    }
+
+    /// Nothing more comes: two whole rounds of the hub's delivery loop record no send, and
+    /// nothing is waiting on the adapter's stdout. Replay on a connect is not a delivery round:
+    /// wait for the setup to end first ([`Loop::Setups`]).
+    async fn nothing_more(&mut self, hub: &TestHub, what: &str) {
+        let before = sends(&hub.dir);
+        hub.after_passes(Loop::Delivery, 2).await;
+        assert_eq!(sends(&hub.dir), before, "a send was recorded: {what}");
+        let late = self.queued().await;
+        assert!(late.is_empty(), "{what}: {late:#?}");
     }
 
     /// Handshake and the connect ping; returns the ping's event id.
@@ -281,6 +333,21 @@ fn stored_message(dir: &Path, item: Option<&str>, text: &str) -> String {
     id
 }
 
+/// Every send the hub has recorded, over all events (pings included).
+fn sends(dir: &Path) -> i64 {
+    export(dir)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["sendCount"].as_i64().unwrap_or(0))
+        .sum()
+}
+
+/// Moves the hub's clock past the quiet period, so a burst action is due on the next round.
+fn past_quiet(hub: &TestHub) {
+    hub.advance(mc::channel::Timing::default().quiet.unsigned_abs());
+}
+
 fn event_row(dir: &Path, id: &str) -> Value {
     export(dir)["events"]
         .as_array()
@@ -392,7 +459,7 @@ async fn events_saved_while_no_adapter_is_connected_arrive_on_connect_after_the_
     let e2 = act(&hub, &token, "start", Some("D-1"), json!({})).await;
     let e3 = message(&hub, &token, None, "third").await;
     // Nothing is connected, so nothing is sent.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub.after_passes(Loop::Delivery, 2).await;
     for e in [&e1, &e2, &e3] {
         let row = event_row(&hub.dir, e);
         assert_eq!(row["status"], json!("new"), "{row}");
@@ -400,9 +467,11 @@ async fn events_saved_while_no_adapter_is_connected_arrive_on_connect_after_the_
     }
 
     let (mut a, _ping) = ada(&hub).await;
-    let got = a.notes_for(Duration::from_secs(5)).await;
+    let got = a.notes(3).await;
     let ids: Vec<String> = got.iter().map(event_id).collect();
     assert_eq!(ids, vec![e1.clone(), e2.clone(), e3.clone()], "{got:#?}");
+    hub.reach(Loop::Setups, 1).await;
+    a.nothing_more(&hub, "only the three").await;
     // Exactly once: acked, and not sent again.
     for e in [&e1, &e2, &e3] {
         let row = event_row(&hub.dir, e);
@@ -425,7 +494,11 @@ async fn message_and_decide_go_at_once_and_other_actions_go_as_one_burst() {
             ("D-5", Kind::Do, State::Open),
             ("D-6", Kind::Do, State::Open),
         ],
-        Opts::default(),
+        // The production tick: a burst split across rounds shows a gap of one.
+        Opts {
+            delivery_tick: None,
+            ..Opts::default()
+        },
     )
     .await;
     let (mut a, _) = ada(&hub).await;
@@ -456,7 +529,8 @@ async fn message_and_decide_go_at_once_and_other_actions_go_as_one_burst() {
         t.elapsed()
     );
 
-    // Five actions 0.5 s apart: nothing until 3 s after the last, then all five together.
+    // Five actions 0.5 s apart on the hub's clock: nothing until 3 s after the last, then all
+    // five together.
     let mut sent = Vec::new();
     for (i, (t, id)) in [
         ("start", "D-2"),
@@ -469,24 +543,29 @@ async fn message_and_decide_go_at_once_and_other_actions_go_as_one_burst() {
     .enumerate()
     {
         if i > 0 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            hub.advance(Duration::from_millis(500));
         }
         sent.push(act(&hub, &token, t, Some(id), json!({})).await);
     }
+    // 1 s after the last on the hub's clock, 3 s after the first: inside the quiet period of
+    // the last only. Real time adds to the hub's clock too: the two rounds take up to 1.5 s
+    // at the production tick, which leaves 0.5 s.
+    hub.advance(Duration::from_secs(1));
+    a.nothing_more(&hub, "nothing inside the quiet period")
+        .await;
+    for e in &sent {
+        assert_eq!(event_row(&hub.dir, e)["sendCount"], json!(0));
+    }
+    hub.advance(Duration::from_secs(2));
     let last = Instant::now();
-    assert!(
-        a.note(Duration::from_millis(2500)).await.is_none(),
-        "nothing inside the quiet period"
-    );
     let mut got = Vec::new();
     let mut times = Vec::new();
     while got.len() < 5 {
-        let n = a.note(Duration::from_secs(5)).await.expect("the burst");
+        let n = a.note(PATIENT).await.expect("the burst");
         times.push(last.elapsed());
         got.push(event_id(&n));
     }
     assert_eq!(got, sent);
-    assert!(times[0] >= Duration::from_millis(2500), "{times:?}");
     // One delivery round: rounds are a tick apart (a quarter of the quiet period, 750 ms), so
     // a burst split across rounds shows a gap that long. Within a round each send is its own
     // write and the adapter acks each one, which under a loaded test run can add up past a
@@ -497,7 +576,7 @@ async fn message_and_decide_go_at_once_and_other_actions_go_as_one_burst() {
             "one burst, no gap of a delivery tick: {times:?}"
         );
     }
-    assert!(a.notes_for(Duration::from_secs(1)).await.is_empty());
+    a.nothing_more(&hub, "the burst, once").await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -558,14 +637,16 @@ async fn content_carries_ids_action_and_the_users_text_and_nothing_of_the_item()
     let mut all = vec![n.clone(), n2, n3, n4];
 
     let done = act(&hub, &token, "done", Some("D-3"), json!({})).await;
-    let n5 = a.note(Duration::from_secs(6)).await.unwrap();
+    past_quiet(&hub);
+    let n5 = a.note(PATIENT).await.unwrap();
     assert_eq!(n5["meta"]["event_id"], json!(done));
     assert_eq!(n5["content"], json!(r#"{"type":"done","item":"D-3"}"#));
     all.push(n5);
 
     // A reopen: the ids and the action, nothing else.
     let reopen = act(&hub, &token, "reopen", Some("D-3"), json!({})).await;
-    let n6 = a.note(Duration::from_secs(6)).await.unwrap();
+    past_quiet(&hub);
+    let n6 = a.note(PATIENT).await.unwrap();
     assert_eq!(n6["content"], json!(r#"{"type":"reopen","item":"D-3"}"#));
     assert_eq!(
         n6["meta"],
@@ -582,7 +663,8 @@ async fn content_carries_ids_action_and_the_users_text_and_nothing_of_the_item()
         json!({ "before": "D-3" }),
     )
     .await;
-    let n7 = a.note(Duration::from_secs(6)).await.unwrap();
+    past_quiet(&hub);
+    let n7 = a.note(PATIENT).await.unwrap();
     assert_eq!(n7["meta"]["event_id"], json!(moved));
     assert_eq!(
         n7["content"],
@@ -702,7 +784,8 @@ async fn the_adapter_socket_is_private_and_tcp_has_no_adapter_routes() {
     }
     assert_eq!(hub.get("/healthz", Some(&browser)).await.status, 404);
     assert_eq!(hub.get("/healthz", None).await.status, 401);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // No adapter connection was opened, so none can be on its way to turning the channel on.
+    assert_eq!(hub.passes(Loop::AdapterOpens), 0);
     assert_eq!(status(&hub)["channel"], json!("off"));
     assert_eq!(status(&hub)["adapter"]["connected"], json!(false));
 
@@ -852,7 +935,10 @@ async fn the_adapter_trusts_only_a_private_folder_and_a_socket_of_its_user() {
     assert!(!mc::adapter::probe(&hub.dir), "a folder others can enter");
     let mut a = Adapter::spawn(&hub.dir, hub.port, "ada", 300);
     a.handshake().await;
-    assert!(a.notes_for(Duration::from_secs(2)).await.is_empty());
+    // Two of its tries refused, and nothing reached the hub.
+    a.until_logged("not connecting", 2).await;
+    assert!(a.queued().await.is_empty());
+    assert_eq!(hub.passes(Loop::AdapterOpens), 0);
     let snap = mc(&hub.dir, &["snapshot"]).1;
     assert_eq!(snap["channel"]["state"], json!("off"), "{snap}");
     // Private again: the adapter connects on its next try.
@@ -1012,7 +1098,17 @@ async fn a_connect_sends_each_waiting_event_once_and_teardown_leaves_the_channel
     waiting.extend(extra);
     let mut raw = connected;
     let mut got = Vec::new();
-    while let Some(d) = raw.deliver(Duration::from_secs(3)).await {
+    while got.len() < 1 + waiting.len() {
+        let d = raw.deliver(PATIENT).await.expect("the ping and each event");
+        got.push(d["eventId"].as_str().unwrap().to_string());
+    }
+    // Then nothing more: the setup has ended, two delivery rounds record no send, and no
+    // frame is waiting.
+    hub.reach(Loop::Setups, 1).await;
+    let before = sends(&hub.dir);
+    hub.after_passes(Loop::Delivery, 2).await;
+    assert_eq!(sends(&hub.dir), before);
+    while let Some(d) = raw.deliver(Duration::ZERO).await {
         got.push(d["eventId"].as_str().unwrap().to_string());
     }
     // The ping first, then each event exactly once.
@@ -1033,7 +1129,9 @@ async fn a_connect_sends_each_waiting_event_once_and_teardown_leaves_the_channel
         status(&hub)["channel"] == json!("off")
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Every setup of the six connections has ended.
+    hub.reach(Loop::Setups, 6).await;
+    assert_eq!(hub.passes(Loop::AdapterOpens), 6);
     assert_eq!(
         status(&hub)["channel"],
         json!("off"),
@@ -1109,7 +1207,7 @@ async fn delivered_events_are_resent_while_idle_and_stuck_after_three_sends() {
     let r = hub.get("/items/D-1", Some(&token)).await;
     assert_eq!(r.json()["thread"][0]["delivery"], "delivered", "{}", r.body);
     // Not before the interval.
-    assert!(a.notes_for(Duration::from_millis(1500)).await.is_empty());
+    a.nothing_more(&hub, "not before the interval").await;
 
     // Two minutes on, while idle: the second send. The delivery loop finds it on its next
     // (real-time) tick: wait for the hub to record the send, then for the frame.
@@ -1128,10 +1226,7 @@ async fn delivered_events_are_resent_while_idle_and_stuck_after_three_sends() {
     })
     .await;
     hub.advance(Duration::from_secs(300));
-    assert!(
-        a.notes_for(Duration::from_millis(2000)).await.is_empty(),
-        "busy: no re-send"
-    );
+    a.nothing_more(&hub, "busy: no re-send").await;
 
     // Idle again: the third send, and now it is stuck.
     agents.ada("idle");
@@ -1163,21 +1258,21 @@ async fn delivered_events_are_resent_while_idle_and_stuck_after_three_sends() {
 
     // Stuck: never re-sent while this connection lasts.
     hub.advance(Duration::from_secs(600));
-    assert!(
-        a.notes_for(Duration::from_millis(2000)).await.is_empty(),
-        "stuck: waits"
-    );
+    a.nothing_more(&hub, "stuck: waits").await;
 
     // A reconnect sends it once more.
     a.kill().await;
+    let setups = hub.passes(Loop::Setups);
     let (mut a, _) = ada(&hub).await;
-    let got = a.notes_for(Duration::from_secs(2)).await;
+    let got = a.notes(1).await;
     assert_eq!(
         got.iter().map(event_id).collect::<Vec<_>>(),
         vec![e.clone()]
     );
+    hub.reach(Loop::Setups, setups + 1).await;
+    a.nothing_more(&hub, "once").await;
     hub.advance(Duration::from_secs(600));
-    assert!(a.notes_for(Duration::from_millis(2000)).await.is_empty());
+    a.nothing_more(&hub, "stuck again").await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1203,13 +1298,12 @@ async fn a_started_event_is_never_resent() {
     assert_eq!(out["event"]["status"], json!("started"));
 
     hub.advance(Duration::from_secs(600));
-    assert!(a.notes_for(Duration::from_millis(2000)).await.is_empty());
+    a.nothing_more(&hub, "started: no re-send").await;
     a.kill().await;
+    let setups = hub.passes(Loop::Setups);
     let (mut a, _) = ada(&hub).await;
-    assert!(
-        a.notes_for(Duration::from_millis(1500)).await.is_empty(),
-        "not on reconnect"
-    );
+    hub.reach(Loop::Setups, setups + 1).await;
+    a.nothing_more(&hub, "not on reconnect").await;
 
     let (code, snap) = mc(&hub.dir, &["snapshot"]);
     assert_eq!(code, 0);
@@ -1394,8 +1488,10 @@ async fn the_channel_goes_off_unconfirmed_working_off_and_back() {
     let (code, out) = mc(&hub.dir, &["inbox", "close", &ping, "--outcome", "applied"]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(status(&hub)["channel"], json!("working"));
-    // Heartbeats keep it up.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Heartbeats keep it up: four of the hub's checks, past the three intervals of silence
+    // after which it would cut the connection.
+    let checks = hub.passes(Loop::AdapterWatch);
+    hub.reach(Loop::AdapterWatch, checks + 4).await;
     assert_eq!(status(&hub)["channel"], json!("working"));
 
     a.kill().await;
@@ -1564,8 +1660,8 @@ async fn a_second_adapter_replaces_the_first_and_other_sessions_get_nothing() {
 
     let mut second = Adapter::spawn(&hub.dir, hub.port, "ada", 15_000);
     second.connect().await;
-    // Give the first time to try to take it back, if it were going to.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The first learns it was replaced and stops: it does not try to take it back.
+    first.until_logged("took over", 1).await;
 
     let e = message(&hub, &token, None, "who gets this").await;
     let n = second
@@ -1573,13 +1669,14 @@ async fn a_second_adapter_replaces_the_first_and_other_sessions_get_nothing() {
         .await
         .expect("the second adapter gets it");
     assert_eq!(event_id(&n), e);
-    assert!(
-        first
-            .notes_for(Duration::from_millis(1000))
-            .await
-            .is_empty()
+    second.nothing_more(&hub, "the second, once").await;
+    assert!(first.queued().await.is_empty());
+    assert!(other.queued().await.is_empty());
+    assert_eq!(
+        hub.passes(Loop::AdapterOpens),
+        3,
+        "the first did not reconnect"
     );
-    assert!(other.notes_for(Duration::from_millis(200)).await.is_empty());
     assert_eq!(event_row(&hub.dir, &e)["sendCount"], json!(1));
     assert_eq!(status(&hub)["adapter"]["connected"], json!(true));
 }
@@ -1600,9 +1697,8 @@ async fn nothing_is_resent_while_the_agent_is_waiting_for_the_user() {
     )
     .await;
     // Each status poll spawns `sh` (about 270 ms, slower under the full suite): the waits for a
-    // poll in this test are 10 s, as 3 s was missed under load. Test-speed part C replaces these
-    // real-time waits.
-    eventually(Duration::from_secs(10), "waiting", || {
+    // poll are `PATIENT`; they end as soon as the poll comes.
+    eventually(PATIENT, "waiting", || {
         status(&hub)["agent"]["state"] == json!("waiting")
     })
     .await;
@@ -1612,19 +1708,13 @@ async fn nothing_is_resent_while_the_agent_is_waiting_for_the_user() {
     );
     let (mut a, _) = ada(&hub).await;
     let e = message(&hub, &token, Some("D-1"), "while a dialog is open").await;
-    assert_eq!(event_id(&a.note(Duration::from_secs(10)).await.unwrap()), e);
+    assert_eq!(event_id(&a.note(PATIENT).await.unwrap()), e);
     hub.advance(Duration::from_secs(600));
-    assert!(
-        a.notes_for(Duration::from_millis(2000)).await.is_empty(),
-        "waiting: no re-send"
-    );
+    a.nothing_more(&hub, "waiting: no re-send").await;
     assert_eq!(event_row(&hub.dir, &e)["sendCount"], json!(1));
     agents.ada("idle");
-    // The status poll must see idle, then the re-send go out (10 s, as above).
-    let n = a
-        .note(Duration::from_secs(10))
-        .await
-        .expect("re-sent once idle");
+    // The status poll must see idle, then the re-send go out.
+    let n = a.note(PATIENT).await.expect("re-sent once idle");
     assert_eq!(event_id(&n), e);
 }
 
@@ -1636,27 +1726,58 @@ async fn delivers_of(st: &mut Stream, id: &str, within: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + within;
     let mut n = 0;
     while let Some(f) = st.next_frame(deadline).await {
-        if let Some(d) = f.strip_prefix("event: deliver\ndata: ") {
-            let v: Value = serde_json::from_str(d).unwrap();
-            if v["eventId"] == json!(id) {
-                n += 1;
-            }
-        }
+        n += delivers_in(&f, id);
     }
     n
 }
 
+/// 1 if the frame delivers `id`, else 0.
+fn delivers_in(f: &str, id: &str) -> usize {
+    match f.strip_prefix("event: deliver\ndata: ") {
+        Some(d) => {
+            let v: Value = serde_json::from_str(d).unwrap();
+            usize::from(v["eventId"] == json!(id))
+        }
+        None => 0,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replacement_during_a_send_never_spends_an_attempt_on_a_lost_frame() {
-    let (hub, token) = hub_with(&[], Opts::default()).await;
+    // The hook the hub asks before it records a send tells the test that a delivery round
+    // has found the event, the only one that is not a ping (it never fails the send).
+    let found = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f2 = found.clone();
+    let hook: mc::hub::SendFault = std::sync::Arc::new(move |id: &str| {
+        if !id.starts_with("ping-") {
+            f2.store(true, Ordering::SeqCst);
+        }
+        false
+    });
+    let (hub, token) = hub_with(
+        &[],
+        Opts {
+            send_fault: Some(hook),
+            ..Opts::default()
+        },
+    )
+    .await;
     let mut old = raw_connect(&hub, "ada").await;
     old.deliver(Duration::from_secs(5)).await.expect("ping");
+    hub.reach(Loop::Setups, 1).await;
     // The event is saved, and at once another process takes the write lock: the hub's next
-    // delivery pass finds the event and waits to record the send.
+    // delivery round finds the event and waits to record the send.
     let e = message(&hub, &token, None, "sent while the adapter is replaced").await;
     let blocker = rusqlite::Connection::open(hub.dir.join("mc.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let deadline = Instant::now() + PATIENT;
+    while !found.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "no delivery round found the event"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     // The replacement arrives while that send waits.
     let new = {
         let hub_sock = hub.sock();
@@ -1673,22 +1794,26 @@ async fn a_replacement_during_a_send_never_spends_an_attempt_on_a_lost_frame() {
             st
         })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Opened: it waits for the delivery lock that round holds.
+    hub.reach(Loop::AdapterOpens, 2).await;
     blocker.execute_batch("COMMIT").unwrap();
     let mut new = new.await.unwrap();
     // Whatever each connection actually got is what was counted: a frame that the old
-    // connection dropped unsent is not an attempt.
-    let on_old = delivers_of(&mut old.st, &e, Duration::from_secs(3)).await;
-    let on_new = delivers_of(&mut new, &e, Duration::from_secs(3)).await;
-    assert!(on_new >= 1, "the replacement gets it on replay");
-    let mut counted = event_row(&hub.dir, &e)["sendCount"].as_i64().unwrap();
-    for _ in 0..20 {
-        if counted == (on_old + on_new) as i64 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        counted = event_row(&hub.dir, &e)["sendCount"].as_i64().unwrap();
+    // connection dropped unsent is not an attempt. The old stream ends (replaced); the new
+    // one gets it on replay, and then nothing more: its setup has ended and two delivery
+    // rounds record no send.
+    let on_old = delivers_of(&mut old.st, &e, PATIENT).await;
+    assert!(old.st.ended, "the old stream ends");
+    let mut on_new = 0;
+    while on_new == 0 {
+        let f = new.next_frame(tokio::time::Instant::now() + PATIENT).await;
+        let f = f.expect("the replacement gets it on replay");
+        on_new += delivers_in(&f, &e);
     }
+    hub.reach(Loop::Setups, 2).await;
+    hub.after_passes(Loop::Delivery, 2).await;
+    on_new += delivers_of(&mut new, &e, Duration::ZERO).await;
+    let counted = event_row(&hub.dir, &e)["sendCount"].as_i64().unwrap();
     assert_eq!(
         counted,
         (on_old + on_new) as i64,
@@ -1760,16 +1885,15 @@ async fn replay_waits_for_the_ping_to_close() {
     let (mut a, ping) = ada(&hub).await;
     // The ping is open: nothing else comes, not even an event sent after the connect.
     let late = message(&hub, &token, None, "sent while the ping is open").await;
-    assert!(
-        a.notes_for(Duration::from_millis(1500)).await.is_empty(),
-        "replay waits for the ping"
-    );
+    a.nothing_more(&hub, "replay waits for the ping").await;
     assert_eq!(status(&hub)["channel"], json!("unconfirmed"));
     // The agent answers the ping: the replay follows at once, in saved order.
     let (code, out) = mc(&hub.dir, &["inbox", "close", &ping, "--outcome", "applied"]);
     assert_eq!(code, 0, "{out}");
-    let got = a.notes_for(Duration::from_secs(3)).await;
+    let got = a.notes(2).await;
     assert_eq!(got.iter().map(event_id).collect::<Vec<_>>(), [e, late]);
+    hub.reach(Loop::Setups, 1).await;
+    a.nothing_more(&hub, "each once").await;
     a.kill().await;
 }
 
@@ -1822,8 +1946,24 @@ async fn a_setup_that_fails_during_replay_cuts_the_connection_and_starts_over() 
     let mut a = Adapter::spawn(&hub.dir, hub.port, "ada", 300);
     let ping1 = a.connect().await;
     // The first setup sends `first`, fails on the stuck event, and cuts the connection; the
-    // adapter reconnects and the second setup replays both.
-    let got = a.notes_for(Duration::from_secs(5)).await;
+    // adapter reconnects and the second setup replays both. Read until two notes follow a
+    // second ping, then nothing more once both setups have ended.
+    let mut got: Vec<Value> = Vec::new();
+    loop {
+        let ping2_at = got
+            .iter()
+            .position(|n| n["content"] == json!(r#"{"type":"ping"}"#));
+        if ping2_at.is_some_and(|i| got.len() >= i + 3) {
+            break;
+        }
+        got.push(
+            a.note(PATIENT)
+                .await
+                .expect("the replay after a second ping"),
+        );
+    }
+    hub.reach(Loop::Setups, 2).await;
+    a.nothing_more(&hub, "the second setup, once").await;
     assert!(failed.load(Ordering::SeqCst), "the fault fired");
     let ids: Vec<String> = got.iter().map(event_id).collect();
     let ping2 = got
@@ -2588,7 +2728,8 @@ async fn a_done_on_another_item_in_between_makes_the_next_reply_carry_the_full_c
     let (hub, token, mut a) = two_items().await;
     answered_reply(&hub, &token, &mut a, "D-1", "first").await;
     let done = act(&hub, &token, "done", Some("D-2"), json!({})).await;
-    let n = a.note(Duration::from_secs(6)).await.expect("the done");
+    past_quiet(&hub);
+    let n = a.note(PATIENT).await.expect("the done");
     assert_eq!(event_id(&n), done);
     answered(&hub, &done);
     let ctx = answered_reply(&hub, &token, &mut a, "D-1", "second").await;

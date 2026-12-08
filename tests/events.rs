@@ -1124,9 +1124,10 @@ async fn a_revoke_during_the_request_body_means_nothing_is_saved() {
         hub.origin(),
         body.len()
     );
+    let admitted = hub.passes(Loop::Admitted);
     sock.write_all(head.as_bytes()).await.unwrap();
     // The guard has let it in; now the session is revoked; then the body arrives.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.reach(Loop::Admitted, admitted + 1).await;
     assert_eq!(mc(&hub.dir, &["auth", "revoke", &sid]).0, 0);
     sock.write_all(body.as_bytes()).await.unwrap();
     let mut out = Vec::new();
@@ -1158,7 +1159,20 @@ async fn a_retried_add_after_a_lost_answer_makes_one_item() {
         raw.len()
     );
     sock.write_all(head.as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Saved before the answer is lost.
+    let deadline = std::time::Instant::now() + PATIENT;
+    while !export(&hub.dir)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["addedBy"] == json!("user"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first attempt was not saved"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     drop(sock);
     // The retry, as the page sends it: the same id and payload.
     let r = hub.post("/events", &token, &body).await;
