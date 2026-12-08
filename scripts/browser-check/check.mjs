@@ -507,8 +507,11 @@ try {
       const url = typeof input === 'string' ? input : (input && input.url) || '';
       if (new URL(url, location.href).pathname === '/stream') return realFetch(input, init);
       window.__inflight++;
+      // What is in flight, for a failure's detail.
+      const what = ((init && init.method) || 'GET') + ' ' + new URL(url, location.href).pathname;
+      window.__inflightList = (window.__inflightList || []).concat([what]);
       let over = false;
-      const end = () => { if (!over) { over = true; setTimeout(() => { window.__inflight--; }, 0); } };
+      const end = () => { if (!over) { over = true; setTimeout(() => { window.__inflight--; const i = window.__inflightList.indexOf(what); if (i >= 0) window.__inflightList.splice(i, 1); }, 0); } };
       return realFetch(input, init).then((res) => {
         for (const m of ['json', 'text', 'arrayBuffer', 'blob']) {
           const f = res[m].bind(res);
@@ -1330,12 +1333,31 @@ try {
     const upOrder = () => js(`[...document.querySelectorAll('#upnext .row .row-id')].map((x) => x.innerText)`);
     const dSeen = { measured: { from: dFrom, to: dTo }, order0: await upOrder() };
     await dMouse('mouseMoved', dFrom.x, dFrom.y, { buttons: 0 });
+    const reqsAtPress = requests.length;
     await dMouse('mousePressed', dFrom.x, dFrom.y);
+    dSeen.inflightAtPress = await js(`(window.__inflightList || []).slice()`);
     dSeen.atPress = { from: await rowAt(y2), to: await rowAt(y1), under: await js(`(() => { const e = document.elementFromPoint(${dFrom.x}, ${dFrom.y}); const r = e && e.closest('.row'); return r ? r.querySelector('.row-id').innerText : (e ? e.tagName : null); })()`) };
     for (let i = 1; i <= 6; i++) await dMouse('mouseMoved', dFrom.x, Math.round(dFrom.y + ((dTo.top + 2 - dFrom.y) * i) / 6));
     dSeen.started = await js(`({ dragOn: document.getElementById('upnext').classList.contains('drag-on'), held: (document.querySelector('#upnext li.dragging') || {}).dataset ? document.querySelector('#upnext li.dragging').dataset.item : null, lines: document.querySelectorAll('#upnext .drop-before, #upnext .drop-after').length })`);
     await dMouse('mouseReleased', dFrom.x, dTo.top + 2);
     dSeen.order1 = await upOrder();
+    // The drop, at the release and 1 s later: the flash, whether the drag ended, the page's busy
+    // guard (its action buttons are disabled while an action is on its way), what was in flight,
+    // the requests sent since the press, and the two rows' ranks on the page and in the store.
+    const dropSeen = async () => ({
+      page: await js(`(() => {
+        const li = (id) => document.querySelector('#upnext li[data-item="' + id + '"]');
+        const acts = [...document.querySelectorAll('#card .card-actions [data-action], #card [data-action]')];
+        return { flash: (document.getElementById('flash') || {}).textContent || null, dragging: !!document.querySelector('#upnext li.dragging'), dragOn: document.getElementById('upnext').classList.contains('drag-on'),
+          busyGuard: acts.length ? acts.filter((b) => b.disabled).map((b) => b.dataset.action) : null, inflight: (window.__inflightList || []).slice(),
+          rank: { [${JSON.stringify(y1)}]: li(${JSON.stringify(y1)}) && li(${JSON.stringify(y1)}).dataset.rank, [${JSON.stringify(y2)}]: li(${JSON.stringify(y2)}) && li(${JSON.stringify(y2)}).dataset.rank } };
+      })()`),
+      sent: requests.slice(reqsAtPress).filter((r) => r.path === '/events' && r.body).map((r) => ({ type: r.body.type, itemId: r.body.itemId, payload: r.body.payload })),
+      store: { [y1]: unRank(y1), [y2]: unRank(y2) },
+    });
+    dSeen.atRelease = await dropSeen();
+    await sleep(1000);
+    dSeen.after1s = await dropSeen();
     await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
     await settled('the step after the drag');
     n0 = sent().length;
