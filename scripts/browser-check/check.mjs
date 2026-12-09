@@ -511,7 +511,19 @@ try {
     const realFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
       const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (new URL(url, location.href).pathname === '/stream') return realFetch(input, init);
+      // The live stream, through a hold: while __holdStream is set its frames are kept back;
+      // __dropStream then ends it with them unread, and the page reconnects (W's seen race).
+      if (new URL(url, location.href).pathname === '/stream')
+        return realFetch(input, init).then((res) => {
+          if (!res.body) return res;
+          let ctl;
+          const ts = new TransformStream({
+            start(c) { ctl = c; },
+            transform(chunk, c) { if (!window.__holdStream) c.enqueue(chunk); },
+          });
+          window.__dropStream = () => { window.__holdStream = false; ctl.error(new TypeError('dropped by the check')); };
+          return new Response(res.body.pipeThrough(ts), { status: res.status, statusText: res.statusText, headers: res.headers });
+        });
       window.__inflight++;
       // What is in flight, for a failure's detail.
       const what = ((init && init.method) || 'GET') + ' ' + new URL(url, location.href).pathname;
@@ -1969,6 +1981,24 @@ try {
   await waitFor('card on ' + target, async () => (await card()) === target);
   await waitFor('nothing unread', async () => (await tCount()) === 0);
   ok('W (setup) nothing unread, a card in Up next open', (await tCount()) === 0 && (await gBadge()) === null, { title: await title(), general: await gBadge(), unread: await unreadNow() });
+  // The open card shows a message (its thread fetched) before any frame carries it, then the
+  // item closes: the message was on screen, so it is seen. Frames held, then dropped: the page
+  // gets the close and the message together on reconnect, with the card already elsewhere.
+  const wShown = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Shown then closed', why: 'seen race', urgency: { level: 'today' }, position: 1 })).item.id;
+  await waitFor('row ' + wShown, async () => rowClick(wShown));
+  await waitFor('card ' + wShown, async () => (await card()) === wShown);
+  await js('window.__holdStream = true');
+  run(['say'], JSON.stringify({ itemId: wShown, text: 'Shown before any frame' }));
+  await rowClick(target);
+  await waitFor('card on ' + target, async () => (await card()) === target);
+  await rowClick(wShown);
+  await waitFor('the message in the card', async () => js(`[...document.querySelectorAll('#card .msg.from-agent .msg-text')].some((n) => n.textContent.includes('Shown before any frame'))`), 6000);
+  run(['item', 'close', wShown], JSON.stringify({ state: 'done', receipt: 'seen race' }));
+  await js('window.__dropStream()');
+  await waitFor('the close after the reconnect', async () => (await js(`!!document.querySelector('#closed [data-closed-row="${wShown}"]')`)) && (await connTone()) === 'ok');
+  ok('W a message the open card showed before any frame, then the item closed: seen, nothing unread', (await tCount()) === 0 && (await rowBadge(wShown)) === '', { title: await title(), row: await rowBadge(wShown), unread: await unreadNow() });
+  await rowClick(target);
+  await waitFor('card back on ' + target, async () => (await card()) === target);
   // An item closes, then the agent posts in its thread: its closed row counts it.
   const wItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Closed then posted', why: 'closed unread', urgency: { level: 'whenever' } })).item.id;
   run(['item', 'close', wItem], JSON.stringify({ state: 'done', receipt: 'Closed first' }));
