@@ -2281,6 +2281,8 @@ try {
   let release;
   fakeEvents = { status: 409, body: { error: 'the item changed since you saw it', changed: true, state: staleState }, gate: new Promise((r) => (release = r)) };
   await key('ArrowUp', 1, up);
+  // The frame's item is added ahead of the Eventually group, so A, B and C each move down one
+  // rank while it is open: the hub's order is checked, not its ranks.
   const mFrame = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'A frame while the move is on its way', why: 'race', urgency: { level: 'whenever' } })).item.id;
   await waitFor('the frame in flight', async () => (await rowBadge(mFrame)) !== null);
   const laidOver = await upIds();
@@ -2288,7 +2290,7 @@ try {
   await waitFor('the stale refusal', async () => /^Not saved/.test((await text('#flash')) || ''));
   await waitFor('the order back after the stale refusal', async () => (await upIds()).join() === [mC, mB, mA].join());
   fakeEvents = null;
-  ok('M a refusal older than a frame shown meanwhile: the page asks the hub again and the order goes back', laidOver.join() === [mC, mA, mB].join() && (await upIds()).join() === [mC, mB, mA].join() && rankOf(mA) === r0 + 2, { laidOver, order: await upIds() });
+  ok('M a refusal older than a frame shown meanwhile: the page asks the hub again and the order goes back', laidOver.join() === [mC, mA, mB].join() && (await upIds()).join() === [mC, mB, mA].join() && rankOf(mC) < rankOf(mB) && rankOf(mB) < rankOf(mA), { laidOver, order: await upIds(), ranks: [rankOf(mC), rankOf(mB), rankOf(mA)], r0 });
   run(['item', 'close', mFrame], JSON.stringify({ state: 'done', receipt: 'race check' }));
   // Once the hub takes it again, the same keys move it.
   await key('ArrowUp', 1, up);
