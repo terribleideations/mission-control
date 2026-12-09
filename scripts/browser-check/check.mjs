@@ -523,7 +523,7 @@ try {
           });
           window.__dropStream = () => { window.__holdStream = false; ctl.error(new TypeError('dropped by the check')); };
           // A state frame of the check's own (UN's stale frame), as the hub sends one.
-          window.__injectFrame = (body) => ctl.enqueue(new TextEncoder().encode('event: state\ndata: ' + JSON.stringify(body) + '\n\n'));
+          window.__injectFrame = (body) => ctl.enqueue(new TextEncoder().encode('event: state\\ndata: ' + JSON.stringify(body) + '\\n\\n'));
           return new Response(res.body.pipeThrough(ts), { status: res.status, statusText: res.statusText, headers: res.headers });
         });
       window.__inflight++;
