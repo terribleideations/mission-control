@@ -1953,12 +1953,23 @@ try {
 
   // --- W: unread on closed items: each row counts its own; only rows in the list count ---------
   const tCount = async () => { const m = /^\((\d+)\+?\) /.exec(await title()); return m ? Number(m[1]) : 0; };
+  // Every thread this device counts as unread, by the page's own rule (seen:<key>, else
+  // seen:base), from the hub's /state now: what a wrong total is made of.
+  const unreadNow = () => js(`(async () => {
+    const r = await fetch('/state', { headers: { Authorization: 'Bearer ' + localStorage.getItem('mc.token') }, cache: 'no-store' });
+    const s = await r.json();
+    return (s.threads || []).map((t) => {
+      const key = t.itemId === null ? 'general' : t.itemId;
+      const since = localStorage.getItem('seen:' + key) || localStorage.getItem('seen:base') || '';
+      return { key, state: t.state, n: (t.agentAts || []).filter((at) => at > since).length, since, agentAts: (t.agentAts || []).slice(0, 3), lastAt: t.lastAt };
+    }).filter((t) => t.n > 0);
+  })()`);
   const collapse = async () => { if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) === 'true') await click(moreBtn); };
   await collapse();
   await rowClick(target);
   await waitFor('card on ' + target, async () => (await card()) === target);
   await waitFor('nothing unread', async () => (await tCount()) === 0);
-  ok('W (setup) nothing unread, a card in Up next open', (await tCount()) === 0 && (await gBadge()) === null, { title: await title(), general: await gBadge() });
+  ok('W (setup) nothing unread, a card in Up next open', (await tCount()) === 0 && (await gBadge()) === null, { title: await title(), general: await gBadge(), unread: await unreadNow() });
   // An item closes, then the agent posts in its thread: its closed row counts it.
   const wItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Closed then posted', why: 'closed unread', urgency: { level: 'whenever' } })).item.id;
   run(['item', 'close', wItem], JSON.stringify({ state: 'done', receipt: 'Closed first' }));
@@ -1999,7 +2010,7 @@ try {
   await click(moreBtn);
   await waitFor('its row', async () => (await rowBadge(qItem)) === '2');
   await waitFor('the title counts it', async () => (await tCount()) === 2);
-  ok('W Show all: its row shows 2 and the title counts it', (await rowBadge(qItem)) === '2' && (await tCount()) === 2, { row: await rowBadge(qItem), title: await title() });
+  ok('W Show all: its row shows 2 and the title counts it', (await rowBadge(qItem)) === '2' && (await tCount()) === 2, { row: await rowBadge(qItem), title: await title(), unread: await unreadNow() });
   await collapse();
   await waitFor('collapsed', async () => (await rowBadge(qItem)) === null);
   ok('W the latest 5 again: no row, and the title still counts it (2)', (await tCount()) === 2, await title());
@@ -4753,13 +4764,39 @@ try {
     await kbDown();
     // Every change to the details' scroll from here, for the failure's detail.
     await js(`(() => { const m = document.querySelector('#card > .card-main'); window.__ptScrolls = []; m.addEventListener('scroll', () => window.__ptScrolls.push([Math.round(performance.now()), Math.round(m.scrollTop), Math.round(m.clientHeight), Math.round(m.scrollHeight)])); return true; })()`);
+    // Diagnostics for the intermittent failure: who writes a scroll position (a script's
+    // scrollTop, scrollIntoView, scrollTo or focus, with its stack), and the details' scroll,
+    // size and first child each frame, from here to the end of the case.
+    await js(`(() => {
+      window.__ptWrites = [];
+      window.__ptFrames = [];
+      const log = (what) => window.__ptWrites.push([Math.round(performance.now()), what, (new Error().stack || '').split('\n').slice(2, 6).join(' | ')]);
+      const d = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+      Object.defineProperty(Element.prototype, 'scrollTop', { configurable: true, get: d.get, set(v) { if (this.classList && this.classList.contains('card-main')) log('scrollTop=' + v); d.set.call(this, v); } });
+      const siv = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = function (o) { log('scrollIntoView ' + (this.className || this.tagName)); return siv.call(this, o); };
+      const foc = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function (o) { log('focus ' + (this.className || this.tagName) + ' ' + JSON.stringify(o || null)); return foc.call(this, o); };
+      const tick = () => {
+        const m = document.querySelector('#card > .card-main');
+        if (m) {
+          const f = m.firstElementChild;
+          const last = window.__ptFrames[window.__ptFrames.length - 1];
+          const row = [Math.round(m.scrollTop), m.clientHeight, m.scrollHeight, f ? f.className + ':' + Math.round(f.offsetHeight) : '-', m.childElementCount, document.getElementById('card').className];
+          if (!last || JSON.stringify(last.slice(1)) !== JSON.stringify(row)) window.__ptFrames.push([Math.round(performance.now())].concat(row));
+        }
+        if (window.__ptFrames.length < 200) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+      return true;
+    })()`);
     await js(`document.querySelector('#card > .card-main').scrollTop = 40`);
     await sleep(100);
     // As far as 40 px goes on the full screen (the details may scroll less there).
     const before40 = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
     await kbUp();
     const kb3 = await kbInfo();
-    ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3, scrolls: await js('window.__ptScrolls'), main: await js(`(() => { const m = document.querySelector('#card > .card-main'); return { connected: m.isConnected, same: !!m && m === document.querySelector('#card > .card-main'), cls: document.getElementById('card').className }; })()`) });
+    ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3, scrolls: await js('window.__ptScrolls'), writes: await js('window.__ptWrites'), frames: await js('window.__ptFrames'), main: await js(`(() => { const m = document.querySelector('#card > .card-main'); return { connected: m.isConnected, same: !!m && m === document.querySelector('#card > .card-main'), cls: document.getElementById('card').className }; })()`) });
     await kbDown();
     await js('document.activeElement.blur()');
     await sleep(100);
