@@ -76,8 +76,13 @@ cp -R "mac/build/<app_name>.app" ~/Applications/
 ```
 
 The build takes the app's name and Dock icon from the settings file (through `mc config`). The
-app reads the same file each time it starts, for the store, its title, its menu-bar icon and
-the link hosts. See `mac/README.md`.
+app reads the same file each time it starts, for the store, its title, its menu-bar icon,
+the link hosts and the message sound. See `mac/README.md`.
+
+A message from the agent plays a sound in the window (not for the thread you are reading, and
+at most one every 5 s): the Mac's alert sound, or the file `message_sound` names in the settings
+file (WAV, AIFF, AIFC or CAF, at most 1 MiB; `mc config` checks it). "Sound for messages" in the
+menu-bar menu turns it off and on; the app keeps that choice itself.
 
 ## 6. The agent
 
