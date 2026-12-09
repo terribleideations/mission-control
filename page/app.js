@@ -214,6 +214,8 @@
     query: '', // the search box, lower-cased and trimmed: matches title, id and why
     sheet: false, // the face opened the status detail as a sheet
     liveCount: 0, // how many times the connection has become live (setConn)
+    unreadHold: null, // Unread: the open card, listed while it is read (see listed)
+    busyNoted: false, // "Still saving the last action" was said during this save (busyNote)
   };
 
   // ---------------------------------------------------------------------------------------
@@ -562,19 +564,42 @@
     const pinned = app.focus && findItem(app.focus.id);
     if (pinned && mine(pinned.id) && !f.closed && CLOSED.includes(pinned.state)) {
       app.focus = null;
-      app.selectedId = nextAfter(pinned.id, before);
+      if (f.rows) unreadMoveOn(pinned.id, f.rows, before);
+      else app.selectedId = nextAfter(pinned.id, before);
       app.adopt = screenKey();
     } else if (app.selectedId && !app.focus && !visible().some((x) => x.id === app.selectedId)) {
       const left = app.selectedId;
       const shown = paneShown() && app.screen === 'next' && byId('card').dataset.item === left;
-      app.selectedId = nextAfter(app.selectedId, before);
+      // Under Unread, this page's own action moves on through the rows shown before it.
+      if (mine(left) && f.rows) unreadMoveOn(left, f.rows, before);
+      else app.selectedId = nextAfter(app.selectedId, before);
       // This page's own action on that card, saved: still the same opening.
       if (mine(left)) app.adopt = screenKey();
       // Not this page's doing, and the card is on screen: it stays, pinned.
       else if (shown && findItem(left)) app.focus = { id: left, reason: null };
     }
+    sound.take(next);
     alerts.update();
     render();
+    unreadMissing.load();
+  }
+
+  // Under Unread, after this page's own action took the open card's item out of its place
+  // (Done, Later, Not mine, Decide): the next of the rows shown before the action (`rows`,
+  // shownRows then), opened pinned if it is not in the queue. With no row after it, the path
+  // the other filters take (nextAfter, as under Questions).
+  function unreadMoveOn(id, rows, before) {
+    const at = rows.findIndex((r) => r.it.id === id);
+    const next = at < 0 ? null : rows.slice(at + 1).map((r) => findItem(r.it.id)).find((x) => !!x && x.id !== id);
+    app.focus = null;
+    app.selectedId = nextAfter(id, before);
+    if (!next) {
+      app.unreadHold = app.selectedId;
+      return;
+    }
+    app.unreadHold = next.id;
+    if (visible().some((x) => x.id === next.id)) app.selectedId = next.id;
+    else app.focus = { id: next.id, reason: null };
   }
 
   function sleep(ms) {
@@ -606,8 +631,22 @@
     return app.query.split(/\s+/).every((w) => hay.includes(w));
   }
 
+  // Unread (slice 12): an item whose thread holds messages from the agent this device has not
+  // seen, or the card open from the list (app.unreadHold), so its row stays while it is read.
+  // Search still applies.
+  function listed(it) {
+    return matches(it) && (unreadCount(it.id) > 0 || it.id === app.unreadHold);
+  }
+
   function inFilter(it) {
+    if (app.filter === 'unread') return listed(it);
     return (app.filter === 'all' || it.kind === app.filter) && matches(it);
+  }
+
+  // Later and Recently closed follow search only (not the kind filters); under Unread, the
+  // unread rows.
+  function inSection(it) {
+    return app.filter === 'unread' ? listed(it) : matches(it);
   }
 
   // Queue items in the current filter, rank order kept.
@@ -615,14 +654,20 @@
     return app.state ? app.state.queue.filter(inFilter) : [];
   }
 
-  function findItem(id) {
+  // The item as /state has it (the queue, Later, Waiting, Recently closed), else null.
+  function inState(id) {
     const s = app.state;
     if (!s || !id) return null;
     for (const list of [s.queue, s.deferred, s.waiting || [], s.recentlyClosed]) {
       const it = list.find((x) => x.id === id);
       if (it) return it;
     }
-    return app.extra[id] || null;
+    return null;
+  }
+
+  function findItem(id) {
+    if (!app.state || !id) return null;
+    return inState(id) || app.extra[id] || null;
   }
 
   // The card shown large: a focused card (deferred or refused), else the one the user tapped,
@@ -923,9 +968,25 @@
 
   function unreadCount(key) {
     const t = summary(key);
-    if (!t) return 0;
+    return t ? unreadIn(t, key) : 0;
+  }
+
+  // Thread summary `t`'s unread count (its key given).
+  function unreadIn(t, key) {
     const since = stored('seen:' + key) || stored('seen:base') || '';
     return (t.agentAts || []).filter((at) => at > since).length;
+  }
+
+  // Every thread with messages from the agent this device has not seen, General included, from
+  // state.threads alone: [{key, n}]. The Unread chip counts the threads; the title sums n.
+  function unreadThreads() {
+    const out = [];
+    for (const t of (app.state && app.state.threads) || []) {
+      const key = t.itemId === null ? GENERAL : t.itemId;
+      const n = unreadIn(t, key);
+      if (n) out.push({ key: key, n: n });
+    }
+    return out;
   }
 
   function countText(n, capped) {
@@ -956,10 +1017,9 @@
     return document.visibilityState === 'visible' && document.hasFocus();
   }
 
-  // The threads that have a row in the list: General, the queue (Doing and Up next), Later, and
-  // the closed rows shown now. Only these count toward the title: a closed item past the shown
-  // ones, or older than the closed list, can never be opened from the list, so it never holds a
-  // count there.
+  // The threads that had a row in the list (General, the queue, Later, Waiting and the closed
+  // rows shown), for the once-per-device marking in markShown (seen:rows) only. Since slice 12
+  // the title counts every unread thread, as the Unread chip does (unreadThreads).
   function rowKeys() {
     const s = app.state;
     if (!s) return [GENERAL];
@@ -989,16 +1049,95 @@
     if (!watching() || !paneShown()) return;
     if (app.screen === 'chat') markSeen(GENERAL);
     const cur = app.screen === 'next' ? current() : null;
-    if (cur) markSeen(cur.id);
+    if (!cur) return;
+    // Under Unread the card being read keeps its row until another opens.
+    if (app.filter === 'unread') app.unreadHold = cur.id;
+    markSeen(cur.id);
   }
 
+  // The sound for a message from the agent (slice 12), in the Mac window only: after each new
+  // /state, a message from the agent newer than any this page has had sounds once, unless it
+  // is in the thread on screen in the focused window. At most one sound per SOUND_GAP_MS,
+  // counted from the first. The newest time had is kept in memory only: a reload starts
+  // silent (its first state sets it), while a reconnect keeps it, so the first state after
+  // the gap sounds once for what came meanwhile. The window's play_sound plays it (or not:
+  // its menu's "Sound for messages" switch, unknown to the page).
+  const SOUND_GAP_MS = 5000;
+  const sound = {
+    last: null, // the newest agentAt this page has had
+    playedAt: 0,
+    take(state) {
+      let newest = sound.last;
+      let fresh = false;
+      const shown = sound.onScreen();
+      for (const t of state.threads || []) {
+        const at = (t.agentAts || [])[0];
+        if (!at) continue;
+        if (sound.last !== null && at > sound.last && (t.itemId === null ? GENERAL : t.itemId) !== shown) fresh = true;
+        if (newest === null || at > newest) newest = at;
+      }
+      const first = sound.last === null;
+      sound.last = newest;
+      if (first || !fresh) return;
+      const now = Date.now();
+      if (now - sound.playedAt < SOUND_GAP_MS) return;
+      sound.playedAt = now;
+      sound.play();
+    },
+    // The thread the user is reading now: on screen in the focused window. Else null.
+    onScreen() {
+      if (!watching() || !paneShown()) return null;
+      if (app.screen === 'chat') return GENERAL;
+      const card = byId('card');
+      return !card.hidden && card.dataset.item ? card.dataset.item : null;
+    },
+    play() {
+      if (inWindow()) {
+        window.__TAURI_INTERNALS__.invoke('play_sound').catch(() => {});
+      } else if (typeof window.__mcSoundProbe === 'function') {
+        // The browser check's stand-in for the window (scripts/browser-check).
+        window.__mcSoundProbe();
+      }
+    },
+  };
+
+  // Under Unread: a closed item older than Recently closed has its thread in /state but not its
+  // item. Each unread one is fetched (GET /items/:id) into app.extra, so it has a row; one the
+  // hub no longer has (404) is marked seen at its newest message from the agent. Asked when the
+  // filter turns on and on each new state while it is on; the chip never waits for it.
+  const unreadMissing = {
+    flight: new Set(), // item ids being fetched
+    load() {
+      if (app.filter !== 'unread' || !app.state) return;
+      for (const t of app.state.threads || []) {
+        const id = t.itemId;
+        if (id === null || inState(id) || app.extra[id] || unreadMissing.flight.has(id) || !unreadIn(t, id)) continue;
+        unreadMissing.flight.add(id);
+        api.get('/items/' + encodeURIComponent(id) + '?limit=1').then(
+          (res) => {
+            unreadMissing.flight.delete(id);
+            if (res.status === 401) return unpaired();
+            if (res.status === 200 && res.body.item) app.extra[id] = res.body.item;
+            else if (res.status === 404) {
+              const now = summary(id);
+              const at = now && (now.agentAts || [])[0];
+              if (at && (stored('seen:' + id) || '') < at) store('seen:' + id, at);
+            } else return;
+            render();
+          },
+          () => unreadMissing.flight.delete(id)
+        );
+      }
+    },
+  };
+
   // The General row's badge (General only) and preview, and the window title: the total across
-  // the threads that have a row in the list (rowKeys). Each item row carries its own count.
+  // every unread thread (unreadThreads, as the Unread chip counts them, old closed items
+  // included). Each item row carries its own count.
   function renderUnread() {
     let total = 0;
     let capped = false;
-    for (const key of rowKeys()) {
-      const n = unreadCount(key);
+    for (const { n } of unreadThreads()) {
       total += n;
       if (n >= UNREAD_WINDOW) capped = true;
     }
@@ -1462,8 +1601,8 @@
 
   // Where the focus goes after the user's own open, click or action (never after a pushed update
   // or a redraw): into the reply box on screen, quietly (focusComposer), so typing goes there and
-  // Space never presses a button again. With no box to type in (a closed card's box is
-  // closed, or no card) nothing has the focus: whatever had it, a clicked button included,
+  // Space never presses a button again; a closed card's box too (slice 12: a Reply there is
+  // the usual next step). With no box to type in (no card) nothing has the focus: whatever had it, a clicked button included,
   // lets go. Not on the phone layout, where the focus would bring up the keyboard unasked.
   // While something the user opened is still open (Later's choices, a menu, Add, the status
   // sheet, a doc, pairing) it keeps the focus; it comes here when that closes.
@@ -1475,8 +1614,7 @@
     const field = !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable);
     if (!opened && field && !a.classList.contains('reply')) return;
     const pane = app.screen === 'chat' ? byId('general') : byId('card');
-    const it = app.screen === 'chat' ? null : current();
-    const ta = pane.hidden || (it && CLOSED.includes(it.state)) ? null : pane.querySelector('.card-composer textarea');
+    const ta = pane.hidden ? null : pane.querySelector('.card-composer textarea');
     if (ta && !ta.readOnly) {
       if (a !== ta) focusComposer();
       return;
@@ -1503,6 +1641,10 @@
   // (doneShortcut). On General, nothing. Returns whether the key was used.
   function finalShortcut() {
     if (!cardOnScreen()) return false;
+    if (app.busy) {
+      busyNote();
+      return true;
+    }
     const it = findItem(byId('card').dataset.item);
     const c = it ? composers[it.id] : null;
     if (!c || it.kind !== 'question' || c.decide.hidden) return doneShortcut();
@@ -1604,6 +1746,8 @@
       if (c) {
         e.preventDefault();
         if (!c.reply.disabled) send(c, 'message');
+        // Disabled only because another save is running: say so; the text stays.
+        else if (app.busy && app.sending[c.key] === undefined && !attach.uploading(c) && !attach.failed(c) && (c.ta.value.trim() || attach.ready(c).length)) busyNote();
       }
       return;
     }
@@ -2187,7 +2331,11 @@
   // action the user started with a click does the same (landFocus), on the card it ends on.
   async function act(type, it, payload, opts) {
     opts = opts || {};
-    if (app.busy) return false;
+    if (app.busy) {
+      // The page's own calls (a resend, an undo's or a redo's steps) say nothing.
+      if (!opts.body && !opts.undoing && !opts.redo) busyNote();
+      return false;
+    }
     // Where the action starts, taken before the draft goes as a Reply (replyFirst): leaving
     // and coming back while that is on its way counts as leaving. See stillHere.
     const view = {
@@ -2273,11 +2421,17 @@
         app.screen = 'next';
         openCard(id, !visible().some((x) => x.id === id));
       }
-      app.flash = { text: text, tone: tone };
+      // A ⌘Z or another action asked for while it ran was not taken: an ended undo says so.
+      const missed = tone === 'ok' && app.busyNoted;
+      app.flash = missed ? { text: text, tone: 'warn', missed: true } : { text: text, tone: tone };
       render();
     },
     async undo() {
-      if (app.busy || undo.running) return;
+      if (app.busy || undo.running) {
+        busyNote();
+        return;
+      }
+      app.busyNoted = false;
       const e = undo.done.pop();
       if (!e) return;
       if (undo.STOPS[e.type]) {
@@ -2349,7 +2503,11 @@
     },
     // ⇧⌘Z: the last undone action again, as a new ordinary action on the item as it is now.
     async redo() {
-      if (app.busy || undo.running) return;
+      if (app.busy || undo.running) {
+        busyNote();
+        return;
+      }
+      app.busyNoted = false;
       const e = undo.redone.pop();
       if (!e) return;
       undo.running = true;
@@ -2378,6 +2536,8 @@
     // An undo or redo leaves the box as it is (focus-undo part B).
     if (STATE_ACTIONS.includes(type) && type !== 'rank' && it && !opts.body && !opts.undoing && !opts.redo && !(await replyFirst(it))) return false;
     const before = visible();
+    // Under Unread the next card comes from the rows shown now (unreadMoveOn).
+    const rows = app.filter === 'unread' ? shownRows() : null;
     // The item as the page had it, for ⌘Z: where it was and in what state.
     const was = it ? undo.snapshot(findItem(it.id) || it) : null;
     let body = opts.body;
@@ -2400,10 +2560,13 @@
           ? 'Moved ' + body.itemId
           : ACTION_LABEL[type] + ' on ' + (body.itemId || 'general');
     app.busy = true;
+    // A new save: "Still saving" may be said once for it (busyNote). An undo's own steps are
+    // one save for this purpose.
+    if (!undo.running) app.busyNoted = false;
     app.laterFor = null;
     // While it is on its way, the stream closing this item (this action, saved) moves the card
     // to the next one within the same opening: see live.frame.
-    app.inflight = view.here && type !== 'message' && type !== 'rank' ? { id: it.id, opening: view.opening, closed: view.closed } : null;
+    app.inflight = view.here && type !== 'message' && type !== 'rank' ? { id: it.id, opening: view.opening, closed: view.closed, rows: rows } : null;
     render();
     let res = null;
     for (let tries = 0; ; tries++) {
@@ -2470,7 +2633,8 @@
           : moved
             ? label + ' to ' + (moved.levelFrom ? LEVEL_NAME[moved.level] : moved.to)
             : label;
-      app.flash = { text: name, tone: 'ok', eventId: body.id };
+      // An action asked for while this one was saving was not taken: the note says so.
+      app.flash = app.busyNoted ? { text: name, tone: 'warn', eventId: body.id, missed: true } : { text: name, tone: 'ok', eventId: body.id };
       // A message or a move leaves the card on screen as it is.
       const stays = type === 'message' || type === 'rank';
       // Judged on the item as the page had it before this answer.
@@ -2478,9 +2642,11 @@
       if (item && !stays) placeItem(item);
       if (!stays && sameView) app.focus = null;
       if (item && sameView && !stays) {
-        // Still in the queue: it stays open. Gone: open the next one in this filter. The
-        // answer's own move keeps the opening.
-        app.selectedId = visible().some((x) => x.id === item.id) ? item.id : nextAfter(item.id, before);
+        // Still in the queue: it stays open. Gone: open the next one in this filter (under
+        // Unread, the next row shown). The answer's own move keeps the opening.
+        if (visible().some((x) => x.id === item.id)) app.selectedId = item.id;
+        else if (rows) unreadMoveOn(item.id, rows, before);
+        else app.selectedId = nextAfter(item.id, before);
         app.adopt = screenKey();
       }
       render();
@@ -2634,6 +2800,7 @@
     const s = app.state;
     // The state may have been replaced since the row was drawn: move the item as it is now.
     it = it && findItem(it.id);
+    if (s && app.busy && canMove(it) && !(opts && opts.undoing)) busyNote();
     if (!s || app.busy || !canMove(it)) return false;
     const m = { id: it.id };
     if (to.before) m.before = to.before;
@@ -2729,14 +2896,20 @@
   const drag = {
     on: null, // {it, li, x, y, id, touch, live, slot, targets, ...}
     start(e, it, li) {
-      if (drag.on || e.button !== 0 || e.pointerType === 'touch' || app.busy || !canMove(it)) return;
+      if (drag.on || e.button !== 0 || e.pointerType === 'touch' || !canMove(it)) return;
       drag.on = { it: it, li: li, x: e.clientX, y: e.clientY, id: e.pointerId, live: false, slot: -1, targets: [] };
     },
     move(e) {
       const d = drag.on;
-      if (!d || d.touch || e.pointerId !== d.id) return;
+      if (!d || d.touch || e.pointerId !== d.id || d.blocked) return;
       if (!d.live) {
         if (Math.abs(e.clientY - d.y) < DRAG_PX && Math.abs(e.clientX - d.x) < DRAG_PX) return;
+        // A drag while the last action saves: not taken, and said.
+        if (app.busy) {
+          d.blocked = true;
+          busyNote();
+          return;
+        }
         drag.lift(d, 'dragging');
         try {
           d.li.setPointerCapture(e.pointerId);
@@ -2799,7 +2972,7 @@
     },
     // --- a finger
     touchStart(e, it, li) {
-      if (drag.on || e.touches.length !== 1 || app.busy || !canMove(it)) return;
+      if (drag.on || e.touches.length !== 1 || !canMove(it)) return;
       const t = e.touches[0];
       const d = { it: it, li: li, x: t.clientX, y: t.clientY, lastX: t.clientX, lastY: t.clientY, id: t.identifier, touch: true, live: false, slot: -1, targets: [] };
       d.timer = setTimeout(() => drag.pickUp(d), HOLD_MS);
@@ -2809,6 +2982,7 @@
       if (drag.on !== d) return;
       if (app.busy || !canMove(d.it)) {
         drag.on = null;
+        if (app.busy) busyNote();
         return;
       }
       drag.lift(d, 'lifted');
@@ -2960,6 +3134,12 @@
       if (!d || (e && (d.touch || (e.pointerId !== undefined && e.pointerId !== d.id)))) return;
       drag.on = null;
       clearTimeout(d.timer);
+      // A drag that was not taken (busyNote): its release opens nothing either.
+      if (d.blocked) {
+        drag.swallow = true;
+        setTimeout(() => (drag.swallow = false), 0);
+        return;
+      }
       if (!d.live) return;
       if (d.raf) cancelAnimationFrame(d.raf);
       const to = !cancel && d.slot >= 0 ? drag.drop(d, d.slot) : null;
@@ -3050,6 +3230,8 @@
       if (app.mobile !== 'card') return;
       app.opened++;
       app.mobile = 'list';
+      // Under Unread the card read leaves the list once the user is back on it.
+      app.unreadHold = null;
       app.menuFor = null;
       const a = document.activeElement;
       if (a && a !== document.body && (byId('card').contains(a) || byId('general').contains(a))) a.blur();
@@ -4085,7 +4267,18 @@
   }
 
   function flashText(fl) {
-    return fl.eventId ? fl.text + ' · ' + eventProgress(fl.eventId) : fl.text;
+    const t = fl.eventId ? fl.text + ' · ' + eventProgress(fl.eventId) : fl.text;
+    return fl.missed ? t + ' · your next action was not taken, try again' : t;
+  }
+
+  // An action asked for while the last one is still saving (slice 12): it is not taken, and
+  // the note says so, once per save. The save's own note, when it ends, says it again
+  // (flashText, missed).
+  function busyNote() {
+    if (app.busyNoted) return;
+    app.busyNoted = true;
+    app.flash = { text: 'Still saving the last action. Try again.', tone: 'warn' };
+    render();
   }
 
   function renderFlash() {
@@ -4163,10 +4356,18 @@
     const q = app.state ? app.state.queue : [];
     for (const b of byId('filters').querySelectorAll('button')) {
       const f = b.dataset.filter;
+      b.setAttribute('aria-pressed', String(app.filter === f));
+      // Unread: the number of threads with unseen messages from the agent, shown above 0 only.
+      if (f === 'unread') {
+        const c = b.querySelector('.chip-count');
+        const u = unreadThreads().length;
+        c.textContent = u ? String(u) : '';
+        c.hidden = !u;
+        continue;
+      }
       const n = f === 'all' ? q.length : q.filter((it) => it.kind === f).length;
       const name = f === 'all' ? 'All' : KIND[f].filter;
       b.textContent = name + ' ' + n;
-      b.setAttribute('aria-pressed', String(app.filter === f));
     }
   }
 
@@ -4205,6 +4406,8 @@
   function openCard(id, focus) {
     docView.dismiss();
     app.opened++;
+    // Under Unread the card opened keeps its row while it is read; the one before lets go.
+    app.unreadHold = id;
     app.screen = 'next';
     narrowView.open();
     app.fresh = app.fresh.filter((x) => x !== id);
@@ -4926,9 +5129,9 @@
   function renderDeferred() {
     const ul = byId('deferred');
     clear(ul);
-    const items = app.state ? app.state.deferred.filter(matches) : [];
-    // Searching, a section with no match hides, title and all.
-    const off = !!app.query && !items.length;
+    const items = app.state ? app.state.deferred.filter(inSection) : [];
+    // Searching, or under Unread, a section with no match hides, title and all.
+    const off = (!!app.query || app.filter === 'unread') && !items.length;
     ul.hidden = off;
     byId('later-title').hidden = off;
     if (!items.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing deferred.' }));
@@ -4956,7 +5159,7 @@
   function waitingView() {
     const all = app.state ? app.state.waiting || [] : [];
     const items = all.filter(inFilter);
-    return { items: items, open: app.waitingOpen || (!!app.query && items.length > 0) };
+    return { items: items, open: app.waitingOpen || ((!!app.query || app.filter === 'unread') && items.length > 0) };
   }
 
   function renderWaiting() {
@@ -5038,23 +5241,42 @@
     return '';
   }
 
-  // The newest CLOSED_SHOWN closed items; "Show all N" lists every item closed this week.
+  // Recently closed's rows by search, newest first. Under Unread: every unread closed item, the
+  // week's and older ones too (those have only a thread in /state; their items come from
+  // GET /items/:id into app.extra: unreadMissing), newest first.
+  function closedPool() {
+    const s = app.state;
+    if (!s) return [];
+    if (app.filter !== 'unread') return s.recentlyClosed.filter(matches);
+    const week = s.recentlyClosed.filter(listed);
+    const old = [];
+    for (const t of s.threads || []) {
+      const it = t.itemId !== null && !inState(t.itemId) ? app.extra[t.itemId] : null;
+      if (it && CLOSED.includes(it.state) && listed(it)) old.push(it);
+    }
+    old.sort((a, b) => ((a.closedAt || '') < (b.closedAt || '') ? 1 : -1));
+    return week.concat(old);
+  }
+
+  // The newest CLOSED_SHOWN closed items; "Show all N" lists every item closed this week. Under
+  // Unread every one listed, with no cap.
   function shownClosed() {
-    const all = app.state ? app.state.recentlyClosed.filter(matches) : [];
-    return app.closedAll ? all : all.slice(0, CLOSED_SHOWN);
+    const all = closedPool();
+    return app.closedAll || app.filter === 'unread' ? all : all.slice(0, CLOSED_SHOWN);
   }
 
   function renderClosed() {
     const ul = byId('closed');
     clear(ul);
-    const all = app.state ? app.state.recentlyClosed.filter(matches) : [];
-    const off = !!app.query && !all.length;
+    const all = closedPool();
+    const unread = app.filter === 'unread';
+    const off = (!!app.query || unread) && !all.length;
     ul.hidden = off;
     byId('closed-title').hidden = off;
     if (!all.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing closed this week.' }));
     const items = shownClosed();
     const more = byId('closed-all');
-    more.hidden = all.length <= CLOSED_SHOWN;
+    more.hidden = unread || all.length <= CLOSED_SHOWN;
     more.textContent = app.closedAll ? 'Show the latest ' + CLOSED_SHOWN : 'Show all ' + all.length;
     more.setAttribute('aria-expanded', String(app.closedAll));
     for (const it of items) {
@@ -5140,7 +5362,8 @@
 
   // Every row on screen, in display order: Doing, Up next, Later, Waiting (when unfolded), the
   // Recently closed rows shown (the latest few, or all after Show all). Each section as drawn:
-  // the queue and Waiting by the kind filter and search, Later and Recently closed by search.
+  // the queue and Waiting by the kind filter and search, Later and Recently closed by search
+  // (under Unread, every section by listed, and all of Recently closed's).
   // pinned: the row opens as a pinned card, as a click on it does.
   function shownRows() {
     if (!app.state) return [];
@@ -5152,7 +5375,7 @@
     const pin = (it) => ({ it: it, pinned: true });
     const waiting = waitingView();
     return rows.concat(
-      app.state.deferred.filter(matches).map(pin),
+      app.state.deferred.filter(inSection).map(pin),
       waiting.open ? waiting.items.map(pin) : [],
       shownClosed().map(pin)
     );
@@ -5286,7 +5509,9 @@
         app.selectedId = null;
         app.focus = null;
         app.laterFor = null;
+        app.unreadHold = null;
         render();
+        unreadMissing.load();
       });
     }
     byId('add').addEventListener('submit', async (e) => {

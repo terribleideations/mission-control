@@ -62,8 +62,14 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     Ok(menu)
 }
 
-/// A menu item was chosen: Undo or Redo runs its script in the page; anything else is not ours.
+/// A menu item was chosen: Undo or Redo runs its script in the page; the menu-bar menu's "Sound
+/// for messages" flips the sound (menu events from the menu-bar menu come here too); anything
+/// else is not ours.
 pub fn chosen<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    if id == crate::sound::MENU_ID {
+        crate::sound::toggle(app);
+        return;
+    }
     if let Some(item) = ITEMS.iter().find(|i| i.id == id)
         && let Some(w) = app.get_webview_window("main")
     {

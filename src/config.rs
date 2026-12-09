@@ -56,6 +56,8 @@ pub const FACE_MIN: u32 = 32;
 /// icon when `icon` is not set.
 pub const ICON_MIN: u32 = 512;
 pub const LINK_HOSTS_MAX: usize = 32;
+/// The largest `message_sound`, in bytes (1 MiB).
+pub const SOUND_MAX: u64 = 1024 * 1024;
 
 /// The fields that have an environment variable, and its name. The others are file-only.
 pub const ENV_VARS: &[(&str, &str)] = &[
@@ -113,6 +115,9 @@ pub struct Settings {
     pub phone_host: Option<String>,
     pub tailscale_login: Option<String>,
     pub link_hosts: Vec<String>,
+    /// The window app's sound for a message from the agent: a WAV, AIFF, AIFC or CAF file, at
+    /// most [`SOUND_MAX`] bytes. Unset: the Mac's own alert sound.
+    pub message_sound: Option<PathBuf>,
     /// Where each field's value came from, by its name in the file.
     pub sources: BTreeMap<&'static str, Source>,
 }
@@ -134,6 +139,7 @@ struct FileRaw {
     phone_host: Option<Spanned<String>>,
     tailscale_login: Option<Spanned<String>>,
     link_hosts: Option<Spanned<Vec<String>>>,
+    message_sound: Option<Spanned<String>>,
 }
 
 /// The file being read: its path and text, to turn a byte offset into a line.
@@ -186,6 +192,7 @@ impl Settings {
             phone_host: None,
             tailscale_login: None,
             link_hosts: default_link_hosts(),
+            message_sound: None,
             sources,
         }
     }
@@ -295,6 +302,19 @@ impl Settings {
             self.link_hosts = check_link_hosts(v.get_ref()).map_err(|why| ctx.at(&v, why))?;
             self.sources.insert("link_hosts", Source::File);
         }
+        if let Some(v) = raw.message_sound {
+            let line = ctx.line(v.span().start);
+            let p = expand(v.get_ref(), home)
+                .map_err(|why| ctx.at(&v, format!("message_sound {why}")))?;
+            check_sound(&p).map_err(|why| {
+                ctx.at(
+                    &v,
+                    format!("message_sound {} (line {line}): {why}", p.display()),
+                )
+            })?;
+            self.message_sound = Some(p);
+            self.sources.insert("message_sound", Source::File);
+        }
         Ok(())
     }
 
@@ -382,6 +402,7 @@ impl Settings {
             ("phone_host", json!(self.phone_host)),
             ("tailscale_login", json!(self.tailscale_login)),
             ("link_hosts", json!(self.link_hosts)),
+            ("message_sound", json!(path(&self.message_sound))),
         ];
         let mut settings = serde_json::Map::new();
         for (k, v) in values {
@@ -409,6 +430,7 @@ pub const FIELDS: &[&str] = &[
     "phone_host",
     "tailscale_login",
     "link_hosts",
+    "message_sound",
 ];
 
 fn read_file(path: &Path) -> Result<String> {
@@ -535,6 +557,44 @@ fn check_picture(path: &Path, min: u32) -> std::result::Result<u32, String> {
         return Err(format!("must be at least {min}x{min} ({w}x{h} here)"));
     }
     Ok(w)
+}
+
+/// `message_sound`: a regular file of at most [`SOUND_MAX`] bytes whose header is a WAV
+/// (`RIFF....WAVE`), an AIFF or AIFC (`FORM....AIFF`, `FORM....AIFC`) or a CAF (`caff`).
+fn check_sound(path: &Path) -> std::result::Result<(), String> {
+    const KIND: &str = "must be WAV, AIFF, AIFC or CAF, at most 1 MiB";
+    let unread = |_| "cannot be read".to_string();
+    let meta = std::fs::metadata(path).map_err(unread)?;
+    if !meta.is_file() || meta.len() > SOUND_MAX {
+        return Err(KIND.into());
+    }
+    let mut head = [0u8; 12];
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            let mut n = 0;
+            while n < head.len() {
+                match f.read(&mut head[n..])? {
+                    0 => break,
+                    k => n += k,
+                }
+            }
+            Ok(n)
+        })
+        .map_err(unread)
+        .and_then(|n| {
+            if sound_header(&head[..n]) {
+                Ok(())
+            } else {
+                Err(KIND.into())
+            }
+        })
+}
+
+/// A sound file's first 12 bytes name a kind the Mac plays: WAV, AIFF, AIFC or CAF.
+fn sound_header(h: &[u8]) -> bool {
+    (h.len() >= 12 && &h[..4] == b"RIFF" && &h[8..12] == b"WAVE")
+        || (h.len() >= 12 && &h[..4] == b"FORM" && (&h[8..12] == b"AIFF" || &h[8..12] == b"AIFC"))
+        || (h.len() >= 4 && &h[..4] == b"caff")
 }
 
 /// The width and height a PNG's first 24 bytes give: the signature, then the IHDR chunk.
@@ -774,15 +834,17 @@ mod tests {
         let face = png(tmp.path(), "face.png", 32, 32);
         let icon = png(tmp.path(), "icon.png", 512, 512);
         let mask = png(tmp.path(), "mask.png", 1024, 1024);
+        let chirp = sound(tmp.path(), "chirp.wav", b"RIFF\0\0\0\0WAVE", 64);
         let text = format!(
             "agent_name = \"Ada\"\napp_name = \"Work\"\nface = \"{}\"\nicon = \"{}\"\n\
              icon_maskable = \"{}\"\naccent = \"#B79BFF\"\nstate_dir = \"~/s\"\n\
              session = \"ada\"\nport = 9000\nphone_port = 9001\n\
              phone_host = \"Mac.tail0000.ts.net\"\ntailscale_login = \"u@example.com\"\n\
-             link_hosts = [\"example.org\"]\n",
+             link_hosts = [\"example.org\"]\nmessage_sound = \"{}\"\n",
             face.display(),
             icon.display(),
-            mask.display()
+            mask.display(),
+            chirp.display()
         );
         let (tmp2, s) = with_file(&text, &[]);
         let s = s.unwrap();
@@ -801,6 +863,7 @@ mod tests {
             ("mac.tail0000.ts.net", "u@example.com", 9001)
         );
         assert_eq!(s.link_hosts, ["example.org"]);
+        assert_eq!(s.message_sound.as_deref(), Some(chirp.as_path()));
         assert!(
             FIELDS.iter().all(|f| s.source(f) == Source::File),
             "{:?}",
@@ -908,6 +971,59 @@ mod tests {
         // A 256 px face is fine as the avatar.
         let (_t, s) = with_file(&format!("face = \"{}\"\n", small.display()), &[]);
         assert_eq!(s.unwrap().face_size, Some(256));
+    }
+
+    /// A file whose first bytes are `head`, padded with zeros to `len` bytes.
+    fn sound(dir: &Path, name: &str, head: &[u8], len: usize) -> PathBuf {
+        let mut b = head.to_vec();
+        b.resize(len.max(head.len()), 0);
+        let p = dir.join(name);
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_message_sound_is_a_wav_aiff_aifc_or_caf_of_1_mib_at_most() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wav = sound(tmp.path(), "chirp.wav", b"RIFF\x24\0\0\0WAVEfmt ", 1024);
+        let aifc = sound(
+            tmp.path(),
+            "chirp.aifc",
+            b"FORM\0\0\0\x40AIFCFVER",
+            1024 * 1024,
+        );
+        for good in [&wav, &aifc] {
+            let (_t, s) = with_file(&format!("message_sound = \"{}\"\n", good.display()), &[]);
+            let s = s.unwrap();
+            assert_eq!(s.message_sound.as_deref(), Some(good.as_path()));
+            assert_eq!(s.source("message_sound"), Source::File);
+            assert_eq!(
+                s.to_json()["settings"]["message_sound"]["value"],
+                json!(good.display().to_string())
+            );
+        }
+        let missing = tmp.path().join("missing.wav");
+        let png_as_wav = png(tmp.path(), "chart.wav", 64, 64);
+        let big = sound(tmp.path(), "big.wav", b"RIFF\0\0\0\0WAVE", 1024 * 1024 + 1);
+        let kind = "must be WAV, AIFF, AIFC or CAF, at most 1 MiB";
+        for (p, says) in [
+            (&missing, "cannot be read"),
+            (&png_as_wav, kind),
+            (&big, kind),
+        ] {
+            // On line 2, so the line is not the first by chance.
+            let e = mistake(&format!(
+                "agent_name = \"Ada\"\nmessage_sound = \"{}\"\n",
+                p.display()
+            ));
+            assert!(
+                e.contains(&format!(
+                    "config.toml:2: message_sound {} (line 2): {says}",
+                    p.display()
+                )),
+                "{e}"
+            );
+        }
     }
 
     #[test]

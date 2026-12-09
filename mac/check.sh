@@ -44,6 +44,10 @@
 #      Hide ⌘H, Quit ⌘Q, Close Window ⌘W and Minimize ⌘M are still there, and no item takes a
 #      key the page uses; choosing Undo runs the page's undo once (a Done is undone), Redo
 #      does it again; a ⌘Z keydown alone, in the window, runs nothing and is left to the menu.
+#  20. the sound for a message: a message from the agent makes the page call play_sound, which
+#      (probe mode plays nothing) logs the settings' message_sound; "Sound for messages" in the
+#      menu-bar menu turns it off ("sound off"), the prefs file keeps that across a restart of
+#      the app, and turned on again with no message_sound it is the Mac's alert sound.
 #
 #   mac/check.sh            (from the repo, after `cargo build` of both crates)
 #
@@ -71,6 +75,8 @@ export MC_STATE_DIR="$work/state"
 # The settings file, like the work copy's but with its own app name and link hosts (17). The
 # hub and the app both read it; MC_STATE_DIR is over its (absent) state_dir.
 export MC_CONFIG="$work/config.toml"
+# The message sound (20): a short WAV, made here.
+python3 -c 'import sys, wave; w = wave.open(sys.argv[1], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(b"\0\0" * 800); w.close()' "$work/chirp.wav"
 cat >"$MC_CONFIG" <<TOML
 app_name = "Work Control"
 agent_name = "Ada"
@@ -79,6 +85,7 @@ face = "$repo/page/img/mark-192.png"
 icon = "$repo/page/img/mark-512.png"
 icon_maskable = "$repo/page/img/mark-maskable-512.png"
 link_hosts = ["github.com", "example.org"]
+message_sound = "$work/chirp.wav"
 TOML
 probe="$work/probe"
 log="$probe/probe.log"
@@ -522,4 +529,40 @@ page "window.__TAURI_INTERNALS__.invoke('take_pending_open').then((p) => ($repor
 wait_for "^left after the stall " 5
 grep -q "^left after the stall null\$" "$log" || fail "the click is still pending after it opened: $(grep '^left after the stall ' "$log")"
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu"
+# 20. The sound for a message. The window is hidden, so no thread is watched: a message from the
+# agent makes the page call play_sound, which logs the settings' file. The menu's "Sound for
+# messages" turns it off, the prefs file (in the probe folder) keeps that across a restart, and
+# on again with no message_sound in the settings it is the Mac's alert sound.
+# A reload first: the page's 5 s between sounds starts again, and its first state is silent.
+loads="$(grep -c 'page load Finished' "$log")"
+page "location.reload();"
+wait_count "page load Finished" $((loads + 1)) 10
+page "(function w() { if (document.querySelector('#list .row')) ($report)('sound ready'); else setTimeout(w, 100); })();"
+wait_for "^sound ready" 10
+files="$(grep -c "^sound file $work/chirp.wav\$" "$log" || true)"
+snd_item="$(printf '%s' '{"kind":"do","title":"A thread for the sound","why":"x","urgency":{"level":"whenever"}}' | "$mc" item add | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])')"
+printf '{"itemId":"%s","text":"A message for the sound."}' "$snd_item" | "$mc" say >/dev/null
+wait_count "^sound file $work/chirp.wav\$" $((files + 1)) 10
+choose mc-sound
+wait_for "^sound for messages off\$" 5
+page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('sound asked off'));"
+wait_for "^sound asked off" 5
+grep -qx "sound off" "$log" || fail "the switch off: $(grep '^sound ' "$log")"
+grep -qxF '{"sound":false}' "$probe/prefs.json" || fail "the prefs file: $(cat "$probe/prefs.json" 2>&1)"
+kill "$app_pid"
+wait "$app_pid" 2>/dev/null || true
+grep -v '^message_sound' "$MC_CONFIG" >"$work/config-beep.toml"
+loads="$(grep -c 'page load Finished' "$log")"
+MC_CONFIG="$work/config-beep.toml" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
+app_pid=$!
+wait_count "page load Finished" $((loads + 1)) 20
+page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('sound asked restarted'));"
+wait_for "^sound asked restarted" 5
+[ "$(grep -cx 'sound off' "$log")" = 2 ] || fail "after a restart the sound is not still off: $(grep '^sound ' "$log")"
+choose mc-sound
+wait_for "^sound for messages on\$" 5
+page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('sound asked on'));"
+wait_for "^sound asked on" 5
+grep -qx "sound beep" "$log" || fail "on with no message_sound: $(grep '^sound ' "$log")"
+
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound"

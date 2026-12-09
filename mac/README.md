@@ -18,6 +18,11 @@ no token and no pairing.
   (added at now, raised to now, or promoted at now), once per alert. The notification names the
   item and says "Marked now.". In the window, the page asks the app to post the notification. Clicking it brings the window forward with that item's
   card open; for an item already closed, the window just shows the list.
+- **Sound.** A message from the agent plays a sound (the page decides when: not for the thread
+  on screen in the focused window, at most one every 5 s): the file `message_sound` names
+  (`/usr/bin/afplay`, at the output volume), else the Mac's alert sound. "Sound for messages" in
+  the menu bar menu, beside Show and Quit, turns it off and on; the choice is kept in
+  `prefs.json` in the app's app-support folder (`src/sound.rs`).
 - **Hub down.** The window says "Hub down" and tries again every 2 s. The app never starts or
   stops the hub; launchd runs it.
 - **Only the hub's page.** The window cannot leave `mc://localhost`. Only the page's own
@@ -33,7 +38,7 @@ no token and no pairing.
 - **Settings.** The app reads `mc`'s settings file (`~/.config/mission-control/config.toml`,
   or the file `MC_CONFIG` names) each time it starts: the store's folder (`state_dir`; that is
   how it finds the hub when started from the Dock), the window's title and menu (`app_name`),
-  the menu-bar icon (`face`, else the built-in mark) and `link_hosts`. `MC_STATE_DIR` is over
+  the menu-bar icon (`face`, else the built-in mark), `link_hosts` and `message_sound`. `MC_STATE_DIR` is over
   the file, as in `mc`. If a field it uses has a mistake, the window says so instead of showing
   the page; `mc config` shows the whole file's state. After a change, quit the app and start it
   again.

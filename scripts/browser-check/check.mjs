@@ -150,7 +150,7 @@ const runRaw = (args, input) => {
   try {
     return JSON.parse(execFileSync(mc, args, { env, input: input || '' }).toString());
   } catch (e) {
-    return { exit: e.status, out: String(e.stdout) };
+    return { exit: e.status, out: String(e.stdout), err: String(e.stderr) };
   }
 };
 // Slice 7: an item added without a position goes to the top of its level. Most checks here
@@ -297,7 +297,8 @@ try {
   // Every POST to /events and /presence passes through here: recorded, and failed while
   // failEvents is set (for /events only).
   let failEvents = false;
-  // While set, a POST to /events gets this answer from here instead ({status, body}).
+  // While set, a POST to /events gets this answer from here instead ({status, body}), `after`
+  // ms late if given.
   let fakeEvents = null;
   // While set, the live stream (and every other request P lets through here) gets this answer.
   let fakeStream = null;
@@ -346,13 +347,19 @@ try {
           responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
           body: Buffer.from(JSON.stringify(fakeStream.body)).toString('base64'),
         });
-      else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body)))
-        send('Fetch.fulfillRequest', {
-          requestId: d.params.requestId,
-          responseCode: fakeEvents.status,
-          responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-          body: Buffer.from(JSON.stringify(fakeEvents.body)).toString('base64'),
-        });
+      else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body))) {
+        const fake = fakeEvents;
+        setTimeout(
+          () =>
+            send('Fetch.fulfillRequest', {
+              requestId: d.params.requestId,
+              responseCode: fake.status,
+              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+              body: Buffer.from(JSON.stringify(fake.body)).toString('base64'),
+            }),
+          fake.after || 0
+        );
+      }
       else if (failEvents && url.includes('/events')) send('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'ConnectionRefused' });
       else if (delayEvents && url.includes('/events')) setTimeout(() => send('Fetch.continueRequest', { requestId: d.params.requestId }), delayEvents);
       else send('Fetch.continueRequest', { requestId: d.params.requestId });
@@ -951,8 +958,8 @@ try {
   ok('U focus back on the shown thread clears it', (await rowBadge(uItem)) === '' && !(await title()).startsWith('('), { row: await rowBadge(uItem), title: await title() });
   ok('U the General row names ⌘G, and Up next names no one-letter key', (await js(`document.getElementById('general-row').title`)) === 'General (⌘G)' && !/N opens the first/.test(await js(`document.getElementById('upnext-title').title`)), null);
 
-  // --- FO: the reply box takes the focus. Opening a card or General puts the cursor in its box;
-  // a closed card leaves nothing focused; after a clicked action the box has it again, so Space
+  // --- FO: the reply box takes the focus. Opening a card or General puts the cursor in its box,
+  // a closed card's too (slice 12); after a clicked action the box has it again, so Space
   // never presses a button; a push never moves it; D, N, G, C, /, + and = are text, and outside
   // a field do nothing; a draft survives a switch. -----------------------------------------------------------------------------------
   {
@@ -1055,13 +1062,22 @@ try {
     await sleep(800);
     ok('FO Space after a clicked Later choice presses nothing', foEvents() === foEv2 && (await card()) === foAfter && stateOf(foAfter) === foState && stateOf(foB) === 'deferred', { sent: foEvents() - foEv2, card: await card() });
     await typeInto('#card .card-composer textarea', '');
-    // A closed card, opened with the pointer from Recently closed: nothing has the focus.
+    // CF (slice 12): a closed card, opened with the pointer from Recently closed, puts the
+    // cursor in its reply box, as any card does; after a Reply there it is back in the box;
+    // ⌘↩ (no Done on a closed card) sends nothing.
     if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) !== 'true') await click('#closed-all');
     await waitFor('closed row ' + foC, async () => js(`!!document.querySelector('#closed [data-closed-row="${foC}"]')`));
     await pointerClick(`#closed [data-closed-row="${foC}"]`);
     await waitFor('card ' + foC, async () => (await card()) === foC);
-    await sleep(300);
-    ok('FO a closed card: nothing has the focus, not even the clicked row', (await focused()) === 'body', await focused());
+    ok('CF a closed card: the cursor is in its reply box, not on the clicked row', await waitFor('closed box', foBox(foC), 2000), await focused());
+    await typeInto('#card .card-composer textarea', 'A note on a closed item');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('closed reply saved', async () => (run(['export']).messages || []).some((m) => m.itemId === foC && m.text === 'A note on a closed item'));
+    ok('CF after a Reply on the closed card the cursor is back in its box', await waitFor('closed box after reply', foBox(foC), 2000), { card: await card(), focus: await focused() });
+    const cfEv = foEvents();
+    await key('Enter', 2, { code: 'Enter', windowsVirtualKeyCode: 13 });
+    await sleep(800);
+    ok('CF ⌘↩ on a closed card sends nothing', foEvents() === cfEv && stateOf(foC) === 'done' && (await card()) === foC, { sent: foEvents() - cfEv, state: stateOf(foC), card: await card() });
     if ((await js(`document.getElementById('closed-all').getAttribute('aria-expanded')`)) === 'true') await click('#closed-all');
     await toNext();
   }
@@ -1954,8 +1970,9 @@ try {
   await waitFor('closed card cleared', async () => (await card()) === wItem && (await rowBadge(wItem)) === '' && (await tCount()) === 0);
   ok('W opening the closed card clears its row and the title', (await card()) === wItem && (await rowBadge(wItem)) === '' && (await tCount()) === 0 && (await gBadge()) === null, { row: await rowBadge(wItem), title: await title(), general: await gBadge() });
   // Q-1's shape: an item closes, five more close after it, then the agent posts twice in its thread.
-  // It is past the shown 5, so it holds no count. A post in a shown closed row afterwards is the
-  // sentinel that the page has both: the title then counts that 1 only.
+  // It is past the shown 5, so it has no row; since slice 12 the title counts it anyway (every
+  // unread thread, as the Unread chip does). A post in a shown closed row afterwards is the
+  // sentinel that the page has both: the title then counts 3.
   await rowClick(target);
   await waitFor('card back on ' + target, async () => (await card()) === target);
   const qItem = run(['item', 'add'], JSON.stringify({ kind: 'question', title: 'Closed long ago', why: 'q-1 shape', ask: 'Which?', urgency: { level: 'whenever' } })).item.id;
@@ -1971,10 +1988,11 @@ try {
   const sentinel = lastFiller;
   run(['say'], JSON.stringify({ itemId: sentinel, text: 'Sentinel' }));
   await waitFor('sentinel badge', async () => (await rowBadge(sentinel)) === '1');
-  ok('W two posts in a closed item past the shown 5: no row, and the title counts only the shown row (1)', (await rowBadge(qItem)) === null && (await tCount()) === 1, { q: await rowBadge(qItem), title: await title(), listed: await listedIds() });
+  await waitFor('the title counts both', async () => (await tCount()) === 3);
+  ok('W two posts in a closed item past the shown 5: no row, and the title counts them with the shown row (3)', (await rowBadge(qItem)) === null && (await tCount()) === 3, { q: await rowBadge(qItem), title: await title(), listed: await listedIds() });
   await click(`#closed [data-closed-row="${sentinel}"]`);
-  await waitFor('sentinel cleared', async () => (await rowBadge(sentinel)) === '' && (await tCount()) === 0);
-  ok('W with the shown row read, the title total is 0', (await tCount()) === 0 && (await gBadge()) === null, { title: await title(), general: await gBadge() });
+  await waitFor('sentinel cleared', async () => (await rowBadge(sentinel)) === '' && (await tCount()) === 2);
+  ok('W with the shown row read, the title total is the 2 past the shown 5', (await tCount()) === 2 && (await gBadge()) === null, { title: await title(), general: await gBadge() });
   // Show all puts its row on screen: then it counts there, and in the title.
   await rowClick(target);
   await waitFor('card back on ' + target, async () => (await card()) === target);
@@ -1983,8 +2001,8 @@ try {
   await waitFor('the title counts it', async () => (await tCount()) === 2);
   ok('W Show all: its row shows 2 and the title counts it', (await rowBadge(qItem)) === '2' && (await tCount()) === 2, { row: await rowBadge(qItem), title: await title() });
   await collapse();
-  await waitFor('collapsed', async () => (await tCount()) === 0);
-  ok('W the latest 5 again: the title is 0', (await tCount()) === 0, await title());
+  await waitFor('collapsed', async () => (await rowBadge(qItem)) === null);
+  ok('W the latest 5 again: no row, and the title still counts it (2)', (await tCount()) === 2, await title());
   // First load after the deploy: a device that never marked it (no seen:<id>, no seen:rows)
   // takes the closed items past the shown 5 as seen, while a shown row keeps its count.
   run(['say'], JSON.stringify({ itemId: sentinel, text: 'Sentinel again' }));
@@ -4779,6 +4797,292 @@ try {
     await sleep(300);
     await typeInto('#search', '');
     for (const id of [ptLong, pt200, ptShort, ptFresh]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'title check' }));
+    await sleep(300);
+  }
+
+  // --- UF: the Unread filter (slice 12). Its chip counts the threads with messages from the
+  // agent this device has not seen, General and old closed items included; the title sums
+  // their messages. Under it every section lists only those rows (General stays pinned on
+  // top); the open card's row stays while it is read; ⌘J and the next card after Done follow
+  // the rows shown; an old closed item's row comes from GET /items/:id, and one the hub no
+  // longer has is marked seen. ------------------------------------------------------------------
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    const chipN = () => js(`(() => { const c = document.querySelector('#filters [data-filter=unread] .chip-count'); return c.hidden ? 0 : Number(c.innerText); })()`);
+    const shown = (sel) => js(`[...document.querySelectorAll(${JSON.stringify(sel)})].filter((b) => b.getClientRects().length).map((b) => b.querySelector('.row-id').innerText)`);
+    const ufAdd = (title, extra) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title: 'UF12 ' + title, why: 'unread filter', urgency: { level: 'whenever' } }, extra || {}))).item.id;
+    const ufN = ufAdd('nothing unread');
+    const uf1 = ufAdd('one');
+    const uf2 = ufAdd('two');
+    const ufW = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'UF12 waiting', state: 'waiting', waitingOn: 'Ana' })).item.id;
+    const ufC = ufAdd('closed this week');
+    const ufO = ufAdd('closed long ago');
+    for (const id of [ufC, ufO]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'closed for the unread filter' }));
+    execFileSync('sqlite3', [state + '/mc.db', `UPDATE items SET created_at = '${old}', updated_at = '${old}', closed_at = '${old}' WHERE id = '${ufO}';`]);
+    await waitFor('row ' + ufN, async () => rowClick(ufN));
+    await waitFor('card ' + ufN, async () => (await card()) === ufN);
+    await sleep(300);
+    const c0 = await chipN();
+    const t0 = await tCount();
+    for (const id of [uf1, uf2, ufW, ufC]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the unread filter' }));
+    run(['say'], JSON.stringify({ itemId: ufO, text: 'Long after the close' }));
+    run(['say'], JSON.stringify({ itemId: ufO, text: 'And again' }));
+    run(['say'], JSON.stringify({ text: 'New in General for the unread filter' }));
+    await waitFor('the chip counts six more', async () => (await chipN()) === c0 + 6);
+    ok('UF the chip counts the threads with unread messages, General and an old closed item included', (await chipN()) === c0 + 6, { before: c0, now: await chipN() });
+    ok('UF the title sums their messages, the old closed item\'s too', (await tCount()) === t0 + 7, { before: t0, title: await title() });
+    await typeInto('#search', 'UF12');
+    await click('#filters [data-filter=unread]');
+    await waitFor('the old closed row', async () => (await shown('#closed .row')).includes(ufO), 6000);
+    const uq = await shown('#doing .row, #upnext .row');
+    const ufFirst = await card();
+    const uView = { queue: uq, waiting: await shown('#waiting .row'), closed: await shown('#closed .row'), later: await js(`document.getElementById('later-title').hidden && document.getElementById('deferred').hidden`), general: await js(`!!document.getElementById('general-row').getClientRects().length`), pressed: await js(`document.querySelector('#filters [data-filter=unread]').getAttribute('aria-pressed')`) };
+    ok('UF Unread lists only the unread rows: the queue\'s, Waiting open, Recently closed with the old closed item; Later hidden; General pinned', uView.pressed === 'true' && uq.length === 2 && uq.includes(uf1) && uq.includes(uf2) && JSON.stringify(uView.waiting) === JSON.stringify([ufW]) && JSON.stringify(uView.closed) === JSON.stringify([ufC, ufO]) && uView.later && uView.general, uView);
+    ok('UF the open card\'s row stays while it is read', ufFirst === uq[0] && (await rowBadge(ufFirst)) === '' && (await shown('#upnext .row')).includes(ufFirst), { card: ufFirst, badge: await rowBadge(ufFirst) });
+    // ⌘J: the next row shown; the card read before leaves the list.
+    await js('document.activeElement && document.activeElement.blur()');
+    await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
+    await waitFor('⌘J to ' + uq[1], async () => (await card()) === uq[1]);
+    await waitFor('the first row gone', async () => !(await shown('#upnext .row')).includes(ufFirst));
+    ok('UF ⌘J opens the next row shown, and the card read before leaves the list', (await card()) === uq[1] && !(await shown('#upnext .row')).includes(ufFirst), { card: await card(), queue: await shown('#upnext .row') });
+    // Done on the last queue row: the next row shown is Waiting's, opened pinned.
+    await pointerClick('#card .card-composer [data-action=done]');
+    await waitFor(uq[1] + ' done', async () => stateOf(uq[1]) === 'done');
+    await waitFor('card ' + ufW, async () => (await card()) === ufW);
+    ok('UF Done under Unread opens the next row shown (Waiting\'s)', (await card()) === ufW, { card: await card() });
+    // A reload: the old closed item, never opened, is still counted and listed.
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload', async () => (await connTone()) === 'ok');
+    await waitFor('the title after reload', async () => (await tCount()) === t0 + 4);
+    ok('UF first load: the title counts the old closed item\'s unseen messages', (await tCount()) === t0 + 4, { before: t0, title: await title() });
+    await typeInto('#search', 'UF12');
+    await click('#filters [data-filter=unread]');
+    await waitFor('the old closed row after reload', async () => (await shown('#closed .row')).includes(ufO), 6000);
+    ok('UF first load: the old closed item with an unseen message is listed under Unread', (await shown('#closed .row')).includes(ufO) && (await rowBadge(ufO)) === '2', { closed: await shown('#closed .row'), badge: await rowBadge(ufO) });
+    // The phone: the chip, and back from a card read under Unread its row is gone.
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await sleep(400);
+    await js(`history.state && history.state.mc === 'card' ? history.back() : null`);
+    await waitFor('phone list', async () => !(await js(`document.body.classList.contains('m-card')`)));
+    const pChip = await js(`(() => { const b = document.querySelector('#filters [data-filter=unread]'); const c = b.querySelector('.chip-count'); return { shown: !!b.getClientRects().length, pressed: b.getAttribute('aria-pressed'), count: c.hidden ? 0 : Number(c.innerText) }; })()`);
+    ok('UF phone: the Unread chip shows, pressed, with its count', pChip.shown && pChip.pressed === 'true' && pChip.count === (await chipN()) && pChip.count > 0, pChip);
+    await click(`#closed [data-closed-row="${ufO}"]`);
+    await waitFor('phone card ' + ufO, async () => (await js(`document.body.classList.contains('m-card')`)) && (await card()) === ufO);
+    await js('history.back()');
+    await waitFor('phone list again', async () => !(await js(`document.body.classList.contains('m-card')`)));
+    await waitFor('the read row gone', async () => !(await shown('#closed .row')).includes(ufO));
+    ok('UF phone: back from a card read under Unread, its row has left the list', !(await shown('#closed .row')).includes(ufO), await shown('#closed .row'));
+    await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+
+    // UF-gone: an unread item the hub no longer has (deleted under the page) is marked seen.
+    // On General, so no card is open to read it.
+    await typeInto('#search', '');
+    await toGeneral();
+    const ufG = ufAdd('gone');
+    run(['say'], JSON.stringify({ itemId: ufG, text: 'Soon gone' }));
+    await waitFor('row ' + ufG, async () => (await rowBadge(ufG)) === '1');
+    // Closed first: a queue item deleted would leave a gap in the ranks, which fails the store's
+    // write gate.
+    run(['item', 'close', ufG], JSON.stringify({ state: 'done', receipt: 'soon gone' }));
+    await waitFor('closed row ' + ufG, async () => js(`!!document.querySelector('#closed [data-closed-row="${ufG}"]')`));
+    execFileSync('sqlite3', [state + '/mc.db', `DELETE FROM items WHERE id = '${ufG}';`]);
+    await waitFor('marked seen', async () => !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)), 6000);
+    ok('UF-gone an unread item the hub no longer has (404) is marked seen, and no longer counted', !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)) && (await rowBadge(ufG)) === null, { seen: await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`) });
+    // Its messages and events go too, so the store stays whole for mc check.
+    execFileSync('sqlite3', [state + '/mc.db', `DELETE FROM messages WHERE item_id = '${ufG}'; DELETE FROM events WHERE item_id = '${ufG}';`]);
+    await click('#filters [data-filter=all]');
+    for (const id of [ufN, uf1, uf2, ufW]) if (stateOf(id) !== 'done') run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'unread filter check' }));
+    await toGeneral();
+    await toNext();
+    await sleep(300);
+  }
+
+  // --- SN: the sound for a message from the agent (slice 12). The page calls the window's
+  // play_sound; here, a plain tab, it calls window.__mcSoundProbe instead (the stand-in), and a
+  // counting __TAURI_INTERNALS__.invoke proves it never calls the window's. One per message, one
+  // per burst (5 s), none for the thread on screen in the focused window, none for the user's
+  // own, none on a reload's first state; a lost connection (the hub stopped and started again)
+  // sounds once when it comes back. -------------------------------------------------------------
+  {
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__snd = 0; window.__mcSoundProbe = function () { window.__snd++; }; window.__tauriCalls = []; window.__TAURI_INTERNALS__ = { invoke: function (c) { window.__tauriCalls.push(c); return Promise.resolve(); } };` });
+    // An add that fails says why, rather than breaking the run on a missing item.
+    const snAdd = (title, level) => {
+      const r = run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'sound', urgency: { level } }));
+      if (!r.item) throw new Error('mc item add ' + title + ': ' + JSON.stringify(r));
+      return r.item.id;
+    };
+    const snA = snAdd('SN12 on screen', 'today');
+    const snB = snAdd('SN12 elsewhere', 'whenever');
+    run(['say'], JSON.stringify({ itemId: snB, text: 'Before the reload' }));
+    // The hub's state has it before the reload (its poller may not have seen it yet, and the
+    // reloaded page's first state would then not hold it).
+    await waitFor('the message before the reload', async () => (await rowBadge(snB)) === '1');
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload', async () => (await connTone()) === 'ok');
+    await waitFor('row ' + snA, async () => rowClick(snA));
+    await waitFor('card ' + snA, async () => (await card()) === snA);
+    await sleep(1500);
+    const snd = () => js('window.__snd');
+    ok('SN-reload a reload\'s first state sounds nothing', (await snd()) === 0, await snd());
+    // Waits until SOUND_GAP_MS (5 s) has passed since `at`.
+    const pastGap = async (at) => sleep(Math.max(0, 5300 - (Date.now() - at)));
+    run(['say'], JSON.stringify({ itemId: snB, text: 'One' }));
+    await waitFor('one sound', async () => (await snd()) === 1);
+    let at = Date.now();
+    ok('SN a message from the agent sounds once', (await snd()) === 1, await snd());
+    run(['say'], JSON.stringify({ itemId: snB, text: 'Two' }));
+    run(['say'], JSON.stringify({ text: 'Three, in General' }));
+    await sleep(1500);
+    ok('SN a burst within 5 s sounds once', (await snd()) === 1, await snd());
+    await pastGap(at);
+    run(['say'], JSON.stringify({ itemId: snA, text: 'In the thread on screen' }));
+    await sleep(1500);
+    const snShown = await snd();
+    run(['say'], JSON.stringify({ itemId: snB, text: 'Elsewhere again' }));
+    await waitFor('the sound after', async () => (await snd()) === 2);
+    at = Date.now();
+    ok('SN the thread on screen in the focused window sounds nothing (and the next elsewhere does)', snShown === 1 && (await snd()) === 2, { shown: snShown, after: await snd() });
+    await pastGap(at);
+    await typeInto('#card .card-composer textarea', 'SN12 mine');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('own message saved', async () => (run(['export']).messages || []).some((m) => m.itemId === snA && m.text === 'SN12 mine'));
+    await sleep(1500);
+    ok('SN the user\'s own message sounds nothing', (await snd()) === 2, await snd());
+    // A plain tab with no stand-in: a message the page would sound for calls nothing.
+    await pastGap(at);
+    await js('delete window.__mcSoundProbe');
+    run(['say'], JSON.stringify({ itemId: snB, text: 'In a plain tab' }));
+    await sleep(1500);
+    ok('SN in a plain tab (no stand-in) the window\'s play_sound is never called', (await js(`window.__tauriCalls.filter((c) => c === 'play_sound').length`)) === 0 && (await snd()) === 2, await js('window.__tauriCalls'));
+    await js('window.__mcSoundProbe = function () { window.__snd++; }');
+    at = Date.now();
+    // SN-gap: messages while the connection is lost sound once when it is back. The hub stops
+    // (its stream ends; CDP's offline mode leaves an open stream to 127.0.0.1 alone), the agent
+    // writes to the store meanwhile, and a new hub starts on the same port and store.
+    await pastGap(at);
+    await stop(hub);
+    await waitFor('the connection lost', async () => (await connTone()) !== 'ok', 10000);
+    run(['say'], JSON.stringify({ itemId: snB, text: 'While away' }));
+    run(['say'], JSON.stringify({ text: 'While away, in General' }));
+    const hub2 = start(mc, ['serve'], env);
+    let hub2Out = '';
+    hub2.stdout.on('data', (d) => (hub2Out += d));
+    hub2.stderr.on('data', (d) => (hub2Out += d));
+    await until('the hub to listen again', () => hub2Out.includes('"listening"') || hub2.exitCode !== null, 10000);
+    if (hub2.exitCode !== null) throw new Error('mc serve exited on its restart: ' + hub2Out.trim());
+    await waitFor('live again', async () => (await connTone()) === 'ok', 30000);
+    await waitFor('the sound for the gap', async () => (await snd()) === 3, 6000);
+    await sleep(1500);
+    ok('SN-gap messages while the connection was lost sound exactly once when it is back', (await snd()) === 3, await snd());
+    for (const id of [snA, snB]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'sound check' }));
+    await sleep(300);
+  }
+
+  // --- BN: an action asked for while the last one saves is not taken, and the note says so,
+  // once per save: "Still saving the last action. Try again." The save's own note, when it
+  // ends well, says so again after its progress; a refusal shows only the refusal. Enter in a
+  // box kept from sending keeps its text. A plain click still opens a card (no note); a drag
+  // or a finger hold gets the note and moves nothing. ------------------------------------------
+  {
+    const note = 'Still saving the last action. Try again.';
+    const flashNow = () => js(`document.getElementById('flash').textContent`);
+    const tone = () => js(`document.getElementById('flash').dataset.tone`);
+    const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const bnAdd = (t) => run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'BN12 ' + t, why: 'busy note', urgency: { level: 'today' } })).item.id;
+    const bn = ['one', 'two', 'three', 'four', 'five', 'six', 'seven'].map(bnAdd);
+    const ranks = () => requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length;
+    await typeInto('#search', 'BN12');
+    await waitFor('row ' + bn[0], async () => rowClick(bn[0]));
+    await waitFor('card ' + bn[0], async () => (await card()) === bn[0]);
+    // ⌘Z while Done saves (the hub unreachable, so it retries): the note, once per save.
+    failEvents = true;
+    await pointerClick('#card .card-composer [data-action=done]');
+    await waitFor('retrying', async () => /unknown, retrying/.test(await flashNow()));
+    await Z();
+    await waitFor('the note', async () => (await flashNow()) === note);
+    ok('BN ⌘Z while the last action saves: not taken, and the note says so', (await flashNow()) === note && (await tone()) === 'warn', await flashNow());
+    await waitFor('retrying again', async () => /unknown, retrying/.test(await flashNow()), 6000);
+    await Z();
+    await key('Enter', 2, { code: 'Enter', windowsVirtualKeyCode: 13 });
+    await sleep(400);
+    ok('BN the note comes once per save', /unknown, retrying/.test(await flashNow()), await flashNow());
+    failEvents = false;
+    await waitFor(bn[0] + ' done', async () => stateOf(bn[0]) === 'done', 20000);
+    await waitFor('the ending', async () => / · your next action was not taken, try again$/.test(await flashNow()), 20000);
+    const ending = await flashNow();
+    ok('BN the save ends with its own note, its progress, and that the next action was not taken', new RegExp('^Done on ' + bn[0] + ' · [a-z, ]+ · your next action was not taken, try again$').test(ending) && (await tone()) === 'warn' && stateOf(bn[1]) === 'open', { ending, tone: await tone() });
+    // A refusal: only the refusal.
+    await waitFor('row ' + bn[1], async () => rowClick(bn[1]));
+    await waitFor('card ' + bn[1], async () => (await card()) === bn[1]);
+    fakeEvents = { status: 409, body: { refused: true, reason: 'test refusal' }, when: (b) => b && b.type === 'done', after: 1500 };
+    await pointerClick('#card .card-composer [data-action=done]');
+    await sleep(200);
+    await Z();
+    await waitFor('the note before the refusal', async () => (await flashNow()) === note);
+    await waitFor('the refusal', async () => /test refusal/.test(await flashNow()));
+    ok('BN a refused save shows the refusal only', /test refusal/.test(await flashNow()) && !/not taken/.test(await flashNow()), await flashNow());
+    fakeEvents = null;
+    // Enter in a reply box kept from sending by another save: the note, and the text stays.
+    delayEvents = 2500;
+    await pointerClick('#card .card-composer [data-action=done]');
+    await sleep(200);
+    const bnMsgs = (run(['export']).messages || []).length;
+    await typeIntoNow('#card .card-composer textarea', 'BN12 typed while saving');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await sleep(200);
+    ok('BN Enter in a box while another save runs: the note, the text kept, nothing sent', (await flashNow()) === note && (await js(`document.querySelector('#card .card-composer textarea').value`)) === 'BN12 typed while saving' && (run(['export']).messages || []).length === bnMsgs, { flash: await flashNow(), value: await js(`document.querySelector('#card .card-composer textarea').value`) });
+    await waitFor(bn[1] + ' done', async () => stateOf(bn[1]) === 'done', 8000);
+    await sleep(500);
+    // A plain click while saving opens the card, with no note; a 6 px drag gets the note and
+    // neither moves nor opens anything.
+    await waitFor('row ' + bn[2], async () => rowClick(bn[2]));
+    await waitFor('card ' + bn[2], async () => (await card()) === bn[2]);
+    await pointerClick('#card .card-composer [data-action=done]');
+    await sleep(200);
+    await rowClick(bn[3]);
+    await waitFor('card ' + bn[3], async () => (await card()) === bn[3]);
+    ok('BN a plain click on a row while saving opens its card, with no note', (await card()) === bn[3] && (await flashNow()) !== note, await flashNow());
+    const r0 = ranks();
+    const pt = await js(`(() => { const r = document.querySelector('#upnext li[data-item="${bn[4]}"] .row').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+    const mouse = (type, y, buttons) => send('Input.dispatchMouseEvent', { type, x: pt.x, y, button: 'left', buttons, clickCount: 1, pointerType: 'mouse' });
+    await mouse('mouseMoved', pt.y, 0);
+    await mouse('mousePressed', pt.y, 1);
+    await mouse('mouseMoved', pt.y + 3, 1);
+    await mouse('mouseMoved', pt.y + 6, 1);
+    await mouse('mouseReleased', pt.y + 6, 0);
+    await sleep(300);
+    ok('BN a 6 px drag while saving: the note, no move, and no card opened', (await flashNow()) === note && ranks() === r0 && (await card()) === bn[3], { flash: await flashNow(), ranks: ranks() - r0, card: await card() });
+    await waitFor(bn[2] + ' done', async () => stateOf(bn[2]) === 'done', 8000);
+    // A finger hold while saving (the phone): the note, nothing picked up.
+    delayEvents = 6000;
+    await pointerClick('#card .card-composer [data-action=done]');
+    await sleep(200);
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+    await sleep(400);
+    await js(`history.state && history.state.mc === 'card' ? history.back() : null`);
+    await waitFor('phone list', async () => !(await js(`document.body.classList.contains('m-card')`)));
+    const tp = await js(`(() => { const li = document.querySelector('#upnext li[data-item="${bn[5]}"]'); li.scrollIntoView({ block: 'center' }); const b = li.getBoundingClientRect(); return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) }; })()`);
+    const touch = (type) => send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: tp.x, y: tp.y, id: 1, radiusX: 4, radiusY: 4, force: 1 }] });
+    await sleep(100);
+    await touch('touchStart');
+    await sleep(550);
+    const held = { flash: await flashNow(), lifted: await js(`!!document.querySelector('#upnext li.lifted')`) };
+    await touch('touchEnd');
+    ok('BN a finger hold while saving: the note, nothing picked up', held.flash === note && !held.lifted, held);
+    await waitFor(bn[3] + ' done', async () => stateOf(bn[3]) === 'done', 10000);
+    delayEvents = 0;
+    await send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+    await typeInto('#search', '');
+    for (const id of bn) if (stateOf(id) !== 'done') run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'busy note check' }));
+    await toNext();
     await sleep(300);
   }
 

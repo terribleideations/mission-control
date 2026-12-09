@@ -16,6 +16,9 @@
 //! The global shortcut ([`shortcut::SHOW`], ⌃⌥M) brings the window forward from anywhere.
 //! The menu bar is Tauri's default, with Edit's Undo and Redo the page's own ([`menu`]).
 //!
+//! The sound for a message from the agent: the page decides when and calls
+//! [`sound::play_sound`]; "Sound for messages" in the menu-bar menu turns it off ([`sound`]).
+//!
 //! Notifications: the page applies its alert rule and, in the window, calls [`notify`] rather
 //! than a browser notification. A click on one shows the window with that item's card open
 //! ([`open_item`]).
@@ -33,6 +36,7 @@ mod probe;
 mod route;
 mod settings;
 mod shortcut;
+mod sound;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,7 +47,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::ipc::Channel;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::utils::config::BackgroundThrottlingPolicy;
 use tauri::webview::PageLoadEvent;
@@ -676,6 +680,7 @@ fn main() {
         ack_pending_open,
         open_link,
         open_path,
+        sound::play_sound,
         probe::probe,
         probe_streams
     ]);
@@ -687,12 +692,15 @@ fn main() {
         take_pending_open,
         ack_pending_open,
         open_link,
-        open_path
+        open_path,
+        sound::play_sound
     ]);
     let app = builder
         .setup(|app| {
             let handle = app.handle().clone();
             let probing = probing();
+            // The sound's switch, as the prefs file has it (on at first).
+            app.manage(sound::Sound::load(sound::prefs_path(&handle)));
             // Probe mode (tests) shows nothing: no Dock icon, no menu bar item, a hidden window.
             if probing {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -764,12 +772,23 @@ fn main() {
                 let accel = registered.is_ok().then_some(shortcut::SHOW);
                 let show =
                     MenuItem::with_id(app, "show", format!("Show {}", app_name()), true, accel)?;
+                // Its events reach the app's own menu handler (menu::chosen).
+                let sound_item = CheckMenuItem::with_id(
+                    app,
+                    sound::MENU_ID,
+                    sound::MENU_TITLE,
+                    true,
+                    app.state::<sound::Sound>().is_on(),
+                    None::<&str>,
+                )?;
+                app.state::<sound::Sound>().set_item(sound_item.clone());
                 let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                 let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = Vec::new();
                 if let Some(f) = &failed {
                     items.push(f);
                 }
                 items.push(&show);
+                items.push(&sound_item);
                 items.push(&quit);
                 let menu = Menu::with_items(app, &items)?;
                 Some(

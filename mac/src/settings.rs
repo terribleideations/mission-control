@@ -1,5 +1,5 @@
 //! The settings the window takes from `mc`'s settings file (src/config.rs): where the store is,
-//! the app's name, the face (the menu-bar icon) and the link hosts. That file is how the window
+//! the app's name, the face (the menu-bar icon), the link hosts and the message sound. That file is how the window
 //! finds the store when it is started from the Dock, with no environment.
 //!
 //! - Where the file is, as `mc`: `MC_CONFIG` names it (`none`: no file); unset,
@@ -38,6 +38,9 @@ pub struct Settings {
     /// The menu-bar icon; `None`: the built-in mark.
     pub face: Option<PathBuf>,
     pub link_hosts: Vec<String>,
+    /// The sound for a message from the agent; `None`: the Mac's alert sound. `mc` checks its
+    /// kind and size; here it is only the path.
+    pub message_sound: Option<PathBuf>,
 }
 
 /// The fields the window uses; the rest of the file is `mc`'s.
@@ -47,6 +50,7 @@ struct FileRaw {
     face: Option<String>,
     state_dir: Option<String>,
     link_hosts: Option<Vec<String>>,
+    message_sound: Option<String>,
 }
 
 impl Settings {
@@ -58,6 +62,7 @@ impl Settings {
             app_name: DEFAULT_APP_NAME.into(),
             face: None,
             link_hosts: DEFAULT_LINK_HOSTS.iter().map(|h| h.to_string()).collect(),
+            message_sound: None,
         }
     }
 
@@ -111,6 +116,10 @@ impl Settings {
             .map(|d| expand(&d, home).map_err(|why| format!("state_dir {why}")))
             .transpose()?;
         let link_hosts = raw.link_hosts.map(check_link_hosts).transpose()?;
+        let message_sound = raw
+            .message_sound
+            .map(|f| expand(&f, home).map_err(|why| format!("message_sound {why}")))
+            .transpose()?;
         if let Some(v) = app_name {
             self.app_name = v;
         }
@@ -122,6 +131,9 @@ impl Settings {
         }
         if let Some(v) = link_hosts {
             self.link_hosts = v;
+        }
+        if message_sound.is_some() {
+            self.message_sound = message_sound;
         }
         Ok(())
     }
@@ -264,6 +276,42 @@ mod tests {
             ("MC_CONFIG", "none".to_string()),
         ];
         assert_eq!(ok(&env(&e)).app_name, DEFAULT_APP_NAME);
+    }
+
+    #[test]
+    fn the_message_sound_is_read_and_expanded() {
+        let home = tempfile_dir();
+        let file = home.join("c.toml");
+        for (text, want) in [
+            (
+                "message_sound = \"~/sounds/chirp.wav\"\n",
+                Some(home.join("sounds/chirp.wav")),
+            ),
+            (
+                "message_sound = \"/s/chirp.aiff\"\n",
+                Some(PathBuf::from("/s/chirp.aiff")),
+            ),
+            ("app_name = \"A\"\n", None),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let e = [
+                ("HOME", home.display().to_string()),
+                ("MC_CONFIG", file.display().to_string()),
+            ];
+            assert_eq!(ok(&env(&e)).message_sound, want, "{text:?}");
+        }
+        std::fs::write(&file, "message_sound = \"chirp.wav\"\n").unwrap();
+        let e = [
+            ("HOME", home.display().to_string()),
+            ("MC_CONFIG", file.display().to_string()),
+        ];
+        let (s, why) = Settings::load_with(&env(&e));
+        assert!(
+            why.unwrap()
+                .contains("message_sound must be an absolute path"),
+            "a relative path is a mistake"
+        );
+        assert_eq!(s.message_sound, None);
     }
 
     #[test]
