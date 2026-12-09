@@ -1006,9 +1006,19 @@
     return n ? ', ' + countText(n, n >= UNREAD_WINDOW) + ' new from ' + AGENT : '';
   }
 
-  function markSeen(key) {
+  // `shownAt`: for the open card only, the newest message its loaded thread shows. The thread
+  // fetch can show a message before a state frame carries it; if the item then closes before
+  // that frame, the summary's lastAt alone would leave a message the user saw counted unread.
+  function markSeen(key, shownAt) {
     const t = summary(key);
-    if (t && (stored('seen:' + key) || '') < t.lastAt) store('seen:' + key, t.lastAt);
+    let at = t ? t.lastAt : '';
+    if (shownAt && shownAt > at) at = shownAt;
+    if (at && (stored('seen:' + key) || '') < at) store('seen:' + key, at);
+  }
+
+  // The newest message in an item's loaded thread, or ''.
+  function newestShown(key) {
+    return (app.threads[key] || []).reduce((m, x) => (x.at > m ? x.at : m), '');
   }
 
   // A thread is seen while it is on screen in the focused window: the general thread on Chat,
@@ -1052,7 +1062,7 @@
     if (!cur) return;
     // Under Unread the card being read keeps its row until another opens.
     if (app.filter === 'unread') app.unreadHold = cur.id;
-    markSeen(cur.id);
+    markSeen(cur.id, newestShown(cur.id));
   }
 
   // The sound for a message from the agent (slice 12), in the Mac window only: after each new
