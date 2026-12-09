@@ -186,6 +186,7 @@
     notice: null,
     screen: 'next', // next | chat
     threads: {}, // thread key (item id, or 'general') -> messages, oldest first
+    answered: {}, // item id -> the item as this page's last action's answer had it (takeState)
     extra: {}, // items opened from Chat that /state does not carry (closed over a week ago)
     alerts: [], // ids alerted by the store and not yet dismissed on this device
     known: null, // queue ids this page has already seen (null until the first state)
@@ -549,6 +550,16 @@
     if (next.seq) app.stateSeq = next.seq;
     const before = visible();
     app.state = next;
+    // A frame read before an action of this page's was saved can arrive after its answer (the
+    // poller's read and the save race; only a move's answer has a seq). Every state change
+    // bumps contentRev, so a frame showing the item at a lower one is older than the answer:
+    // the item stays as the answer had it. Once a frame has caught up, it is forgotten.
+    for (const id of Object.keys(app.answered)) {
+      const a = app.answered[id];
+      const f = inState(id);
+      if (f && f.contentRev < a.contentRev) placeItem(a);
+      else delete app.answered[id];
+    }
     if (app.moving) applyMove(app.state, app.moving);
     if (then) then();
     // The open card moves on only for this page's own action (Done, Later, Not mine, Decide):
@@ -2649,7 +2660,10 @@
       const stays = type === 'message' || type === 'rank';
       // Judged on the item as the page had it before this answer.
       const sameView = stillHere(view, item ? findItem(item.id) || item : null);
-      if (item && !stays) placeItem(item);
+      if (item && !stays) {
+        placeItem(item);
+        app.answered[item.id] = item;
+      }
       if (!stays && sameView) app.focus = null;
       if (item && sameView && !stays) {
         // Still in the queue: it stays open. Gone: open the next one in this filter (under

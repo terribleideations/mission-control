@@ -1053,7 +1053,7 @@ Planned and signed off by the design session and the user.
 
 - The `message_sound` mistake text names the line twice (`config.toml:2: message_sound <path> (line 2): …`), as the plan's wording has it.
 
-## Three intermittent browser cases (M, W, PT)
+## Intermittent browser cases (M, W, PT, UN)
 
 Each was a fault in the page, found from CI logs; each fix has a case that failed in CI without it. No waits were added.
 
@@ -1061,6 +1061,5 @@ Each was a fault in the page, found from CI logs; each fix has a case that faile
 - **W, a message seen in the open card, still unread.** The card's thread fetch can show a message before a state frame carries it; if the item then closed and the card moved on before that frame, `seen:<id>` stayed at the older `lastAt` (CB did this, leaving W's title one high). `markSeen` for the open card now also takes the newest message in its loaded thread (that card only). Case: "W a message the open card showed before any frame" (the check's fetch wrapper can hold and drop the stream: `__holdStream`, `__dropStream`).
 - **PT, scrolled details moved by a redraw.** `renderCard` clears and refills the details, then moves the title into them; the browser lost their scroll across that (to the end, on the phone). A state frame during the keyboard's rise moved details the user had scrolled. `renderCard` now keeps the details' `scrollTop` across a redraw of the same item. Case: "PT phone: a redraw (a new state) leaves the scrolled details where they were".
 
-### Known, not chased
-
-- UN "two ⌘Z, then two ⇧⌘Z: redone in reverse order" and "a new action ends the redos" fail now and then in CI (the flash names the other item's redo). Not looked into.
+- **UN, a redo refused as changed.** A frame read just before an action's write committed could arrive after its answer (only a move's answer has a seq), so the item went back and the next ⇧⌘Z was refused as changed. Case: "UN a frame older than an undo's answer" (`__injectFrame` sends the pre-undo `/state`).
+- The page keeps each action's answered item in memory only (`app.answered`, gone on reload); a frame showing it at a strictly lower contentRev keeps the answer's item, an equal or higher one is taken and forgets it, and the rest of the frame is always taken.

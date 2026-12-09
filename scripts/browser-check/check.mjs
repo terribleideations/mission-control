@@ -522,6 +522,8 @@ try {
             transform(chunk, c) { if (!window.__holdStream) c.enqueue(chunk); },
           });
           window.__dropStream = () => { window.__holdStream = false; ctl.error(new TypeError('dropped by the check')); };
+          // A state frame of the check's own (UN's stale frame), as the hub sends one.
+          window.__injectFrame = (body) => ctl.enqueue(new TextEncoder().encode('event: state\\ndata: ' + JSON.stringify(body) + '\\n\\n'));
           return new Response(res.body.pipeThrough(ts), { status: res.status, statusText: res.statusText, headers: res.headers });
         });
       window.__inflight++;
@@ -1453,6 +1455,33 @@ try {
     const fl1 = await flash();
     await SZ();
     ok('UN a redo the hub refuses says so, and is dropped', /^Not redone: /.test(fl1) && stateOf(h1) === 'withdrawn' && (await still(n0)) && (await flash()) === fl1, { flash: fl1, state: stateOf(h1) });
+
+    // A frame read before an undo's step was saved, arriving after its answer (the poller's
+    // read and the save race): the item stays as the answer left it, so ⇧⌘Z redoes it. The
+    // stream is held so no real frame comes between; the stale frame is the hub's /state from
+    // before the undo, with another row's title marked so the page is seen to have taken it.
+    const sf = unAdd('Undo: a frame older than the answer');
+    const sMark = unAdd('Undo: the marked row');
+    await unOpen(sf);
+    await press('start');
+    await becomes(sf, 'doing');
+    // Held first, so the stale body's seq is above every frame the page has taken.
+    await js('window.__holdStream = true');
+    const sStale = await js(`(async () => { const r = await fetch('/state', { headers: { Authorization: 'Bearer ' + localStorage.getItem('mc.token') }, cache: 'no-store' }); return r.json(); })()`);
+    for (const x of sStale.queue) if (x.id === sMark) x.title += ' (stale frame)';
+    await Z();
+    await sawFlash('Undid Start on ' + sf);
+    await js(`window.__injectFrame(${JSON.stringify(sStale)})`);
+    await waitFor('the stale frame taken', async () => js(`[...document.querySelectorAll('#list .row')].some((x) => x.textContent.includes('the marked row (stale frame)'))`));
+    const sShown = await js(`!!document.querySelector('#card [data-action=start]')`);
+    await SZ();
+    await waitFor('the redo answered', async () => /^(Redid|Not redone)/.test(await flash()));
+    const sFlash = await flash();
+    await js('window.__holdStream = false');
+    ok('UN a frame older than an undo\'s answer leaves the item as the answer had it, and ⇧⌘Z redoes it', sShown && sFlash === 'Redid Start on ' + sf && stateOf(sf) === 'doing', { startShown: sShown, flash: sFlash, state: stateOf(sf) });
+    await press('putback');
+    await becomes(sf, 'open');
+    run(['item', 'close', sMark], JSON.stringify({ state: 'done', receipt: 'undo check' }));
 
     // Not on the phone layout: the keys there are the system's.
     const k1 = unAdd('Undo: not on the phone');
