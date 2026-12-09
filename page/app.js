@@ -4760,6 +4760,10 @@
     // The chevron is rebuilt with the head: a redraw (a new state) keeps it focused.
     const active = document.activeElement;
     const foldFocused = !!active && !!active.classList && active.classList.contains('card-fold') && card.contains(active);
+    // The details are rebuilt below: a redraw of the same item keeps where they were scrolled
+    // (left to the browser, the rebuild lost it: it clamps or anchors to new content).
+    const was = card.dataset.item;
+    const keepMain = main.scrollTop;
     clear(top);
     clear(main);
     clear(said);
@@ -4915,6 +4919,7 @@
       foot.appendChild(el('p', { cls: 'hint', text: narrow() ? 'Reply keeps discussing. Decide closes it with your words.' : 'Reply ↩ keeps discussing. Decide ⌘↩ closes it with your words.' }));
     }
     fold.apply(it);
+    if (was === it.id && keepMain) main.scrollTop = keepMain;
     if (foldFocused) {
       const b = card.querySelector('.card-fold');
       if (b) b.focus({ preventScroll: true });
