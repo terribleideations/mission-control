@@ -5010,11 +5010,12 @@ try {
     // gone under Recent + To do.
     const rsQC = rsAdd('closed question', { kind: 'question', ask: 'Which?' });
     run(['item', 'close', rsQC], JSON.stringify({ state: 'done', receipt: 'closed for the recent sort' }));
-    // The fixture's message at a fixed local time, older than the others (and than this
-    // device's first load, so never unread).
+    // The fixture's message at a fixed local time, older than the others.
     run(['say'], JSON.stringify({ itemId: rsT, text: 'At a fixed time' }));
     const rsFixed = new Date(2026, 11, 8, 19, 4, 0).toISOString();
     execFileSync('sqlite3', [state + '/mc.db', `UPDATE messages SET at = '${rsFixed}' WHERE item_id = '${rsT}';`]);
+    // Read on this device, so Recent + Unread does not hang on how old this device's base is.
+    await js(`localStorage.setItem('seen:' + ${JSON.stringify(rsT)}, new Date().toISOString())`);
     for (const id of [rsW, rsC, rsQ2, rsQ1]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the recent sort' }));
     // The user's own reply last, on queue two: the newest message from anyone.
     await waitFor('row ' + rsQ2, async () => rowClick(rsQ2));
