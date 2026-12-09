@@ -9,7 +9,8 @@
 //! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
 //!   stays hidden, as above);
 //! - `<dir>/menu` holds a menu item's id: the app acts as if it were chosen (`menu::chosen`,
-//!   the menu event's own handler);
+//!   the menu event's own handler; `mc-sound` is the menu-bar menu's "Sound for messages");
+//! - the sound's prefs file is `<dir>/prefs.json`, never the app's own ([`crate::sound`]);
 //! - a page script may report text through the `probe` command, appended to `probe.log`.
 
 use std::io::Write;
@@ -22,6 +23,11 @@ fn dir() -> Option<PathBuf> {
     std::env::var_os("MCW_PROBE_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
+}
+
+/// The probe folder, in probe mode.
+pub fn folder() -> Option<PathBuf> {
+    dir()
 }
 
 /// Probe mode is on.
