@@ -4889,9 +4889,10 @@ try {
 
   // --- UF: the Unread filter (slice 12). Its chip counts the threads with messages from the
   // agent this device has not seen, General and old closed items included; the title sums
-  // their messages. Under it every section lists only those rows (General stays pinned on
-  // top); the open card's row stays while it is read; ⌘J and the next card after Done follow
-  // the rows shown; an old closed item's row comes from GET /items/:id, and one the hub no
+  // their messages. Under it the list is one flat list of those rows, newest message from the
+  // agent first, wherever the item lives (General stays pinned on top); no row is reordered;
+  // the open card's row stays while it is read; ⌘J and the next card after Done follow the
+  // display order; an old closed item's row comes from GET /items/:id, and one the hub no
   // longer has is marked seen. ------------------------------------------------------------------
   {
     await toNext();
@@ -4913,42 +4914,68 @@ try {
     await sleep(300);
     const c0 = await chipN();
     const t0 = await tCount();
-    for (const id of [uf1, uf2, ufW, ufC]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the unread filter' }));
+    // The agent's messages in an order that mixes the sections: the old closed item first, then
+    // a queue row, Waiting's, the week's closed one, and the other queue row last (newest).
     run(['say'], JSON.stringify({ itemId: ufO, text: 'Long after the close' }));
     run(['say'], JSON.stringify({ itemId: ufO, text: 'And again' }));
+    for (const id of [uf1, ufW, ufC, uf2]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the unread filter' }));
     run(['say'], JSON.stringify({ text: 'New in General for the unread filter' }));
     await waitFor('the chip counts six more', async () => (await chipN()) === c0 + 6);
     ok('UF the chip counts the threads with unread messages, General and an old closed item included', (await chipN()) === c0 + 6, { before: c0, now: await chipN() });
     ok('UF the title sums their messages, the old closed item\'s too', (await tCount()) === t0 + 7, { before: t0, title: await title() });
     await typeInto('#search', 'UF12');
     await click('#filters [data-filter=unread]');
-    await waitFor('the old closed row', async () => (await shown('#closed .row')).includes(ufO), 6000);
-    const uq = await shown('#doing .row, #upnext .row');
-    const ufFirst = await card();
-    const uView = { queue: uq, waiting: await shown('#waiting .row'), closed: await shown('#closed .row'), later: await js(`document.getElementById('later-title').hidden && document.getElementById('deferred').hidden`), general: await js(`!!document.getElementById('general-row').getClientRects().length`), pressed: await js(`document.querySelector('#filters [data-filter=unread]').getAttribute('aria-pressed')`) };
-    ok('UF Unread lists only the unread rows: the queue\'s, Waiting open, Recently closed with the old closed item; Later hidden; General pinned', uView.pressed === 'true' && uq.length === 2 && uq.includes(uf1) && uq.includes(uf2) && JSON.stringify(uView.waiting) === JSON.stringify([ufW]) && JSON.stringify(uView.closed) === JSON.stringify([ufC, ufO]) && uView.later && uView.general, uView);
-    ok('UF the open card\'s row stays while it is read', ufFirst === uq[0] && (await rowBadge(ufFirst)) === '' && (await shown('#upnext .row')).includes(ufFirst), { card: ufFirst, badge: await rowBadge(ufFirst) });
-    // ⌘J: the next row shown; the card read before leaves the list.
+    const flat = () => shown('#list .row:not(.general-row)');
+    await waitFor('the old closed row', async () => (await flat()).includes(ufO), 6000);
+    // The card opened on the filter's change is the first queue row by rank (uf2, the newer
+    // add), read and held.
+    await waitFor('the card held', async () => (await card()) === uf2 && (await rowBadge(uf2)) === '');
+    const uOrder = await flat();
+    const uView = {
+      order: uOrder,
+      heads: await js(`[...document.querySelectorAll('#later-title, #waiting-title, #closed-title, #upnext-title, #upnext li.level-head')].filter((x) => x.getClientRects().length).length`),
+      sections: await js(`['doing', 'deferred', 'waiting', 'closed'].map((id) => document.getElementById(id)).filter((x) => x.getClientRects().length && x.querySelector('.row')).length`),
+      general: await js(`!!document.getElementById('general-row').getClientRects().length`),
+      pressed: await js(`document.querySelector('#filters [data-filter=unread]').getAttribute('aria-pressed')`),
+    };
+    ok('UF Unread is one flat list, newest message first, whatever the section: the queue rows, Waiting\'s, the week\'s closed one and the old closed item in time order; no headers; General pinned', uView.pressed === 'true' && JSON.stringify(uOrder) === JSON.stringify([uf2, ufC, ufW, uf1, ufO]) && uView.heads === 0 && uView.sections === 0 && uView.general, uView);
+    // Another row opened: the one read before leaves, and the open one stays in its place.
+    await rowClick(uf1);
+    await waitFor('card ' + uf1, async () => (await card()) === uf1);
+    await waitFor('the read row gone', async () => !(await flat()).includes(uf2));
+    ok('UF the open card\'s row stays in its place while it is read', (await rowBadge(uf1)) === '' && JSON.stringify(await flat()) === JSON.stringify([ufC, ufW, uf1, ufO]), { card: await card(), order: await flat() });
+    // No reordering by time: no row can be dragged, and Alt+↑ moves nothing.
+    const rank0 = run(['item', 'show', uf1]).item.rank;
+    const ranks0 = requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length;
     await js('document.activeElement && document.activeElement.blur()');
-    await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
-    await waitFor('⌘J to ' + uq[1], async () => (await card()) === uq[1]);
-    await waitFor('the first row gone', async () => !(await shown('#upnext .row')).includes(ufFirst));
-    ok('UF ⌘J opens the next row shown, and the card read before leaves the list', (await card()) === uq[1] && !(await shown('#upnext .row')).includes(ufFirst), { card: await card(), queue: await shown('#upnext .row') });
-    // Done on the last queue row: the next row shown is Waiting's, opened pinned.
+    await key('ArrowUp', 1, { code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await sleep(400);
+    const noMove = { movable: await js(`document.querySelectorAll('#list li.movable').length`), sent: requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length - ranks0, rank: run(['item', 'show', uf1]).item.rank, rank0 };
+    ok('UF no reordering under Unread: no row can be dragged, and Alt+↑ moves nothing', noMove.movable === 0 && noMove.sent === 0 && noMove.rank === rank0, noMove);
+    // Done: the next card is the next row in time (the old closed item, opened pinned), not
+    // the next section's first row (Waiting's).
     await pointerClick('#card .card-composer [data-action=done]');
-    await waitFor(uq[1] + ' done', async () => stateOf(uq[1]) === 'done');
-    await waitFor('card ' + ufW, async () => (await card()) === ufW);
-    ok('UF Done under Unread opens the next row shown (Waiting\'s)', (await card()) === ufW, { card: await card() });
-    // A reload: the old closed item, never opened, is still counted and listed.
+    await waitFor(uf1 + ' done', async () => stateOf(uf1) === 'done');
+    await waitFor('card ' + ufO, async () => (await card()) === ufO);
+    ok('UF Done under Unread opens the next row in time order (the old closed item)', (await card()) === ufO, { card: await card(), order: await flat() });
+    // ⌘K: the row above in display order (Waiting's), not the one above in its section.
+    await js('document.activeElement && document.activeElement.blur()');
+    await key('k', 4, { code: 'KeyK', windowsVirtualKeyCode: 75 });
+    await waitFor('⌘K to ' + ufW, async () => (await card()) === ufW);
+    await waitFor('the old closed row gone', async () => !(await flat()).includes(ufO));
+    ok('UF ⌘K opens the row above in display order, and the card read before leaves the list', (await card()) === ufW && JSON.stringify(await flat()) === JSON.stringify([ufC, ufW]), { card: await card(), order: await flat() });
+    // A reload: the old closed item, with a new message, is counted and listed again.
+    run(['say'], JSON.stringify({ itemId: ufO, text: 'Once more' }));
+    await waitFor('the old closed row back', async () => (await flat()).includes(ufO), 6000);
     await send('Page.reload');
     await sleep(800);
     await waitFor('live after reload', async () => (await connTone()) === 'ok');
-    await waitFor('the title after reload', async () => (await tCount()) === t0 + 4);
-    ok('UF first load: the title counts the old closed item\'s unseen messages', (await tCount()) === t0 + 4, { before: t0, title: await title() });
+    await waitFor('the title after reload', async () => (await tCount()) === t0 + 3);
+    ok('UF first load: the title counts the old closed item\'s unseen message', (await tCount()) === t0 + 3, { before: t0, title: await title() });
     await typeInto('#search', 'UF12');
     await click('#filters [data-filter=unread]');
-    await waitFor('the old closed row after reload', async () => (await shown('#closed .row')).includes(ufO), 6000);
-    ok('UF first load: the old closed item with an unseen message is listed under Unread', (await shown('#closed .row')).includes(ufO) && (await rowBadge(ufO)) === '2', { closed: await shown('#closed .row'), badge: await rowBadge(ufO) });
+    await waitFor('the old closed row after reload', async () => (await flat()).includes(ufO), 6000);
+    ok('UF first load: the old closed item with an unseen message is listed under Unread, newest first', JSON.stringify(await flat()) === JSON.stringify([ufO, ufC]) && (await rowBadge(ufO)) === '1', { order: await flat(), badge: await rowBadge(ufO) });
     // The phone: the chip, and back from a card read under Unread its row is gone.
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await sleep(400);
@@ -4956,12 +4983,12 @@ try {
     await waitFor('phone list', async () => !(await js(`document.body.classList.contains('m-card')`)));
     const pChip = await js(`(() => { const b = document.querySelector('#filters [data-filter=unread]'); const c = b.querySelector('.chip-count'); return { shown: !!b.getClientRects().length, pressed: b.getAttribute('aria-pressed'), count: c.hidden ? 0 : Number(c.innerText) }; })()`);
     ok('UF phone: the Unread chip shows, pressed, with its count', pChip.shown && pChip.pressed === 'true' && pChip.count === (await chipN()) && pChip.count > 0, pChip);
-    await click(`#closed [data-closed-row="${ufO}"]`);
+    await click(`#list [data-closed-row="${ufO}"]`);
     await waitFor('phone card ' + ufO, async () => (await js(`document.body.classList.contains('m-card')`)) && (await card()) === ufO);
     await js('history.back()');
     await waitFor('phone list again', async () => !(await js(`document.body.classList.contains('m-card')`)));
-    await waitFor('the read row gone', async () => !(await shown('#closed .row')).includes(ufO));
-    ok('UF phone: back from a card read under Unread, its row has left the list', !(await shown('#closed .row')).includes(ufO), await shown('#closed .row'));
+    await waitFor('the read row gone', async () => !(await flat()).includes(ufO));
+    ok('UF phone: back from a card read under Unread, its row has left the list', !(await flat()).includes(ufO), await flat());
     await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
     await sleep(300);
 
