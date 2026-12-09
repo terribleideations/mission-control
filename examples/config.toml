@@ -55,5 +55,6 @@
 # The window app's sound when a message from the agent arrives: a WAV, AIFF, AIFC or CAF file,
 # at most 1 MiB. It plays at the Mac's output volume (the alert volume slider does not apply).
 # Unset: the Mac's own alert sound. The app's menu-bar menu turns the sound off ("Sound for
-# messages"); that choice is the app's own, not a setting here.
+# messages"); that choice is the app's own, not a setting here. examples/sounds/chirp.wav is one to
+# use (three quick rising notes): cp examples/sounds/chirp.wav ~/.config/mission-control/
 # message_sound = "~/.config/mission-control/chirp.wav"
