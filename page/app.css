@@ -118,6 +118,7 @@ a { color: var(--accent); }
 /* Filters and Add. */
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; flex-wrap: wrap; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.bar .sorts { margin-right: auto; }
 /* Every chip is the same pill. A kind chip leads with a dot in its kind's colour (drawn here:
    the script sets the label as text); pressed, it takes the kind's tint with the colour all
    round. All stays neutral: pressed, the raised surface with an ink border. */

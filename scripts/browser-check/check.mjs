@@ -4988,6 +4988,106 @@ try {
     await sleep(300);
   }
 
+  // --- RS: the sort beside the filter chips, Priority (the sections) or Recent: one flat list
+  // of every row the filter shows, newest message from anyone first, each row with that time
+  // ("YYYY-MM-DD HH:MM"); items with no messages last, in priority order; no headers, no Add,
+  // no reordering. The filter narrows it as it narrows the sections. -----------------------------
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    const rsShown = () => js(`[...document.querySelectorAll('#list .row:not(.general-row)')].filter((b) => b.getClientRects().length).map((b) => b.querySelector('.row-id').innerText)`);
+    const rsAdd = (title, extra) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title: 'RS13 ' + title, why: 'recent sort', urgency: { level: 'whenever' } }, extra || {}))).item.id;
+    const rsQ1 = rsAdd('queue one');
+    const rsQ2 = rsAdd('queue two');
+    const rsN = rsAdd('no messages');
+    const rsW = rsAdd('waiting', { state: 'waiting', waitingOn: 'Ana' });
+    const rsWN = rsAdd('waiting, no messages', { state: 'waiting', waitingOn: 'Ana' });
+    const rsT = rsAdd('the time fixture');
+    const rsC = rsAdd('closed this week');
+    run(['item', 'close', rsC], JSON.stringify({ state: 'done', receipt: 'closed for the recent sort' }));
+    // A closed question with no messages: last (closed after Waiting in priority order), and
+    // gone under Recent + To do.
+    const rsQC = rsAdd('closed question', { kind: 'question', ask: 'Which?' });
+    run(['item', 'close', rsQC], JSON.stringify({ state: 'done', receipt: 'closed for the recent sort' }));
+    // The fixture's message at a fixed local time, older than the others.
+    run(['say'], JSON.stringify({ itemId: rsT, text: 'At a fixed time' }));
+    const rsFixed = new Date(2026, 11, 8, 19, 4, 0).toISOString();
+    execFileSync('sqlite3', [state + '/mc.db', `UPDATE messages SET at = '${rsFixed}' WHERE item_id = '${rsT}';`]);
+    // Read on this device, so Recent + Unread does not hang on how old this device's base is.
+    await js(`localStorage.setItem('seen:' + ${JSON.stringify(rsT)}, new Date().toISOString())`);
+    for (const id of [rsW, rsC, rsQ2, rsQ1]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the recent sort' }));
+    // The user's own reply last, on queue two: the newest message from anyone.
+    await waitFor('row ' + rsQ2, async () => rowClick(rsQ2));
+    await waitFor('card ' + rsQ2, async () => (await card()) === rsQ2);
+    await typeInto('#card .card-composer textarea', 'Mine, the newest');
+    await click('#card .card-composer [data-action=reply]');
+    await waitFor('the reply saved', async () => (run(['export']).messages || []).some((m) => m.itemId === rsQ2 && m.text === 'Mine, the newest'));
+    await typeInto('#search', 'RS13');
+    const prioOrder = await rsShown();
+    await click('#sorts [data-sort=recent]');
+    await waitFor('the recent order', async () => (await rsShown()).length === 8 && (await rsShown())[0] === rsQ2);
+    const rView = {
+      order: await rsShown(),
+      pressed: await js(`[...document.querySelectorAll('#sorts button')].map((b) => b.dataset.sort + ':' + b.getAttribute('aria-pressed')).join()`),
+      heads: await js(`[...document.querySelectorAll('#later-title, #waiting-title, #closed-title, #upnext-title, #upnext li.level-head, #fresh, #add-fab')].filter((x) => x.getClientRects().length).length`),
+      sections: await js(`['doing', 'deferred', 'waiting', 'closed'].map((id) => document.getElementById(id)).filter((x) => x.getClientRects().length && x.querySelector('.row')).length`),
+      general: await js(`!!document.getElementById('general-row').getClientRects().length`),
+    };
+    ok('RS Recent under All: one flat list, newest message from anyone first (the user\'s reply too), Waiting\'s and the week\'s closed one in time order, items with no messages last in priority order; no headers, no Add; General pinned', JSON.stringify(rView.order) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN, rsQC]) && rView.pressed === 'priority:false,recent:true' && rView.heads === 0 && rView.sections === 0 && rView.general, Object.assign({ priority: prioOrder }, rView));
+    const rsTime = (id) => js(`(() => { const b = [...document.querySelectorAll('#list .row')].find((x) => x.querySelector('.row-id').innerText === ${JSON.stringify(id)}); const t = b && b.querySelector('.recent-when'); return { text: t ? t.textContent : null, label: b ? b.getAttribute('aria-label') : null }; })()`);
+    const tW = await rsTime(rsT);
+    const tN = await rsTime(rsN);
+    ok('RS each row shows its newest message\'s time as YYYY-MM-DD HH:MM, local, in its label too; a row with no messages shows none', tW.text === '2026-12-08 19:04' && tW.label.includes('2026-12-08 19:04') && tN.text === null && !/\d{4}-\d\d-\d\d \d\d:\d\d/.test(tN.label), { fixture: tW, none: tN });
+    // No reordering: nothing draggable, Alt+↑ moves nothing.
+    const rsRank0 = run(['item', 'show', rsQ2]).item.rank;
+    const rsSent0 = requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length;
+    await js('document.activeElement && document.activeElement.blur()');
+    await key('ArrowUp', 1, { code: 'ArrowUp', windowsVirtualKeyCode: 38 });
+    await sleep(400);
+    const rsMove = { movable: await js(`document.querySelectorAll('#list li.movable').length`), sent: requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length - rsSent0, rank: run(['item', 'show', rsQ2]).item.rank, rank0: rsRank0 };
+    ok('RS no reordering under Recent: no row can be dragged, and Alt+↑ moves nothing', rsMove.movable === 0 && rsMove.sent === 0 && rsMove.rank === rsRank0, rsMove);
+    // Recent + To do: a kind filter narrows every row, the closed ones too. From General, so
+    // the filter's change opens no card (and reads none).
+    await toGeneral();
+    await click('#filters [data-filter=do]');
+    await waitFor('the to-do rows', async () => !(await rsShown()).includes(rsQC));
+    ok('RS Recent + To do: the kind filter narrows every row, closed ones included', JSON.stringify(await rsShown()) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN]), await rsShown());
+    // Recent + Unread: only the unread rows, in the same time order. Queue one opened and held;
+    // Done moves on to the next row in time (the closed one), not the next section's
+    // (Waiting's); ⌘J then goes on in display order.
+    await click('#filters [data-filter=unread]');
+    await waitFor('the unread recent rows', async () => JSON.stringify(await rsShown()) === JSON.stringify([rsQ1, rsC, rsW]));
+    ok('RS Recent + Unread: only the unread rows, newest first, whatever the section', JSON.stringify(await rsShown()) === JSON.stringify([rsQ1, rsC, rsW]), await rsShown());
+    await rowClick(rsQ1);
+    await waitFor('card ' + rsQ1, async () => (await card()) === rsQ1);
+    await pointerClick('#card .card-composer [data-action=done]');
+    await waitFor(rsQ1 + ' done', async () => stateOf(rsQ1) === 'done');
+    await waitFor('card ' + rsC, async () => (await card()) === rsC);
+    ok('RS Recent + Unread: Done opens the next row in time order (the closed one), not the next section\'s', (await card()) === rsC, { card: await card(), order: await rsShown() });
+    await js('document.activeElement && document.activeElement.blur()');
+    await key('j', 4, { code: 'KeyJ', windowsVirtualKeyCode: 74 });
+    await waitFor('⌘J to ' + rsW, async () => (await card()) === rsW);
+    ok('RS Recent: ⌘J follows the display order', (await card()) === rsW, { card: await card(), order: await rsShown() });
+    // Priority again: the sections, their headers and the drag are back.
+    await click('#filters [data-filter=all]');
+    await click('#sorts [data-sort=priority]');
+    await waitFor('the sections back', async () => js(`!document.getElementById('waiting-title').hidden && !document.getElementById('closed-title').hidden`));
+    const pView = { upnext: await js(`!!document.getElementById('upnext-title').getClientRects().length`), heads: await js(`document.querySelectorAll('#upnext li.level-head').length`), movable: await js(`document.querySelectorAll('#list li.movable').length`), time: await js(`document.querySelectorAll('#list .recent-when').length`), closed: await js(`!!document.querySelector('#closed [data-closed-row="${rsC}"]')`) };
+    ok('RS Priority: the sections as before, with their headers, Up next\'s drag, and no times', pView.upnext && pView.heads > 0 && pView.movable > 0 && pView.time === 0 && pView.closed, pView);
+    // A reload returns to Priority, as the filter returns to All.
+    await click('#sorts [data-sort=recent]');
+    await waitFor('recent again', async () => js(`document.querySelector('#sorts [data-sort=recent]').getAttribute('aria-pressed') === 'true'`));
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload', async () => (await connTone()) === 'ok');
+    ok('RS a reload returns to Priority', (await js(`document.querySelector('#sorts [data-sort=priority]').getAttribute('aria-pressed')`)) === 'true' && (await js(`document.querySelectorAll('#list .recent-when').length`)) === 0, await js(`[...document.querySelectorAll('#sorts button')].map((b) => b.getAttribute('aria-pressed')).join()`));
+    await typeInto('#search', '');
+    for (const id of [rsQ2, rsN, rsW, rsWN, rsT]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'recent sort check' }));
+    await toNext();
+    await sleep(300);
+  }
+
   // --- SN: the sound for a message from the agent (slice 12). The page calls the window's
   // play_sound; here, a plain tab, it calls window.__mcSoundProbe instead (the stand-in), and a
   // counting __TAURI_INTERNALS__.invoke proves it never calls the window's. One per message, one

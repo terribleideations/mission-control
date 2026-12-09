@@ -175,6 +175,7 @@
   const app = {
     state: null, // the last /state body
     filter: 'all',
+    sort: 'priority', // 'priority' (the sections) or 'recent' (one list, newest message first)
     selectedId: null, // the card the user tapped, if any
     focus: null, // {id, reason}: a card shown outside the queue (deferred, or refused)
     laterFor: null, // the item whose Later choices are open
@@ -647,6 +648,68 @@
   // Search still applies.
   function listed(it) {
     return matches(it) && (unreadCount(it.id) > 0 || it.id === app.unreadHold);
+  }
+
+  // The sort (Priority or Recent), beside the filter chips. Recent is one flat list of every
+  // row the filter shows (recentRows), newest message first, each row with that message's
+  // time; no headers, no Add, and no reordering (drag, Alt+↑/↓, the phone's Move up/down).
+  // Like the filter it is not kept across a reload.
+  function recentView() {
+    return app.sort === 'recent';
+  }
+
+  // A row's time under Recent: its thread's newest message from anyone (lastAt), or '' for an
+  // item with no messages.
+  function recentAt(id) {
+    const t = summary(id);
+    return (t && t.lastAt) || '';
+  }
+
+  // Under Recent: "2026-12-08 19:04", local time, 24-hour. Every row the same, today's too.
+  function recentWhen(at) {
+    const d = new Date(at);
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  // Every row the filter shows, as one list: Doing, Up next, Later, Waiting (folded or not) and
+  // the closed rows (this week's, all of them; under Unread the older unread ones too), each by
+  // the filter (a kind filter too, unlike the sections' Later and closed), newest
+  // message first, ties by id; items with no messages after them, in that priority order.
+  // `sec` says which section's row it is drawn as; pinned as in shownRows.
+  function recentRows() {
+    const s = app.state;
+    if (!s) return [];
+    const rows = visible()
+      .filter((x) => x.state === 'doing')
+      .concat(visible().filter((x) => x.state !== 'doing'))
+      .map((it) => ({ it: it, pinned: false, sec: 'queue' }))
+      .concat(
+        // A kind filter narrows every row here, Later and closed too: a flat list has no
+        // heading to say why other kinds would show.
+        s.deferred.filter(inFilter).map((it) => ({ it: it, pinned: true, sec: 'later' })),
+        (s.waiting || []).filter(inFilter).map((it) => ({ it: it, pinned: true, sec: 'waiting' })),
+        closedPool().filter(inFilter).map((it) => ({ it: it, pinned: true, sec: 'closed' }))
+      );
+    const key = new Map(rows.map((r, i) => [r.it.id, { at: recentAt(r.it.id), i: i }]));
+    return rows.sort((a, b) => {
+      const ka = key.get(a.it.id);
+      const kb = key.get(b.it.id);
+      if (!ka.at || !kb.at) return ka.at ? -1 : kb.at ? 1 : ka.i - kb.i;
+      if (ka.at !== kb.at) return ka.at < kb.at ? 1 : -1;
+      return a.it.id < b.it.id ? -1 : a.it.id > b.it.id ? 1 : 0;
+    });
+  }
+
+  // The time a row shows under Recent, as a muted span on its second line, and for its label.
+  function recentSpan(it) {
+    const at = recentView() ? recentAt(it.id) : '';
+    return at ? el('span', { cls: 'line-when recent-when', text: recentWhen(at) }) : null;
+  }
+
+  function recentWords(it) {
+    const at = recentView() ? recentAt(it.id) : '';
+    return at ? ', ' + recentWhen(at) : '';
   }
 
   function inFilter(it) {
@@ -2883,7 +2946,7 @@
   // Alt+↑ / Alt+↓ (and the phone card's Move up / Move down): one place up or down among the
   // rows the user sees.
   function moveShortcut(step) {
-    if (!cardOnScreen() || app.focus) return false;
+    if (!cardOnScreen() || app.focus || recentView()) return false;
     const it = current();
     if (!canMove(it)) return false;
     const run = stepMove(it, step);
@@ -4381,6 +4444,7 @@
   }
 
   function renderFilters() {
+    for (const b of byId('sorts').querySelectorAll('button')) b.setAttribute('aria-pressed', String(app.sort === b.dataset.sort));
     const q = app.state ? app.state.queue : [];
     for (const b of byId('filters').querySelectorAll('button')) {
       const f = b.dataset.filter;
@@ -4461,7 +4525,7 @@
           'row' + kindClass(it.kind) + ' urg-row-' + it.urgency.level + (cur && cur.id === it.id ? ' current' : '') + (it.state === 'doing' ? ' is-doing' : ''),
         attrs: {
           type: 'button',
-          'aria-label': rowLabel(it.kind, it.title, it.id, tags) + (it.urgency.level === 'whenever' ? '' : ', ' + it.urgency.level) + unreadWords(it.id),
+          'aria-label': rowLabel(it.kind, it.title, it.id, tags) + (it.urgency.level === 'whenever' ? '' : ', ' + it.urgency.level) + recentWords(it) + unreadWords(it.id),
           title: rowTip(it.kind, it.title),
         },
         on: {
@@ -4475,14 +4539,14 @@
         el('span', { cls: 'rank', text: it.state === 'doing' ? '' : place }),
         el('span', { cls: 'row-main' }, [
           el('span', { cls: 'row-title', text: it.title }),
-          el('span', { cls: 'row-meta' }, [el('span', { cls: 'row-id', text: it.id })].concat(tags)),
+          el('span', { cls: 'row-meta' }, [el('span', { cls: 'row-id', text: it.id })].concat(tags, [recentSpan(it)])),
         ]),
         unreadBadge(it.id),
         urgencyMark(it),
       ]
     );
     const li = el('li', null, [btn]);
-    if (canMove(it) && it.state !== 'doing') {
+    if (canMove(it) && it.state !== 'doing' && !recentView()) {
       li.dataset.rank = String(it.rank);
       li.dataset.level = it.urgency.level;
       li.dataset.item = it.id;
@@ -4523,6 +4587,23 @@
     const places = new Map();
     for (const it of app.state ? app.state.queue : []) {
       if (it.state !== 'doing') places.set(it.id, places.size + 1);
+    }
+    if (recentView()) {
+      // One flat list, newest first: each row as its own section draws it, no headers.
+      const flat = recentRows();
+      for (const r of flat) {
+        const it = r.it;
+        if (r.sec === 'queue') upnext.appendChild(row(it, cur, places.get(it.id)));
+        else if (r.sec === 'later') upnext.appendChild(laterLi(it));
+        else if (r.sec === 'waiting') upnext.appendChild(waitingLi(it));
+        else upnext.appendChild(closedLi(it));
+      }
+      // No Add and no "+N new" here (both under Priority); the title shows only while ⌘N's
+      // Add is open.
+      byId('upnext-title').hidden = !app.adding;
+      byId('fresh').hidden = true;
+      byId('empty').hidden = !app.state || flat.length > 0 || !!app.query;
+      return;
     }
     // A header above each level's rows (slice 7); a level with no rows shown has none.
     let group = null;
@@ -4817,11 +4898,11 @@
         it.state === 'waiting' ? null : urgencyLabel(it),
         it.state !== 'open' ? el('span', { cls: 'tag tag-' + it.state, text: it.state }) : null,
         el('span', { cls: 'card-id', text: it.id }),
-        canMove(it) ? menuButton(it) : null,
+        canMove(it) && !recentView() ? menuButton(it) : null,
       ])
     );
     if (app.levelFor === it.id) top.appendChild(levelMenu(it));
-    if (app.menuFor === it.id && canMove(it)) top.appendChild(cardMenu(it));
+    if (app.menuFor === it.id && canMove(it) && !recentView()) top.appendChild(cardMenu(it));
     if (app.focus && app.focus.id === it.id && app.focus.reason) {
       top.appendChild(el('p', { cls: 'refused', text: 'Not saved: ' + app.focus.reason + '. This is the item as it is now.' }));
     }
@@ -5137,7 +5218,7 @@
       {
         cls: 'row quiet ' + opts.cls + kindClass(it.kind) + (cur && cur.id === it.id ? ' current' : ''),
         attrs: Object.assign(
-          { type: 'button', 'aria-label': opts.label + unreadWords(it.id), title: rowTip(it.kind, it.title) },
+          { type: 'button', 'aria-label': opts.label + recentWords(it) + unreadWords(it.id), title: rowTip(it.kind, it.title) },
           opts.attrs || {}
         ),
         on: { click: () => openCard(it.id, true) },
@@ -5151,6 +5232,7 @@
             { cls: 'row-meta' },
             [el('span', { cls: 'row-id', text: it.id })].concat(opts.tags, [
               opts.when ? el('span', { cls: 'line-when', text: opts.when }) : null,
+              recentSpan(it),
             ])
           ),
         ]),
@@ -5167,21 +5249,26 @@
     const off = (!!app.query || app.filter === 'unread') && !items.length;
     ul.hidden = off;
     byId('later-title').hidden = off;
-    if (!items.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing deferred.' }));
-    for (const it of items) {
-      const until = 'until ' + when(it.deferUntil);
-      ul.appendChild(
-        el('li', null, [
-          quietRow(it, {
-            cls: 'is-later',
-            label: rowLabel(it.kind, it.title, it.id, []) + ', ' + until,
-            lead: el('span', { cls: 'ring-mark' }),
-            tags: [],
-            when: until,
-          }),
-        ])
-      );
+    if (recentView()) {
+      ul.hidden = true;
+      byId('later-title').hidden = true;
+      return;
     }
+    if (!items.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing deferred.' }));
+    for (const it of items) ul.appendChild(laterLi(it));
+  }
+
+  function laterLi(it) {
+    const until = 'until ' + when(it.deferUntil);
+    return el('li', null, [
+      quietRow(it, {
+        cls: 'is-later',
+        label: rowLabel(it.kind, it.title, it.id, []) + ', ' + until,
+        lead: el('span', { cls: 'ring-mark' }),
+        tags: [],
+        when: until,
+      }),
+    ]);
   }
 
   // Waiting: what is with someone else and the questions the user decided that the agent is
@@ -5198,6 +5285,11 @@
   function renderWaiting() {
     const ul = byId('waiting');
     clear(ul);
+    if (recentView()) {
+      ul.hidden = true;
+      byId('waiting-title').hidden = true;
+      return;
+    }
     const { items, open } = waitingView();
     const off = (!!app.query || app.filter !== 'all') && !items.length;
     byId('waiting-title').hidden = off;
@@ -5214,14 +5306,16 @@
     toggle.setAttribute('aria-label', 'Waiting, ' + items.length + (unread && !open ? ', ' + unread + ' new from ' + AGENT : ''));
     if (!open) return;
     if (!items.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing waiting.' }));
-    for (const it of items) {
-      const li = el('li', { cls: 'waiting-item' }, [waitingRow(it)]);
-      // A decided question can still be blocked (waiting on a terminal OK): said here.
-      if (it.state === 'decided') {
-        for (const p of attentionLines(it).filter((x) => x.classList.contains('blocked'))) li.appendChild(p);
-      }
-      ul.appendChild(li);
+    for (const it of items) ul.appendChild(waitingLi(it));
+  }
+
+  function waitingLi(it) {
+    const li = el('li', { cls: 'waiting-item' }, [waitingRow(it)]);
+    // A decided question can still be blocked (waiting on a terminal OK): said here.
+    if (it.state === 'decided') {
+      for (const p of attentionLines(it).filter((x) => x.classList.contains('blocked'))) li.appendChild(p);
     }
+    return li;
   }
 
   // A waiting row: who it waits on and for how long, "check due" in amber once past its
@@ -5301,6 +5395,12 @@
   function renderClosed() {
     const ul = byId('closed');
     clear(ul);
+    if (recentView()) {
+      ul.hidden = true;
+      byId('closed-title').hidden = true;
+      byId('closed-all').hidden = true;
+      return;
+    }
     const all = closedPool();
     const unread = app.filter === 'unread';
     const off = (!!app.query || unread) && !all.length;
@@ -5312,33 +5412,35 @@
     more.hidden = unread || all.length <= CLOSED_SHOWN;
     more.textContent = app.closedAll ? 'Show the latest ' + CLOSED_SHOWN : 'Show all ' + all.length;
     more.setAttribute('aria-expanded', String(app.closedAll));
-    for (const it of items) {
-      const li = el('li', { cls: 'closed-item' }, [
-        closedRow(it),
-      ]);
-      // One line each: the decision and the receipt are on the card. What still needs the
-      // user (a blocker, an outcome the agent could not check) stays said here.
-      // A decided question can still be blocked (waiting on a terminal OK), and any closed
-      // item can carry an outcome the agent could not check: both stay said here.
-      if (it.state === 'decided' || it.attention === 'needs-terminal') {
-        for (const p of attentionLines(it).filter((x) => x.classList.contains('blocked'))) li.appendChild(p);
-      }
-      if (it.attention === 'outcome-unknown') {
-        li.appendChild(
-          el('p', { cls: 'unknown' }, [
-            el('strong', { text: 'Outcome unknown' }),
-            it.attentionNote ? el('span', { text: ': ' + it.attentionNote }) : null,
-            el('button', {
-              cls: 'btn link',
-              text: 'Open ' + it.id,
-              attrs: { type: 'button', 'data-open-closed': it.id },
-              on: { click: () => openCard(it.id, true) },
-            }),
-          ])
-        );
-      }
-      ul.appendChild(li);
+    for (const it of items) ul.appendChild(closedLi(it));
+  }
+
+  function closedLi(it) {
+    const li = el('li', { cls: 'closed-item' }, [
+      closedRow(it),
+    ]);
+    // One line each: the decision and the receipt are on the card. What still needs the
+    // user (a blocker, an outcome the agent could not check) stays said here.
+    // A decided question can still be blocked (waiting on a terminal OK), and any closed
+    // item can carry an outcome the agent could not check: both stay said here.
+    if (it.state === 'decided' || it.attention === 'needs-terminal') {
+      for (const p of attentionLines(it).filter((x) => x.classList.contains('blocked'))) li.appendChild(p);
     }
+    if (it.attention === 'outcome-unknown') {
+      li.appendChild(
+        el('p', { cls: 'unknown' }, [
+          el('strong', { text: 'Outcome unknown' }),
+          it.attentionNote ? el('span', { text: ': ' + it.attentionNote }) : null,
+          el('button', {
+            cls: 'btn link',
+            text: 'Open ' + it.id,
+            attrs: { type: 'button', 'data-open-closed': it.id },
+            on: { click: () => openCard(it.id, true) },
+          }),
+        ])
+      );
+    }
+    return li;
   }
 
   // Closed rows lead with a text glyph (U+FE0E keeps it from turning into an emoji): a check
@@ -5400,6 +5502,7 @@
   // pinned: the row opens as a pinned card, as a click on it does.
   function shownRows() {
     if (!app.state) return [];
+    if (recentView()) return recentRows();
     const queue = visible();
     const rows = queue
       .filter((x) => x.state === 'doing')
@@ -5545,6 +5648,14 @@
         app.unreadHold = null;
         render();
         unreadMissing.load();
+      });
+    }
+    for (const b of byId('sorts').querySelectorAll('button')) {
+      b.addEventListener('click', () => {
+        if (b.dataset.sort === app.sort) return;
+        app.sort = b.dataset.sort;
+        app.menuFor = null;
+        render();
       });
     }
     byId('add').addEventListener('submit', async (e) => {

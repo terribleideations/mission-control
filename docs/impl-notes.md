@@ -1063,3 +1063,14 @@ Each was a fault in the page, found from CI logs; each fix has a case that faile
 
 - **UN, a redo refused as changed.** A frame read just before an action's write committed could arrive after its answer (only a move's answer has a seq), so the item went back and the next ⇧⌘Z was refused as changed. Case: "UN a frame older than an undo's answer" (`__injectFrame` sends the pre-undo `/state`).
 - The page keeps each action's answered item in memory only (`app.answered`, gone on reload); a frame showing it at a strictly lower contentRev keeps the answer's item, an equal or higher one is taken and forgets it, and the rest of the frame is always taken.
+
+## The Recent sort (page only)
+
+At the user's request, ruled by the design session: a sort beside the filter chips, separate from the filter.
+
+- **The control**: two buttons, Priority (the sections, the default) and Recent, in `#sorts` after the filter chips, on the Mac and the phone. No key. Not kept across a reload, as the filter is not (a reload is Priority and All).
+- **Recent** (`recentRows`): one flat list in Up next's place of every row the filter shows: Doing, Up next, Later, Waiting (as if unfolded) and every item closed this week; under Unread, the older unread closed items too (fetched as before). Each row is drawn by its own section's builder (`row`, `laterLi`, `waitingLi`, `closedLi`). No section headers, no Show all, no Add or "+N new" (the Up next header shows only while ⌘N's Add is open), no drag, no Alt+↑/↓ (it does nothing), no phone ⋯ Move up / Move down. The level menu stays.
+- **The order** is the thread's newest message from anyone (`lastAt` in the state's thread summary), newest first, ties by id; items with no messages come after, in priority order (the sections' order). A held row under Unread keeps its place once read (its `lastAt` does not change).
+- **The time** on each Recent row: `YYYY-MM-DD HH:MM`, local, 24-hour, muted (`.line-when.recent-when`), at the end of the row's second line for every row kind, and in its aria-label. None for an item with no messages. No other time on the page changed.
+- **The filter** narrows every Recent row, Later and closed included (a kind filter too: a flat list has no heading to explain other kinds); under Priority, as before (Later and closed follow search only). Unread + Priority is slice 12 as before. ⌘J/⌘K follow the rows shown (`shownRows` is `recentRows` under Recent).
+- **The next card** after a closing action is as under Priority (the design session: the sort changes what is shown, not where the user is sent): under Unread the next row shown, in display order (so time order under Recent); under All and the kind filters the next item by queue rank.
