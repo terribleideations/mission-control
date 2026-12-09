@@ -5006,6 +5006,10 @@ try {
     const rsT = rsAdd('the time fixture');
     const rsC = rsAdd('closed this week');
     run(['item', 'close', rsC], JSON.stringify({ state: 'done', receipt: 'closed for the recent sort' }));
+    // A closed question with no messages: last (closed after Waiting in priority order), and
+    // gone under Recent + To do.
+    const rsQC = rsAdd('closed question', { kind: 'question', ask: 'Which?' });
+    run(['item', 'close', rsQC], JSON.stringify({ state: 'done', receipt: 'closed for the recent sort' }));
     // The fixture's message at a fixed local time, older than the others (and than this
     // device's first load, so never unread).
     run(['say'], JSON.stringify({ itemId: rsT, text: 'At a fixed time' }));
@@ -5021,7 +5025,7 @@ try {
     await typeInto('#search', 'RS13');
     const prioOrder = await rsShown();
     await click('#sorts [data-sort=recent]');
-    await waitFor('the recent order', async () => (await rsShown()).length === 7 && (await rsShown())[0] === rsQ2);
+    await waitFor('the recent order', async () => (await rsShown()).length === 8 && (await rsShown())[0] === rsQ2);
     const rView = {
       order: await rsShown(),
       pressed: await js(`[...document.querySelectorAll('#sorts button')].map((b) => b.dataset.sort + ':' + b.getAttribute('aria-pressed')).join()`),
@@ -5029,7 +5033,7 @@ try {
       sections: await js(`['doing', 'deferred', 'waiting', 'closed'].map((id) => document.getElementById(id)).filter((x) => x.getClientRects().length && x.querySelector('.row')).length`),
       general: await js(`!!document.getElementById('general-row').getClientRects().length`),
     };
-    ok('RS Recent under All: one flat list, newest message from anyone first (the user\'s reply too), Waiting\'s and the week\'s closed one in time order, items with no messages last in priority order; no headers, no Add; General pinned', JSON.stringify(rView.order) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN]) && rView.pressed === 'priority:false,recent:true' && rView.heads === 0 && rView.sections === 0 && rView.general, Object.assign({ priority: prioOrder }, rView));
+    ok('RS Recent under All: one flat list, newest message from anyone first (the user\'s reply too), Waiting\'s and the week\'s closed one in time order, items with no messages last in priority order; no headers, no Add; General pinned', JSON.stringify(rView.order) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN, rsQC]) && rView.pressed === 'priority:false,recent:true' && rView.heads === 0 && rView.sections === 0 && rView.general, Object.assign({ priority: prioOrder }, rView));
     const rsTime = (id) => js(`(() => { const b = [...document.querySelectorAll('#list .row')].find((x) => x.querySelector('.row-id').innerText === ${JSON.stringify(id)}); const t = b && b.querySelector('.recent-when'); return { text: t ? t.textContent : null, label: b ? b.getAttribute('aria-label') : null }; })()`);
     const tW = await rsTime(rsT);
     const tN = await rsTime(rsN);
@@ -5042,6 +5046,10 @@ try {
     await sleep(400);
     const rsMove = { movable: await js(`document.querySelectorAll('#list li.movable').length`), sent: requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length - rsSent0, rank: run(['item', 'show', rsQ2]).item.rank, rank0: rsRank0 };
     ok('RS no reordering under Recent: no row can be dragged, and Alt+↑ moves nothing', rsMove.movable === 0 && rsMove.sent === 0 && rsMove.rank === rsRank0, rsMove);
+    // Recent + To do: a kind filter narrows every row, the closed ones too.
+    await click('#filters [data-filter=do]');
+    await waitFor('the to-do rows', async () => !(await rsShown()).includes(rsQC));
+    ok('RS Recent + To do: the kind filter narrows every row, closed ones included', JSON.stringify(await rsShown()) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN]), await rsShown());
     // Recent + Unread: only the unread rows, in the same time order. The first unread queue row
     // opens and is held; Done moves on to the next row in time (the closed one), not the next
     // section's (Waiting's); ⌘J then goes on in display order.
