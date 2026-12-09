@@ -4787,7 +4787,7 @@ try {
     await js(`(() => {
       window.__ptWrites = [];
       window.__ptFrames = [];
-      const log = (what) => window.__ptWrites.push([Math.round(performance.now()), what, (new Error().stack || '').split('\n').slice(2, 6).join(' | ')]);
+      const log = (what) => window.__ptWrites.push([Math.round(performance.now()), what, (new Error().stack || '').split('\\n').slice(2, 6).join(' | ')]);
       const d = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
       Object.defineProperty(Element.prototype, 'scrollTop', { configurable: true, get: d.get, set(v) { if (this.classList && this.classList.contains('card-main')) log('scrollTop=' + v); d.set.call(this, v); } });
       const siv = Element.prototype.scrollIntoView;
