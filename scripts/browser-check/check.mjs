@@ -298,7 +298,7 @@ try {
   // failEvents is set (for /events only).
   let failEvents = false;
   // While set, a POST to /events gets this answer from here instead ({status, body}), `after`
-  // ms late if given.
+  // ms late if given, or once the promise `gate` resolves.
   let fakeEvents = null;
   // While set, the live stream (and every other request P lets through here) gets this answer.
   let fakeStream = null;
@@ -349,16 +349,15 @@ try {
         });
       else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body))) {
         const fake = fakeEvents;
-        setTimeout(
-          () =>
-            send('Fetch.fulfillRequest', {
-              requestId: d.params.requestId,
-              responseCode: fake.status,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body: Buffer.from(JSON.stringify(fake.body)).toString('base64'),
-            }),
-          fake.after || 0
-        );
+        const answer = () =>
+          send('Fetch.fulfillRequest', {
+            requestId: d.params.requestId,
+            responseCode: fake.status,
+            responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+            body: Buffer.from(JSON.stringify(fake.body)).toString('base64'),
+          });
+        if (fake.gate) fake.gate.then(answer);
+        else setTimeout(answer, fake.after || 0);
       }
       else if (failEvents && url.includes('/events')) send('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'ConnectionRefused' });
       else if (delayEvents && url.includes('/events')) setTimeout(() => send('Fetch.continueRequest', { requestId: d.params.requestId }), delayEvents);
@@ -2268,11 +2267,29 @@ try {
   const sentBefore = sentRanks();
   fakeEvents = { status: 409, body: { error: 'the item changed since you saw it', changed: true } };
   await key('ArrowUp', 1, up);
-  await waitFor('the refusal', async () => /^Not saved/.test((await text('#flash')) || ''));
+  // The order goes back once the page has the hub's order (here a GET /state, as this answer
+  // has none), which can be after the flash.
+  await waitFor('the order back', async () => (await upIds()).join() === [mC, mB, mA].join());
   fakeEvents = null;
   ok('M a refused move reverts the order: C, B, A again', (await upIds()).join() === [mC, mB, mA].join() && rankOf(mA) === r0 + 2, await upIds());
   ok('M and the flash says Not saved', /^Not saved/.test((await text('#flash')) || ''), await text('#flash'));
   ok('M the refused move was sent once, above B, and the card stayed on A', sentRanks() === sentBefore + 1 && requests.filter((r) => r.body && r.body.type === 'rank').pop().body.payload.before === mB && (await card()) === mA, { sent: sentRanks() - sentBefore, card: await card() });
+  // The race: a frame comes while the move is on its way (the move laid over it, a newer seq),
+  // then the refusal brings an older state. The page never takes the older one: it asks the
+  // hub again, and the order goes back.
+  const staleState = await js(`(async () => { const r = await fetch('/state', { headers: { Authorization: 'Bearer ' + localStorage.getItem('mc.token') }, cache: 'no-store' }); const s = await r.json(); s.seq = 1; return s; })()`);
+  let release;
+  fakeEvents = { status: 409, body: { error: 'the item changed since you saw it', changed: true, state: staleState }, gate: new Promise((r) => (release = r)) };
+  await key('ArrowUp', 1, up);
+  const mFrame = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'A frame while the move is on its way', why: 'race', urgency: { level: 'whenever' } })).item.id;
+  await waitFor('the frame in flight', async () => (await rowBadge(mFrame)) !== null);
+  const laidOver = await upIds();
+  release();
+  await waitFor('the stale refusal', async () => /^Not saved/.test((await text('#flash')) || ''));
+  await waitFor('the order back after the stale refusal', async () => (await upIds()).join() === [mC, mB, mA].join());
+  fakeEvents = null;
+  ok('M a refusal older than a frame shown meanwhile: the page asks the hub again and the order goes back', laidOver.join() === [mC, mA, mB].join() && (await upIds()).join() === [mC, mB, mA].join() && rankOf(mA) === r0 + 2, { laidOver, order: await upIds() });
+  run(['item', 'close', mFrame], JSON.stringify({ state: 'done', receipt: 'race check' }));
   // Once the hub takes it again, the same keys move it.
   await key('ArrowUp', 1, up);
   await waitFor('A up one', async () => rankOf(mA) === r0 + 1 && (await upIds()).join() === [mC, mA, mB].join());
