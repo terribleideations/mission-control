@@ -150,7 +150,7 @@ const runRaw = (args, input) => {
   try {
     return JSON.parse(execFileSync(mc, args, { env, input: input || '' }).toString());
   } catch (e) {
-    return { exit: e.status, out: String(e.stdout) };
+    return { exit: e.status, out: String(e.stdout), err: String(e.stderr) };
   }
 };
 // Slice 7: an item added without a position goes to the top of its level. Most checks here
@@ -4885,6 +4885,10 @@ try {
     const ufG = ufAdd('gone');
     run(['say'], JSON.stringify({ itemId: ufG, text: 'Soon gone' }));
     await waitFor('row ' + ufG, async () => (await rowBadge(ufG)) === '1');
+    // Closed first: a queue item deleted would leave a gap in the ranks, which fails the store's
+    // write gate.
+    run(['item', 'close', ufG], JSON.stringify({ state: 'done', receipt: 'soon gone' }));
+    await waitFor('closed row ' + ufG, async () => js(`!!document.querySelector('#closed [data-closed-row="${ufG}"]')`));
     execFileSync('sqlite3', [state + '/mc.db', `DELETE FROM items WHERE id = '${ufG}';`]);
     await waitFor('marked seen', async () => !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)), 6000);
     ok('UF-gone an unread item the hub no longer has (404) is marked seen, and no longer counted', !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)) && (await rowBadge(ufG)) === null, { seen: await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`) });
@@ -4904,8 +4908,14 @@ try {
   // own, none on a reload's first state; a lost connection sounds once when it comes back. ------
   {
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__snd = 0; window.__mcSoundProbe = function () { window.__snd++; }; window.__tauriCalls = []; window.__TAURI_INTERNALS__ = { invoke: function (c) { window.__tauriCalls.push(c); return Promise.resolve(); } };` });
-    const snA = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'SN12 on screen', why: 'sound', urgency: { level: 'today' } })).item.id;
-    const snB = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'SN12 elsewhere', why: 'sound', urgency: { level: 'whenever' } })).item.id;
+    // An add that fails says why, rather than breaking the run on a missing item.
+    const snAdd = (title, level) => {
+      const r = run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'sound', urgency: { level } }));
+      if (!r.item) throw new Error('mc item add ' + title + ': ' + JSON.stringify(r));
+      return r.item.id;
+    };
+    const snA = snAdd('SN12 on screen', 'today');
+    const snB = snAdd('SN12 elsewhere', 'whenever');
     run(['say'], JSON.stringify({ itemId: snB, text: 'Before the reload' }));
     await send('Page.reload');
     await sleep(800);
