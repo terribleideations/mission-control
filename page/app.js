@@ -2819,7 +2819,11 @@
     const ok = await act('rank', it, payload, Object.assign({ result: result }, opts));
     app.moving = null;
     const fresh = result.body && result.body.state;
-    if (fresh) takeState(fresh);
+    // An answer older than the state shown (a frame came while the move was on its way, with
+    // the move laid over it): the shown order may still have the move, so ask the hub again.
+    // The page never takes the older one.
+    if (fresh && fresh.seq && app.stateSeq && fresh.seq < app.stateSeq) await reloadState();
+    else if (fresh) takeState(fresh);
     else if (!ok) await reloadState();
     return ok;
   }
