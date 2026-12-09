@@ -298,7 +298,7 @@ try {
   // failEvents is set (for /events only).
   let failEvents = false;
   // While set, a POST to /events gets this answer from here instead ({status, body}), `after`
-  // ms late if given.
+  // ms late if given, or once the promise `gate` resolves.
   let fakeEvents = null;
   // While set, the live stream (and every other request P lets through here) gets this answer.
   let fakeStream = null;
@@ -349,16 +349,15 @@ try {
         });
       else if (fakeEvents && url.includes('/events') && (!fakeEvents.when || fakeEvents.when(body))) {
         const fake = fakeEvents;
-        setTimeout(
-          () =>
-            send('Fetch.fulfillRequest', {
-              requestId: d.params.requestId,
-              responseCode: fake.status,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body: Buffer.from(JSON.stringify(fake.body)).toString('base64'),
-            }),
-          fake.after || 0
-        );
+        const answer = () =>
+          send('Fetch.fulfillRequest', {
+            requestId: d.params.requestId,
+            responseCode: fake.status,
+            responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+            body: Buffer.from(JSON.stringify(fake.body)).toString('base64'),
+          });
+        if (fake.gate) fake.gate.then(answer);
+        else setTimeout(answer, fake.after || 0);
       }
       else if (failEvents && url.includes('/events')) send('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'ConnectionRefused' });
       else if (delayEvents && url.includes('/events')) setTimeout(() => send('Fetch.continueRequest', { requestId: d.params.requestId }), delayEvents);
@@ -512,7 +511,19 @@ try {
     const realFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
       const url = typeof input === 'string' ? input : (input && input.url) || '';
-      if (new URL(url, location.href).pathname === '/stream') return realFetch(input, init);
+      // The live stream, through a hold: while __holdStream is set its frames are kept back;
+      // __dropStream then ends it with them unread, and the page reconnects (W's seen race).
+      if (new URL(url, location.href).pathname === '/stream')
+        return realFetch(input, init).then((res) => {
+          if (!res.body) return res;
+          let ctl;
+          const ts = new TransformStream({
+            start(c) { ctl = c; },
+            transform(chunk, c) { if (!window.__holdStream) c.enqueue(chunk); },
+          });
+          window.__dropStream = () => { window.__holdStream = false; ctl.error(new TypeError('dropped by the check')); };
+          return new Response(res.body.pipeThrough(ts), { status: res.status, statusText: res.statusText, headers: res.headers });
+        });
       window.__inflight++;
       // What is in flight, for a failure's detail.
       const what = ((init && init.method) || 'GET') + ' ' + new URL(url, location.href).pathname;
@@ -1959,6 +1970,25 @@ try {
   await waitFor('card on ' + target, async () => (await card()) === target);
   await waitFor('nothing unread', async () => (await tCount()) === 0);
   ok('W (setup) nothing unread, a card in Up next open', (await tCount()) === 0 && (await gBadge()) === null, { title: await title(), general: await gBadge() });
+  // The open card shows a message (its thread fetched) before any frame carries it, then the
+  // item closes and the card moves on: the message was on screen, so it is seen. Frames held,
+  // then dropped: the page gets the close and the message together on reconnect, with the card
+  // already elsewhere (CB's shape: its item closed, then the page went to Chat).
+  const wShown = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Shown then closed', why: 'seen race', urgency: { level: 'today' }, position: 1 })).item.id;
+  await waitFor('row ' + wShown, async () => rowClick(wShown));
+  await waitFor('card ' + wShown, async () => (await card()) === wShown);
+  await js('window.__holdStream = true');
+  run(['say'], JSON.stringify({ itemId: wShown, text: 'Shown before any frame' }));
+  await rowClick(target);
+  await waitFor('card on ' + target, async () => (await card()) === target);
+  await rowClick(wShown);
+  await waitFor('the message in the card', async () => js(`[...document.querySelectorAll('#card .msg.from-agent .msg-text')].some((n) => n.textContent.includes('Shown before any frame'))`), 6000);
+  run(['item', 'close', wShown], JSON.stringify({ state: 'done', receipt: 'seen race' }));
+  await rowClick(target);
+  await waitFor('card back on ' + target, async () => (await card()) === target);
+  await js('window.__dropStream()');
+  await waitFor('the close after the reconnect', async () => (await js(`!!document.querySelector('#closed [data-closed-row="${wShown}"]')`)) && (await connTone()) === 'ok');
+  ok('W a message the open card showed before any frame, then the item closed: seen, nothing unread', (await tCount()) === 0 && (await rowBadge(wShown)) === '', { title: await title(), row: await rowBadge(wShown) });
   // An item closes, then the agent posts in its thread: its closed row counts it.
   const wItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Closed then posted', why: 'closed unread', urgency: { level: 'whenever' } })).item.id;
   run(['item', 'close', wItem], JSON.stringify({ state: 'done', receipt: 'Closed first' }));
@@ -2257,11 +2287,31 @@ try {
   const sentBefore = sentRanks();
   fakeEvents = { status: 409, body: { error: 'the item changed since you saw it', changed: true } };
   await key('ArrowUp', 1, up);
-  await waitFor('the refusal', async () => /^Not saved/.test((await text('#flash')) || ''));
+  // The order goes back once the page has the hub's order (here a GET /state, as this answer
+  // has none), which can be after the flash.
+  await waitFor('the order back', async () => (await upIds()).join() === [mC, mB, mA].join());
   fakeEvents = null;
   ok('M a refused move reverts the order: C, B, A again', (await upIds()).join() === [mC, mB, mA].join() && rankOf(mA) === r0 + 2, await upIds());
   ok('M and the flash says Not saved', /^Not saved/.test((await text('#flash')) || ''), await text('#flash'));
   ok('M the refused move was sent once, above B, and the card stayed on A', sentRanks() === sentBefore + 1 && requests.filter((r) => r.body && r.body.type === 'rank').pop().body.payload.before === mB && (await card()) === mA, { sent: sentRanks() - sentBefore, card: await card() });
+  // The race: a frame comes while the move is on its way (the move laid over it, a newer seq),
+  // then the refusal brings an older state. The page never takes the older one: it asks the
+  // hub again, and the order goes back.
+  const staleState = await js(`(async () => { const r = await fetch('/state', { headers: { Authorization: 'Bearer ' + localStorage.getItem('mc.token') }, cache: 'no-store' }); const s = await r.json(); s.seq = 1; return s; })()`);
+  let release;
+  fakeEvents = { status: 409, body: { error: 'the item changed since you saw it', changed: true, state: staleState }, gate: new Promise((r) => (release = r)) };
+  await key('ArrowUp', 1, up);
+  // The frame's item is added ahead of the Eventually group, so A, B and C each move down one
+  // rank while it is open: the hub's order is checked, not its ranks.
+  const mFrame = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'A frame while the move is on its way', why: 'race', urgency: { level: 'whenever' } })).item.id;
+  await waitFor('the frame in flight', async () => (await rowBadge(mFrame)) !== null);
+  const laidOver = await upIds();
+  release();
+  await waitFor('the stale refusal', async () => /^Not saved/.test((await text('#flash')) || ''));
+  await waitFor('the order back after the stale refusal', async () => (await upIds()).join() === [mC, mB, mA].join());
+  fakeEvents = null;
+  ok('M a refusal older than a frame shown meanwhile: the page asks the hub again and the order goes back', laidOver.join() === [mC, mA, mB].join() && (await upIds()).join() === [mC, mB, mA].join() && rankOf(mC) < rankOf(mB) && rankOf(mB) < rankOf(mA), { laidOver, order: await upIds(), ranks: [rankOf(mC), rankOf(mB), rankOf(mA)], r0 });
+  run(['item', 'close', mFrame], JSON.stringify({ state: 'done', receipt: 'race check' }));
   // Once the hub takes it again, the same keys move it.
   await key('ArrowUp', 1, up);
   await waitFor('A up one', async () => rankOf(mA) === r0 + 1 && (await upIds()).join() === [mC, mA, mB].join());
@@ -4760,6 +4810,14 @@ try {
     await kbUp();
     const kb3 = await kbInfo();
     ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3, scrolls: await js('window.__ptScrolls'), main: await js(`(() => { const m = document.querySelector('#card > .card-main'); return { connected: m.isConnected, same: !!m && m === document.querySelector('#card > .card-main'), cls: document.getElementById('card').className }; })()`) });
+    // A redraw (a new state) while the details are scrolled leaves them where they were. The
+    // item is an Owl, so the search shows its row.
+    const ptBefore = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
+    const ptRedraw = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Owl redraw: a new state under the scrolled details', why: 'redraw', urgency: { level: 'whenever' } })).item.id;
+    await waitFor('the redraw', async () => (await rowBadge(ptRedraw)) !== null, 6000);
+    const ptAfter = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
+    ok('PT phone: a redraw (a new state) leaves the scrolled details where they were', ptBefore > 0 && ptAfter === ptBefore, { ptBefore, ptAfter });
+    run(['item', 'close', ptRedraw], JSON.stringify({ state: 'done', receipt: 'redraw check' }));
     await kbDown();
     await js('document.activeElement.blur()');
     await sleep(100);
