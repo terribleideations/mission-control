@@ -4847,6 +4847,12 @@ try {
     await kbUp();
     const kb3 = await kbInfo();
     ok('PT phone: details the user scrolled before the keyboard came up stay where they were', before40 > 0 && kb3.mainScroll === before40 && onScreen(kb3), { before40, kb3, scrolls: await js('window.__ptScrolls'), writes: await js('window.__ptWrites'), frames: await js('window.__ptFrames'), main: await js(`(() => { const m = document.querySelector('#card > .card-main'); return { connected: m.isConnected, same: !!m && m === document.querySelector('#card > .card-main'), cls: document.getElementById('card').className }; })()`) });
+    // A redraw (a new state) while the details are scrolled leaves them where they were.
+    const ptBefore = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
+    run(['say'], JSON.stringify({ text: 'A redraw under the scrolled details' }));
+    await waitFor('the redraw', async () => (await js(`document.getElementById('general-preview').textContent`)) === 'A redraw under the scrolled details', 6000);
+    const ptAfter = Math.round(await js(`document.querySelector('#card > .card-main').scrollTop`));
+    ok('PT phone: a redraw (a new state) leaves the scrolled details where they were', ptBefore > 0 && ptAfter === ptBefore, { ptBefore, ptAfter, scrolls: await js('window.__ptScrolls') });
     await kbDown();
     await js('document.activeElement.blur()');
     await sleep(100);
