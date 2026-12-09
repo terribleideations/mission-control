@@ -5047,17 +5047,20 @@ try {
     await sleep(400);
     const rsMove = { movable: await js(`document.querySelectorAll('#list li.movable').length`), sent: requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length - rsSent0, rank: run(['item', 'show', rsQ2]).item.rank, rank0: rsRank0 };
     ok('RS no reordering under Recent: no row can be dragged, and Alt+↑ moves nothing', rsMove.movable === 0 && rsMove.sent === 0 && rsMove.rank === rsRank0, rsMove);
-    // Recent + To do: a kind filter narrows every row, the closed ones too.
+    // Recent + To do: a kind filter narrows every row, the closed ones too. From General, so
+    // the filter's change opens no card (and reads none).
+    await toGeneral();
     await click('#filters [data-filter=do]');
     await waitFor('the to-do rows', async () => !(await rsShown()).includes(rsQC));
     ok('RS Recent + To do: the kind filter narrows every row, closed ones included', JSON.stringify(await rsShown()) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN]), await rsShown());
-    // Recent + Unread: only the unread rows, in the same time order. The first unread queue row
-    // opens and is held; Done moves on to the next row in time (the closed one), not the next
-    // section's (Waiting's); ⌘J then goes on in display order.
+    // Recent + Unread: only the unread rows, in the same time order. Queue one opened and held;
+    // Done moves on to the next row in time (the closed one), not the next section's
+    // (Waiting's); ⌘J then goes on in display order.
     await click('#filters [data-filter=unread]');
     await waitFor('the unread recent rows', async () => JSON.stringify(await rsShown()) === JSON.stringify([rsQ1, rsC, rsW]));
-    await waitFor('card ' + rsQ1, async () => (await card()) === rsQ1);
     ok('RS Recent + Unread: only the unread rows, newest first, whatever the section', JSON.stringify(await rsShown()) === JSON.stringify([rsQ1, rsC, rsW]), await rsShown());
+    await rowClick(rsQ1);
+    await waitFor('card ' + rsQ1, async () => (await card()) === rsQ1);
     await pointerClick('#card .card-composer [data-action=done]');
     await waitFor(rsQ1 + ' done', async () => stateOf(rsQ1) === 'done');
     await waitFor('card ' + rsC, async () => (await card()) === rsC);
