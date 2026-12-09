@@ -245,7 +245,8 @@ body.m-adding .add { display: block; }
 .state-done { background: var(--accent-tint); color: var(--accent); }
 .tag-done, .tag-dropped, .tag-withdrawn, .tag-decided { background: var(--sub); color: var(--body); }
 .unread { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); flex: none; }
-.unread-count { display: inline-block; min-width: 1.5em; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 0.72rem; font-weight: 700; line-height: 1.5; text-align: center; flex: none; }
+/* The Unread chip's count (slice 12) is the rows' badge. */
+.unread-count, .chip-count { display: inline-block; min-width: 1.5em; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 0.72rem; font-weight: 700; line-height: 1.5; text-align: center; flex: none; }
 .fresh { border: 1px solid var(--control); border-radius: 999px; background: var(--card); color: var(--body); font-size: 0.72rem; padding: 1px 8px; cursor: pointer; text-transform: none; letter-spacing: 0; }
 .empty { color: var(--muted); padding: 8px 2px; }
 .empty-state { border: 1px dashed var(--edge); border-radius: 14px; padding: 20px; display: flex; flex-direction: column; align-items: center; gap: 10px; background: var(--card); margin-top: 8px; }
