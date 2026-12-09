@@ -4905,7 +4905,8 @@ try {
   // play_sound; here, a plain tab, it calls window.__mcSoundProbe instead (the stand-in), and a
   // counting __TAURI_INTERNALS__.invoke proves it never calls the window's. One per message, one
   // per burst (5 s), none for the thread on screen in the focused window, none for the user's
-  // own, none on a reload's first state; a lost connection sounds once when it comes back. ------
+  // own, none on a reload's first state; a lost connection (the hub stopped and started again)
+  // sounds once when it comes back. -------------------------------------------------------------
   {
     await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__snd = 0; window.__mcSoundProbe = function () { window.__snd++; }; window.__tauriCalls = []; window.__TAURI_INTERNALS__ = { invoke: function (c) { window.__tauriCalls.push(c); return Promise.resolve(); } };` });
     // An add that fails says why, rather than breaking the run on a missing item.
@@ -4917,6 +4918,9 @@ try {
     const snA = snAdd('SN12 on screen', 'today');
     const snB = snAdd('SN12 elsewhere', 'whenever');
     run(['say'], JSON.stringify({ itemId: snB, text: 'Before the reload' }));
+    // The hub's state has it before the reload (its poller may not have seen it yet, and the
+    // reloaded page's first state would then not hold it).
+    await waitFor('the message before the reload', async () => (await rowBadge(snB)) === '1');
     await send('Page.reload');
     await sleep(800);
     await waitFor('live after reload', async () => (await connTone()) === 'ok');
@@ -4957,16 +4961,20 @@ try {
     ok('SN in a plain tab (no stand-in) the window\'s play_sound is never called', (await js(`window.__tauriCalls.filter((c) => c === 'play_sound').length`)) === 0 && (await snd()) === 2, await js('window.__tauriCalls'));
     await js('window.__mcSoundProbe = function () { window.__snd++; }');
     at = Date.now();
-    // SN-gap: messages while the connection is lost sound once when it is back.
+    // SN-gap: messages while the connection is lost sound once when it is back. The hub stops
+    // (its stream ends; CDP's offline mode leaves an open stream to 127.0.0.1 alone), the agent
+    // writes to the store meanwhile, and a new hub starts on the same port and store.
     await pastGap(at);
-    await send('Network.enable');
-    await send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    await waitFor('the connection lost', async () => (await connTone()) !== 'ok', 40000);
+    await stop(hub);
+    await waitFor('the connection lost', async () => (await connTone()) !== 'ok', 10000);
     run(['say'], JSON.stringify({ itemId: snB, text: 'While away' }));
     run(['say'], JSON.stringify({ text: 'While away, in General' }));
-    await sleep(500);
-    await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    await send('Network.disable');
+    const hub2 = start(mc, ['serve'], env);
+    let hub2Out = '';
+    hub2.stdout.on('data', (d) => (hub2Out += d));
+    hub2.stderr.on('data', (d) => (hub2Out += d));
+    await until('the hub to listen again', () => hub2Out.includes('"listening"') || hub2.exitCode !== null, 10000);
+    if (hub2.exitCode !== null) throw new Error('mc serve exited on its restart: ' + hub2Out.trim());
     await waitFor('live again', async () => (await connTone()) === 'ok', 30000);
     await waitFor('the sound for the gap', async () => (await snd()) === 3, 6000);
     await sleep(1500);
