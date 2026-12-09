@@ -258,8 +258,8 @@ fn readers_and_a_writer_process_at_once() {
         })
     });
     locked_rx.recv().unwrap();
-    let (c1, _) = mc(&dir, &["snapshot"]);
-    let (c2, out) = mc(&dir, &["check"]);
+    let (c1, _) = mc_bin(&dir, &["snapshot"]);
+    let (c2, out) = mc_bin(&dir, &["check"]);
     holder.join().unwrap().unwrap();
     assert_eq!((c1, c2), (0, 0), "{out}");
 }
@@ -347,7 +347,7 @@ fn due_deferrals_open_at_the_next_write() {
         store::item(s.conn(), "D-2").unwrap().unwrap().state,
         State::Open
     );
-    assert!(mc::check::check(s.conn()).is_empty());
+    assert!(mc::check::check(s.conn(), &mc::config::default_link_hosts()).is_empty());
 }
 
 #[test]

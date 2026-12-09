@@ -25,7 +25,11 @@ fn allowed() {
         "/docs/Plan_v2-final.md",
         "/docs/a.b.md",
     ] {
-        assert_eq!(check_url(url), Ok(()), "{url}");
+        assert_eq!(
+            check_url(url, &mc::config::default_link_hosts()),
+            Ok(()),
+            "{url}"
+        );
     }
 }
 
@@ -109,7 +113,10 @@ fn rejected() {
         "/etc/passwd",
         "docs/plan.md",
     ] {
-        assert!(check_url(url).is_err(), "accepted {url:?}");
+        assert!(
+            check_url(url, &mc::config::default_link_hosts()).is_err(),
+            "accepted {url:?}"
+        );
     }
 }
 
@@ -117,14 +124,14 @@ fn rejected() {
 fn length_limit() {
     let base = "https://github.com/";
     let ok = format!("{base}{}", "a".repeat(2000 - base.len()));
-    assert_eq!(check_url(&ok), Ok(()));
+    assert_eq!(check_url(&ok, &mc::config::default_link_hosts()), Ok(()));
     let long = format!("{ok}a");
-    assert!(check_url(&long).is_err());
+    assert!(check_url(&long, &mc::config::default_link_hosts()).is_err());
 }
 
 #[test]
 fn reasons_never_repeat_the_url() {
     let url = "https://evil.example/ghp_secretlookingthing";
-    let why = check_url(url).unwrap_err();
+    let why = check_url(url, &mc::config::default_link_hosts()).unwrap_err();
     assert!(!why.contains("evil.example"), "{why}");
 }

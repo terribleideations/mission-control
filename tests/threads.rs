@@ -93,6 +93,7 @@ fn user_action(dir: &Path, n: u32, t: EventType, item: Option<&str>, payload: Va
                 Device::Phone,
                 input,
                 std::path::Path::new("/nonexistent"),
+                &mc::config::default_link_hosts(),
             )
         })
         .unwrap();

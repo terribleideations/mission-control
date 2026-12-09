@@ -265,7 +265,9 @@ fn update_at_deferral_expiry_succeeds_and_conflicts_are_retryable() {
     // Exactly at deferUntil, with the version the caller could read (1).
     let patch = validate::read_update(json!({"title": "renamed"})).unwrap();
     let out = s
-        .write_at(ts(t), |tx, now| ops::update(tx, now, "D-1", 1, patch))
+        .write_at(ts(t), |tx, now| {
+            ops::update(tx, now, "D-1", 1, patch, &mc::config::default_link_hosts())
+        })
         .unwrap();
     assert_eq!(out["item"]["state"], "open");
     assert_eq!(out["item"]["title"], "renamed");
@@ -276,15 +278,19 @@ fn update_at_deferral_expiry_succeeds_and_conflicts_are_retryable() {
     // A stale version: exit 3 with the committed row, and retrying with it succeeds.
     let patch = validate::read_update(json!({"title": "again"})).unwrap();
     let err = s
-        .write_at(ts(t), |tx, now| ops::update(tx, now, "D-1", 1, patch))
+        .write_at(ts(t), |tx, now| {
+            ops::update(tx, now, "D-1", 1, patch, &mc::config::default_link_hosts())
+        })
         .unwrap_err();
     let Error::Conflict { current, .. } = err else {
         panic!("{err:?}")
     };
     assert_eq!(current["version"], 3);
     let patch = validate::read_update(json!({"title": "again"})).unwrap();
-    s.write_at(ts(t), |tx, now| ops::update(tx, now, "D-1", 3, patch))
-        .unwrap();
+    s.write_at(ts(t), |tx, now| {
+        ops::update(tx, now, "D-1", 3, patch, &mc::config::default_link_hosts())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -318,7 +324,16 @@ fn reopen_at_deferral_expiry_succeeds() {
     let mut s = Store::open(&dir).unwrap();
     let input = ops::read_close(json!({"state": "open", "reason": "needed now"})).unwrap();
     let out = s
-        .write_at(ts(t), |tx, now| ops::close(tx, now, "D-1", input, None))
+        .write_at(ts(t), |tx, now| {
+            ops::close(
+                tx,
+                now,
+                "D-1",
+                input,
+                None,
+                &mc::config::default_link_hosts(),
+            )
+        })
         .unwrap();
     assert_eq!(out["item"]["state"], "open");
     assert!(out["item"].get("note").is_none());

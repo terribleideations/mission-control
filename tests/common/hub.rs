@@ -2,7 +2,6 @@
 //! TempDir store, and a raw HTTP/1.1 client over TcpStream or UnixStream.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -36,8 +35,32 @@ pub struct TestHub {
     pub phone_port: u16,
     /// Added to the real time on the hub's clock, in milliseconds.
     pub offset_ms: Arc<AtomicI64>,
+    /// How many passes each of the hub's loops has finished.
+    pub passes: Arc<hub::Passes>,
     pub _tmp: TempDir,
 }
+
+/// One of the hub's background loops, whose passes a test counts ([`TestHub::after_passes`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Loop {
+    Delivery,
+    Poll,
+    Status,
+    Deferral,
+    DocsPurge,
+    AdapterWatch,
+    AdapterOpens,
+    Setups,
+    Accepted,
+    Served,
+    Closed,
+    Admitted,
+    Writes,
+}
+
+/// The bound on a wait for something that must happen. The wait ends as soon as it does; the
+/// bound only matters when it never comes.
+pub const PATIENT: Duration = Duration::from_secs(60);
 
 impl TestHub {
     pub fn host(&self) -> String {
@@ -49,6 +72,54 @@ impl TestHub {
     /// The adapter's socket.
     pub fn sock(&self) -> PathBuf {
         hub::socket_path(&self.dir)
+    }
+    /// Passes the loop has finished so far.
+    pub fn passes(&self, l: Loop) -> u64 {
+        let c = match l {
+            Loop::Delivery => &self.passes.delivery,
+            Loop::Poll => &self.passes.poll,
+            Loop::Status => &self.passes.status,
+            Loop::Deferral => &self.passes.deferral,
+            Loop::DocsPurge => &self.passes.docs_purge,
+            Loop::AdapterWatch => &self.passes.adapter_watch,
+            Loop::AdapterOpens => &self.passes.adapter_opens,
+            Loop::Setups => &self.passes.setups,
+            Loop::Accepted => &self.passes.accepted,
+            Loop::Served => &self.passes.served,
+            Loop::Closed => &self.passes.closed,
+            Loop::Admitted => &self.passes.admitted,
+            Loop::Writes => &self.passes.writes,
+        };
+        c.load(Ordering::SeqCst)
+    }
+    /// Waits until the loop has finished `n` more passes. The window of a check that nothing
+    /// happens is counted in passes, not seconds: with `n` of 2 or more, at least one whole pass
+    /// began after the call, so anything that pass would do is done.
+    pub async fn after_passes(&self, l: Loop, n: u64) {
+        assert!(n >= 2, "one pass may have begun before the call");
+        let until = self.passes(l) + n;
+        let deadline = std::time::Instant::now() + PATIENT;
+        while self.passes(l) < until {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{l:?}: {} of {n} passes in {PATIENT:?}",
+                n - (until - self.passes(l))
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    /// Waits until the count reaches `n` (for counts that are not loop passes: adapter
+    /// connections opened, setups ended).
+    pub async fn reach(&self, l: Loop, n: u64) {
+        let deadline = std::time::Instant::now() + PATIENT;
+        while self.passes(l) < n {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{l:?}: {} of {n} in {PATIENT:?}",
+                self.passes(l)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     pub fn advance(&self, d: Duration) {
         self.offset_ms
@@ -199,6 +270,9 @@ pub struct Opts {
     pub status_cmd: String,
     pub status_interval: Duration,
     pub delivery: mc::channel::Timing,
+    /// The delivery loop's tick; `None`: the production one (750 ms with the default timing).
+    /// 50 ms by default.
+    pub delivery_tick: Option<Duration>,
     pub adapter_heartbeat: Duration,
     pub body_timeout: Duration,
     pub max_connections: usize,
@@ -224,6 +298,9 @@ impl Default for Opts {
             status_cmd: "false".into(),
             status_interval: Duration::from_millis(100),
             delivery: mc::channel::Timing::default(),
+            // Short, so a test that checks nothing is sent waits for two rounds of 50 ms.
+            // The burst test sets `None`, to see the production tick.
+            delivery_tick: Some(Duration::from_millis(50)),
             adapter_heartbeat: Duration::from_secs(15),
             body_timeout: Duration::from_secs(10),
             max_connections: 64,
@@ -250,6 +327,8 @@ pub async fn start_with(tmp: TempDir, dir: PathBuf, opts: Opts) -> TestHub {
     cfg.status_cmd = opts.status_cmd;
     cfg.status_interval = opts.status_interval;
     cfg.delivery = opts.delivery;
+    cfg.delivery_tick = opts.delivery_tick;
+    let passes = cfg.passes.clone();
     cfg.adapter_heartbeat = opts.adapter_heartbeat;
     cfg.session = "ada".into();
     cfg.body_timeout = opts.body_timeout;
@@ -300,6 +379,7 @@ pub async fn start_with(tmp: TempDir, dir: PathBuf, opts: Opts) -> TestHub {
         phone,
         phone_port,
         offset_ms,
+        passes,
         _tmp: tmp,
     }
 }
@@ -599,19 +679,11 @@ pub fn ids(v: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs `mc` (in this process) with `MC_PORT` set.
 pub fn mc_with_port(dir: &Path, port: u16, args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_mc"))
-        .env("MC_CONFIG", "none")
-        .args(args)
-        .env("MC_STATE_DIR", dir)
-        .env("MC_PORT", port.to_string())
-        .output()
-        .expect("run mc");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    (
-        out.status.code().unwrap(),
-        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}")),
-    )
+    let port = port.to_string();
+    let (code, json, _) = super::mc_run(&super::run_env(dir, &[("MC_PORT", &port)]), args, "");
+    (code, json)
 }
 
 /// Every data route of Appendix A on the TCP port, as (method, path).

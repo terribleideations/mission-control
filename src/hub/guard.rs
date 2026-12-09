@@ -137,6 +137,7 @@ pub(super) async fn guard(
             }
         }
     }
+    super::Passes::done(&hub.passes.admitted);
     next.run(req).await
 }
 

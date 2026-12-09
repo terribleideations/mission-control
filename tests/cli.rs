@@ -158,3 +158,39 @@ fn snapshot_of_a_fresh_store() {
         json!({"queue": [], "events": [], "started": [], "stuck": [], "decided": [], "waiting": [], "due": [], "channel": {"state": "off", "adapter": false, "pingId": null}})
     );
 }
+
+/// Every exit code through the built binary, so the process's own code is the one `mc::cli`
+/// returns: 0 success, 1 a usage error or anything operational, 2 a rejected write, 3 a version
+/// conflict, 4 an event already claimed. Stdout is the JSON alone in each case.
+#[test]
+fn every_exit_code_through_the_binary() {
+    let (_tmp, dir) = populated();
+    let (code, out) = mc_bin(&dir, &["export"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = mc_bin(&dir, &["frobnicate"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out["error"].as_str().unwrap().starts_with("usage error"),
+        "{out}"
+    );
+    let (code, out, _) = mc_bin_in(&dir, &["item", "add"], "{}");
+    assert_eq!(code, 2, "{out}");
+    assert!(out["field"].is_string(), "{out}");
+    let (code, out, _) = mc_bin_in(
+        &dir,
+        &["item", "update", "D-4", "--version", "99"],
+        r#"{"title": "A new title"}"#,
+    );
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(out["current"]["id"], "D-4", "{out}");
+    let (code, out) = mc_bin(&dir, &["inbox", "start", "e3"]);
+    assert_eq!(code, 4, "{out}");
+    assert_eq!(out["status"], "started", "{out}");
+    let (tmp2, _) = tmp_state();
+    let (code, out) = mc_bin(&tmp2.path().join("none"), &["export"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out["error"].as_str().unwrap().starts_with("no store at"),
+        "{out}"
+    );
+}

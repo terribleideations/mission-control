@@ -890,7 +890,8 @@ async fn after_a_moves_answer_the_stream_sends_a_newer_state_even_if_unchanged()
         .post("/events", &token, &mv(1, "R-4", json!({ "before": "Q-2" })))
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert!(!st.ends_within(Duration::from_millis(800)).await);
+    hub.after_passes(Loop::Poll, 2).await;
+    assert!(!st.ends_within(Duration::ZERO).await);
     let r = hub
         .post("/events", &token, &mv(2, "R-4", json!({ "before": "Q-2" })))
         .await;

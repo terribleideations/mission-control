@@ -47,8 +47,25 @@ fn phone_code(hub: &TestHub) -> String {
         .code
 }
 
-/// Runs `mc` with the phone settings given (and nothing else of the phone in its env).
+/// Runs `mc` (in this process) with the phone settings given (and nothing else of the phone in
+/// its env). Returns the exit code, stdout as JSON and stderr.
 fn mc_env(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+    let argv = std::iter::once("mc")
+        .chain(args.iter().copied())
+        .map(String::from);
+    let out = mc::cli::run(argv, &run_env(dir, env), b"");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    (
+        out.code,
+        json,
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// [`mc_env`] through the built binary: what a real process prints on stdout (one JSON object)
+/// and on stderr.
+fn mc_env_bin(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mc"));
     cmd.env("MC_CONFIG", "none")
         .args(args)
@@ -493,7 +510,8 @@ async fn the_mac_page_gets_a_phone_qr_and_nobody_else_does() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mc_pair_phone_prints_a_working_url_and_a_qr() {
     let hub = phone_hub().await;
-    let (code, out, qr) = mc_env(&hub.dir, &["pair", "--phone"], PHONE_ENV);
+    // The real process: stdout is the JSON alone, the QR goes to stderr.
+    let (code, out, qr) = mc_env_bin(&hub.dir, &["pair", "--phone"], PHONE_ENV);
     assert_eq!(code, 0, "{out}");
     let url = out["url"].as_str().unwrap();
     let pair_code = url

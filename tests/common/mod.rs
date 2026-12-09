@@ -26,22 +26,47 @@ pub fn ts(s: &str) -> Timestamp {
     Timestamp::parse_input(s).expect("valid time")
 }
 
-/// Runs the built `mc` binary with `MC_STATE_DIR` set. Returns exit code and stdout JSON.
-pub fn mc(dir: &Path, args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_mc"))
-        .env("MC_CONFIG", "none")
-        .args(args)
-        .env("MC_STATE_DIR", dir)
-        .output()
-        .expect("run mc");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+/// The environment `mc` runs with in a test: no settings file, the store at `dir`, the dates in
+/// UTC, and `extra`.
+pub fn run_env(dir: &Path, extra: &[(&str, &str)]) -> mc::cli::Env {
+    let mut vars = vec![
+        ("MC_CONFIG".to_string(), "none".to_string()),
+        ("MC_STATE_DIR".to_string(), dir.display().to_string()),
+    ];
+    vars.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    mc::cli::Env::new(
+        vars,
+        std::env::current_dir().expect("cwd"),
+        mc::clock::Zone::Fixed(time::UtcOffset::UTC),
+    )
+}
+
+/// Runs `mc` in this process ([`mc::cli::run`]) with `env` and `stdin`. Returns the exit code,
+/// stdout as JSON, and stdout and stderr as text.
+pub fn mc_run(env: &mc::cli::Env, args: &[&str], stdin: &str) -> (i32, Value, String) {
+    let argv = std::iter::once("mc")
+        .chain(args.iter().copied())
+        .map(String::from);
+    let out = mc::cli::run(argv, env, stdin.as_bytes());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let json = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-        panic!(
-            "mc {args:?} printed non-JSON ({e}): {stdout:?} stderr {:?}",
-            String::from_utf8_lossy(&out.stderr)
-        )
+        panic!("mc {args:?} printed non-JSON ({e}): {stdout:?} stderr {stderr:?}")
     });
-    (out.status.code().expect("exit code"), json)
+    (out.code, json, format!("{stdout}\n{stderr}"))
+}
+
+/// Runs `mc` (in this process) with `MC_STATE_DIR` set. Returns exit code and stdout JSON.
+pub fn mc(dir: &Path, args: &[&str]) -> (i32, Value) {
+    let (code, json, _) = mc_run(&run_env(dir, &[]), args, "");
+    (code, json)
+}
+
+/// Runs the built `mc` binary with `MC_STATE_DIR` set, for what only a separate process
+/// shows. Returns exit code and stdout JSON.
+pub fn mc_bin(dir: &Path, args: &[&str]) -> (i32, Value) {
+    let (code, json, _) = mc_bin_in(dir, args, "");
+    (code, json)
 }
 
 /// A valid item with every field a sane value for its kind and state.
@@ -318,8 +343,14 @@ pub fn populated() -> (TempDir, PathBuf) {
     (tmp, dir)
 }
 
-/// Runs `mc` with `stdin`. Returns exit code, stdout JSON, and raw stdout + stderr text.
+/// Runs `mc` (in this process) with `stdin`. Returns exit code, stdout JSON, and raw stdout +
+/// stderr text.
 pub fn mc_in(dir: &Path, args: &[&str], stdin: &str) -> (i32, Value, String) {
+    mc_run(&run_env(dir, &[]), args, stdin)
+}
+
+/// [`mc_in`] through the built binary.
+pub fn mc_bin_in(dir: &Path, args: &[&str], stdin: &str) -> (i32, Value, String) {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new(env!("CARGO_BIN_EXE_mc"))

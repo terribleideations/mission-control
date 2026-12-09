@@ -761,7 +761,15 @@ pub fn list(state: &Path, conn: &Connection, now: Timestamp) -> Result<Value> {
 }
 
 /// `GET /docs/:name`: one doc, rendered. `None`: no such doc. The caller has checked the name.
-pub fn get(state: &Path, conn: &Connection, name: &str, now: Timestamp) -> Result<Option<Value>> {
+///
+/// `hosts` are the settings' link hosts: a link to one of them is an anchor.
+pub fn get(
+    state: &Path,
+    conn: &Connection,
+    name: &str,
+    now: Timestamp,
+    hosts: &[String],
+) -> Result<Option<Value>> {
     let Some((text, meta)) = open_doc(state, name, now) else {
         return Ok(None);
     };
@@ -776,7 +784,7 @@ pub fn get(state: &Path, conn: &Connection, name: &str, now: Timestamp) -> Resul
         "title": title_of(&text, name),
         "sharedAt": mtime(&meta),
         "expiresAt": expires_at(&meta),
-        "html": render_doc(&text, name, &images),
+        "html": render_doc(&text, name, &images, hosts),
         "linkedFrom": links.get(name).cloned().unwrap_or_default(),
     })))
 }
@@ -966,14 +974,15 @@ fn escape(out: &mut String, s: &str) {
 }
 
 /// A link target the renderer makes an anchor for: one the item link allowlist takes
-/// ([`validate::check_url`]), or a fragment on this page (`#` and `[A-Za-z0-9._-]`).
-fn allowed_href(dest: &str) -> bool {
+/// ([`validate::check_url`] on the settings' link hosts), or a fragment on this page (`#` and
+/// `[A-Za-z0-9._-]`).
+fn allowed_href(dest: &str, hosts: &[String]) -> bool {
     if let Some(frag) = dest.strip_prefix('#') {
         return frag
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     }
-    validate::check_url(dest).is_ok()
+    validate::check_url(dest, hosts).is_ok()
 }
 
 /// Markdown to HTML, safe by construction:
@@ -987,8 +996,8 @@ fn allowed_href(dest: &str) -> bool {
 /// - anything else (footnotes, math, metadata: not enabled) is its text, or nothing.
 ///
 /// Only the tags and attributes in [`ALLOWED_TAGS`] are written.
-pub fn render(text: &str) -> String {
-    render_doc(text, "", &BTreeMap::new())
+pub fn render(text: &str, hosts: &[String]) -> String {
+    render_doc(text, "", &BTreeMap::new(), hosts)
 }
 
 /// A fenced block's language, for the page's highlighting: the info string's first word,
@@ -1005,7 +1014,12 @@ pub fn code_language(info: &str) -> Option<String> {
 
 /// [`render`], with the images `images` (from the doc's manifest) has a copy of as
 /// `<img src="/docs/<name>/img/<file>" alt="...">`. Any other image is its alt text.
-pub fn render_doc(text: &str, name: &str, images: &BTreeMap<String, String>) -> String {
+pub fn render_doc(
+    text: &str,
+    name: &str,
+    images: &BTreeMap<String, String>,
+    hosts: &[String],
+) -> String {
     let mut out = String::with_capacity(text.len() * 3 / 2);
     // Per open link: whether an anchor was written for it.
     let mut links: Vec<bool> = Vec::new();
@@ -1086,7 +1100,7 @@ pub fn render_doc(text: &str, name: &str, images: &BTreeMap<String, String>) -> 
                 Tag::Strong => out.push_str("<strong>"),
                 Tag::Strikethrough => out.push_str("<del>"),
                 Tag::Link { dest_url, .. } => {
-                    let ok = allowed_href(&dest_url);
+                    let ok = allowed_href(&dest_url, hosts);
                     if ok {
                         out.push_str("<a href=\"");
                         escape(&mut out, &dest_url);

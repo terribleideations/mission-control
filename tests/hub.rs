@@ -454,9 +454,13 @@ async fn stream_pushes_an_item_added_by_mc_within_two_seconds() {
     let first = st.state_where(Duration::from_secs(2), |_| true).await;
     assert!(state_queue_ids(&first).is_empty());
 
+    // Another process, the real `mc`, writes while the hub holds the store.
     let dir = hub.dir.clone();
     let id = tokio::task::spawn_blocking(move || {
-        add(&dir, &add_body("review", "FF-9 Review the gateway"))
+        let body = add_body("review", "FF-9 Review the gateway").to_string();
+        let (code, out, _) = mc_bin_in(&dir, &["item", "add"], &body);
+        assert_eq!(code, 0, "{out}");
+        out["item"]["id"].as_str().unwrap().to_string()
     })
     .await
     .unwrap();
@@ -926,9 +930,9 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
         },
     )
     .await;
-    // Make sure the hub is up, on a connection that then closes.
+    // Make sure the hub is up, on a connection that then closes and frees its slot.
     assert_eq!(hub.get("/", None).await.status, 200);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    hub.reach(Loop::Closed, 1).await;
     let mut idle = Vec::new();
     for _ in 0..3 {
         let s = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
@@ -936,7 +940,7 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
             .unwrap();
         idle.push(s);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    hub.reach(Loop::Served, 4).await;
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", hub.port))
         .await
         .unwrap();
@@ -945,14 +949,20 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
         hub.host()
     );
     s.write_all(req.as_bytes()).await.unwrap();
-    let mut buf = [0u8; 64];
-    let waited = tokio::time::timeout(Duration::from_millis(700), s.read(&mut buf)).await;
-    assert!(
-        waited.is_err(),
+    // Accepted, and waiting for a slot: not served, and nothing written back.
+    hub.reach(Loop::Accepted, 5).await;
+    assert_eq!(
+        hub.passes(Loop::Served),
+        4,
         "the 4th connection was served while 3 were open"
     );
+    let mut buf = [0u8; 64];
+    assert!(
+        matches!(s.try_read(&mut buf), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the 4th connection got an answer while 3 were open"
+    );
     idle.pop();
-    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf))
+    let n = tokio::time::timeout(PATIENT, s.read(&mut buf))
         .await
         .expect("served once a slot is free")
         .unwrap();
@@ -964,12 +974,25 @@ async fn connections_beyond_the_cap_wait_for_a_free_slot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_that_expires_while_waiting_for_the_write_lock_is_refused() {
-    let hub = start().await;
+    // The status loop writes once, at its first pass, then not for an hour: the only write
+    // begun while the lock is held is the redemption's.
+    let (tmp, dir) = fresh();
+    let hub = start_with(
+        tmp,
+        dir,
+        Opts {
+            status_interval: Duration::from_secs(3600),
+            ..Opts::default()
+        },
+    )
+    .await;
+    hub.reach(Loop::Status, 1).await;
     let code = hub.code();
     // Another process holds the write lock.
     let blocker = rusqlite::Connection::open(hub.dir.join("mc.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let port = hub.port;
+    let writes = hub.passes(Loop::Writes);
     let pending = {
         let host = hub.host();
         let origin = hub.origin();
@@ -985,7 +1008,7 @@ async fn a_code_that_expires_while_waiting_for_the_write_lock_is_refused() {
             .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    hub.reach(Loop::Writes, writes + 1).await;
     // While it waits, the code's minute passes.
     hub.advance(Duration::from_secs(61));
     blocker.execute_batch("COMMIT").unwrap();
@@ -1010,9 +1033,10 @@ async fn a_revoke_while_the_stream_request_arrives_gets_no_snapshot() {
         hub.host(),
         hub.origin(),
     );
+    let admitted = hub.passes(Loop::Admitted);
     sock.write_all(head.as_bytes()).await.unwrap();
     // The guard has let it in; the session is revoked; then the body arrives.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.reach(Loop::Admitted, admitted + 1).await;
     assert_eq!(mc(&hub.dir, &["auth", "revoke", &sid]).0, 0);
     sock.write_all(b"{}").await.unwrap();
     let mut out = Vec::new();
@@ -1025,21 +1049,44 @@ async fn a_revoke_while_the_stream_request_arrives_gets_no_snapshot() {
     assert!(!text.contains("event: state"), "{text}");
 }
 
+/// Items `D-from` to `D-(from+n-1)`, ranked by number, written straight into the store: `mc
+/// item add`'s checks and secret scan cost about 40 ms an item in a debug build. Each is as
+/// large as an item may be in one place: ten links of about 1950 characters (the limit is
+/// 2000), so a few items make a large snapshot.
 fn seed_items(dir: &std::path::Path, n: usize, from: usize) {
     let mut store = Store::open(dir).unwrap();
     store
-        .write(|tx, now| {
+        .write(|tx, _| {
             for i in from..from + n {
-                let input = mc::validate::read_new_item(
-                    add_body("do", &format!("Filler item {i} to make the queue long")),
-                    false,
-                )?;
-                mc::ops::add(tx, now, input)?;
+                let mut it = item(
+                    &format!("D-{i}"),
+                    Kind::Do,
+                    State::Open,
+                    i as i64,
+                    "2026-12-01T10:00:00Z",
+                );
+                it.title = format!("Filler item {i} to make the queue long");
+                it.links = (0..10)
+                    .map(|k| mc::model::Link {
+                        label: format!("Link {k}"),
+                        url: format!(
+                            "https://github.com/acme/app/pull/{i}?page={}",
+                            "x".repeat(1900)
+                        ),
+                    })
+                    .collect();
+                it.insert(tx)?;
             }
+            mc::store::set_setting(tx, mc::schema::keys::ITEM_SEQ, &json!(from + n - 1))?;
             Ok(())
         })
         .unwrap();
 }
+
+/// The `/state` snapshot is at least this large (bytes): what 300 items made with `mc item
+/// add` gave (measured once), which filled the buffers. Nine items of [`seed_items`] give a
+/// little more.
+const BIG_SNAPSHOT: usize = 161_937;
 
 /// A reader that stops reading lets the stream's queue fill. The stream is then cut, rather
 /// than waiting for room, so its session checks never stop. (Were it waiting, this stream would
@@ -1048,7 +1095,7 @@ fn seed_items(dir: &std::path::Path, n: usize, from: usize) {
 async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (tmp, dir) = fresh();
-    seed_items(&dir, 300, 0);
+    seed_items(&dir, 9, 1);
     let hub = start_with(
         tmp,
         dir,
@@ -1059,6 +1106,8 @@ async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
     )
     .await;
     let (token, _) = hub.pair().await;
+    let size = hub.get("/state", Some(&token)).await.body.len();
+    assert!(size >= BIG_SNAPSHOT, "a snapshot of {size} bytes");
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(2048).unwrap();
     let mut sock = socket
@@ -1069,9 +1118,10 @@ async fn a_stream_whose_reader_stops_is_cut_instead_of_waiting() {
         .await
         .unwrap();
     // Many large snapshots, none read.
+    // Each seen by a poll of its own.
     for i in 0..60 {
-        seed_items(&hub.dir, 1, 1000 + i);
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        seed_items(&hub.dir, 1, 10 + i);
+        hub.after_passes(Loop::Poll, 2).await;
     }
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(15), sock.read_to_end(&mut raw))

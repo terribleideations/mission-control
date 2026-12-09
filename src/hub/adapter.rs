@@ -37,7 +37,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::stream::{BodyCtl, CancellableBody};
-use super::{Hub, error_response, json_response};
+use super::{Hub, Passes, error_response, json_response};
 use crate::auth;
 use crate::channel::{self, AgentState};
 use crate::error::{Error, Result};
@@ -254,36 +254,45 @@ fn delivered_in(frame: &[u8]) -> Option<(String, i64)> {
 pub(crate) async fn delivery_loop(hub: Arc<Hub>) {
     let t = hub.timing;
     let quarter: time::Duration = t.quiet.min(t.resend) / 4;
-    let tick = quarter
-        .clamp(time::Duration::milliseconds(50), time::Duration::seconds(1))
-        .unsigned_abs();
+    let tick = hub.delivery_tick.unwrap_or_else(|| {
+        quarter
+            .clamp(time::Duration::milliseconds(50), time::Duration::seconds(1))
+            .unsigned_abs()
+    });
     loop {
         tokio::select! {
             _ = hub.wake.notified() => {}
             _ = tokio::time::sleep(tick) => {}
         }
-        let _order = hub.delivery.lock().await;
-        let Some((generation, tx)) = hub.agent_conn() else {
-            continue;
-        };
-        // Only an explicit idle allows re-sends; waiting (a dialog, a question) does not.
-        let idle = hub
-            .agent
-            .lock()
-            .map(|a| *a == AgentState::Idle)
-            .unwrap_or(false);
-        let due = hub
-            .db(move |s, now| s.read(|c| channel::due(c, now, t, idle)))
-            .await;
-        match due {
-            Ok(events) if !events.is_empty() => {
-                // What could not be sent stays due, and goes on the next round.
-                let name = hub.session.clone();
-                send_all(&hub, &name, generation, &tx, events).await;
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("{}", json!({ "error": format!("delivery: {e}") })),
+        delivery_round(&hub, t).await;
+        Passes::done(&hub.passes.delivery);
+    }
+}
+
+/// One round of [`delivery_loop`]: sends what is due to the agent's adapter, if one is
+/// connected.
+async fn delivery_round(hub: &Arc<Hub>, t: channel::Timing) {
+    let _order = hub.delivery.lock().await;
+    let Some((generation, tx)) = hub.agent_conn() else {
+        return;
+    };
+    // Only an explicit idle allows re-sends; waiting (a dialog, a question) does not.
+    let idle = hub
+        .agent
+        .lock()
+        .map(|a| *a == AgentState::Idle)
+        .unwrap_or(false);
+    let due = hub
+        .db(move |s, now| s.read(|c| channel::due(c, now, t, idle)))
+        .await;
+    match due {
+        Ok(events) if !events.is_empty() => {
+            // What could not be sent stays due, and goes on the next round.
+            let name = hub.session.clone();
+            send_all(hub, &name, generation, &tx, events).await;
         }
+        Ok(_) => {}
+        Err(e) => eprintln!("{}", json!({ "error": format!("delivery: {e}") })),
     }
 }
 
@@ -318,6 +327,7 @@ pub(crate) async fn connect(
     if !channel::is_session_name(&name) {
         return refuse(StatusCode::BAD_REQUEST, "session must be a session name");
     }
+    Passes::done(&hub.passes.adapter_opens);
 
     let conn_id = auth::random_hex(auth::NONCE_BYTES);
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -401,6 +411,12 @@ pub(crate) async fn connect(
 /// failed write never leaves a connection that looks ready while the ping or a stuck event
 /// waits.
 async fn setup(hub: Arc<Hub>, name: String, generation: u64, tx: mpsc::Sender<Bytes>) {
+    setup_steps(&hub, name, generation, tx).await;
+    Passes::done(&hub.passes.setups);
+}
+
+/// The steps of [`setup`].
+async fn setup_steps(hub: &Arc<Hub>, name: String, generation: u64, tx: mpsc::Sender<Bytes>) {
     let fail = |what: String| eprintln!("{}", json!({ "error": format!("adapter setup: {what}") }));
     let ping = {
         let _order = hub.delivery.lock().await;
@@ -422,7 +438,7 @@ async fn setup(hub: Arc<Hub>, name: String, generation: u64, tx: mpsc::Sender<By
                 return;
             }
         };
-        if !send_all(&hub, &name, generation, &tx, vec![ping.clone()]).await {
+        if !send_all(hub, &name, generation, &tx, vec![ping.clone()]).await {
             fail("the ping was not sent".into());
             hub.cut_locked(&name, generation).await;
             return;
@@ -469,7 +485,7 @@ async fn setup(hub: Arc<Hub>, name: String, generation: u64, tx: mpsc::Sender<By
         return;
     }
     let sent = match hub.db(|s, _| s.read(channel::replay)).await {
-        Ok(list) => send_all(&hub, &name, generation, &tx, list).await,
+        Ok(list) => send_all(hub, &name, generation, &tx, list).await,
         Err(e) => {
             fail(format!("replay: {e}"));
             false
@@ -516,6 +532,7 @@ async fn watch(hub: Arc<Hub>, name: String, generation: u64, weak: mpsc::WeakSen
         if tx.try_send(Bytes::from_static(b": heartbeat\n\n")).is_err() {
             break;
         }
+        Passes::done(&hub.passes.adapter_watch);
     }
     hub.cut(&name, generation).await;
 }
@@ -622,6 +639,7 @@ pub(crate) async fn status_loop(hub: Arc<Hub>, cmd: String, every: Duration) {
         if state == AgentState::Idle && !was_idle {
             hub.wake_delivery();
         }
+        Passes::done(&hub.passes.status);
         tokio::time::sleep(every).await;
     }
 }

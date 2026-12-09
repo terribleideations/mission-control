@@ -95,11 +95,8 @@ pub struct Snapshot {
     pub tz: Option<String>,
 }
 
-/// The snapshot in the user's zone (the CLI is single-threaded, so it can be read).
-pub fn snapshot(conn: &Connection) -> Result<Snapshot> {
-    snapshot_at(conn, Timestamp::now(), Zone::detect())
-}
-
+/// The snapshot at `now`, its dates in `zone` (the user's, which only a single-threaded
+/// process can read: `mc` reads it at start).
 pub fn snapshot_at(conn: &Connection, now: Timestamp, zone: Zone) -> Result<Snapshot> {
     let waiting_items = crate::ops::items_in_state(conn, State::Waiting, now)?;
     let items = store::queue(conn)?;

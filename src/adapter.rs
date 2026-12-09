@@ -59,11 +59,11 @@ struct Timing {
 }
 
 impl Timing {
-    fn from_env() -> Self {
+    /// From the environment `env` gives (`MC_ADAPTER_*_MS`), else the defaults.
+    fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Self {
         let ms = |k: &str, d: u64| {
             Duration::from_millis(
-                std::env::var(k)
-                    .ok()
+                env(k)
                     .and_then(|v| v.parse().ok())
                     .filter(|&v| v > 0)
                     .unwrap_or(d),
@@ -81,28 +81,30 @@ impl Timing {
 
 type Out = Arc<Mutex<tokio::io::Stdout>>;
 
-/// Runs until stdin closes.
-pub fn run(dir: PathBuf, session: String) -> Result<()> {
+/// Runs until stdin closes, on the process's own stdin and stdout (the MCP stream). `env`:
+/// the environment, for the test timings (`MC_ADAPTER_*_MS`).
+pub fn run(dir: PathBuf, session: String, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     if !crate::channel::is_session_name(&session) {
         return Err(Error::rejected("session must be a session name", "session"));
     }
+    let timing = Timing::from_env(env);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let r = rt.block_on(serve(dir, session));
+    let r = rt.block_on(serve(dir, session, timing));
     rt.shutdown_timeout(Duration::from_millis(200));
     r
 }
 
-async fn serve(dir: PathBuf, session: String) -> Result<()> {
+async fn serve(dir: PathBuf, session: String, timing: Timing) -> Result<()> {
     let out: Out = Arc::new(Mutex::new(tokio::io::stdout()));
     let initialized = Arc::new(Notify::new());
     let hub = {
         let (out, initialized) = (out.clone(), initialized.clone());
         tokio::spawn(async move {
             initialized.notified().await;
-            hub_loop(dir, session, out, Timing::from_env()).await;
+            hub_loop(dir, session, out, timing).await;
         })
     };
     let mut lines = BufReader::new(tokio::io::stdin()).lines();

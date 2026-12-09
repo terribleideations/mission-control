@@ -97,6 +97,7 @@ pub(super) async fn poll_loop(hub: Arc<Hub>, store: Store, start_version: i64, c
                 hub.check_integrity().await;
             }
         }
+        super::Passes::done(&hub.passes.poll);
     }
 }
 

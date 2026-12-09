@@ -180,7 +180,7 @@ pub fn is_doc_name(name: &str) -> bool {
 /// Checks a link target against the allowlist. The reason names the rule, never the URL.
 ///
 /// - `https://` (lowercase scheme) with a host equal to, or a subdomain of, one of the
-///   settings' `link_hosts` ([`crate::config::link_hosts`]).
+///   settings' `link_hosts`, given as `hosts`.
 ///   The host runs to the end or to the first `/`, `?` or `#`; it is compared lowercased and
 ///   may only hold `[a-z0-9.-]`, with no empty labels. So userinfo (`@`), ports (`:`),
 ///   percent-escapes and any non-ASCII (IDN) host are rejected.
@@ -188,7 +188,7 @@ pub fn is_doc_name(name: &str) -> bool {
 /// - `/docs/<name>` with a name [`is_doc_name`] accepts.
 ///
 /// Anywhere in the URL: no whitespace, no control characters, no backslash, ASCII only.
-pub fn check_url(url: &str) -> std::result::Result<(), String> {
+pub fn check_url(url: &str, hosts: &[String]) -> std::result::Result<(), String> {
     if url.chars().count() > URL_MAX {
         return Err(format!("is longer than {URL_MAX} characters"));
     }
@@ -222,7 +222,6 @@ pub fn check_url(url: &str) -> std::result::Result<(), String> {
         if host.split('.').any(str::is_empty) {
             return Err("host has an empty label".into());
         }
-        let hosts = crate::config::link_hosts();
         let allowed = hosts
             .iter()
             .any(|d| host == *d || host.ends_with(&format!(".{d}")));
@@ -260,8 +259,9 @@ pub fn check_url(url: &str) -> std::result::Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 // The whole item
 
-/// Validates an item's content: required fields per kind, limits, options and links.
-pub fn check_item(it: &Item) -> Result<()> {
+/// Validates an item's content: required fields per kind, limits, options and links (on the
+/// settings' link hosts, `hosts`).
+pub fn check_item(it: &Item, hosts: &[String]) -> Result<()> {
     one_line("title", &it.title, TITLE_MAX, true)?;
     // Empty on a waiting item added without one (slice 7), and on such an item once the user
     // brought it back. A why that is given is never blank (read_content).
@@ -300,7 +300,7 @@ pub fn check_item(it: &Item) -> Result<()> {
     for (i, l) in it.links.iter().enumerate() {
         one_line(&format!("links[{i}].label"), &l.label, LINK_LABEL_MAX, true)?;
         let field = format!("links[{i}].url");
-        check_url(&l.url).map_err(|why| reject(format!("{field} {why}"), &field))?;
+        check_url(&l.url, hosts).map_err(|why| reject(format!("{field} {why}"), &field))?;
     }
 
     if let Some(t) = &it.terminal {
@@ -382,8 +382,8 @@ pub fn check_item(it: &Item) -> Result<()> {
 
 /// [`check_item`], then normal form: an empty options list (no quick answers) is stored as
 /// none.
-pub fn finish_item(it: &mut Item) -> Result<()> {
-    check_item(it)?;
+pub fn finish_item(it: &mut Item, hosts: &[String]) -> Result<()> {
+    check_item(it, hosts)?;
     if it.options.as_ref().is_some_and(Vec::is_empty) {
         it.options = None;
     }

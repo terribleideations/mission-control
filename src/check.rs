@@ -27,7 +27,9 @@ use crate::validate;
 /// [`Store::open`]), so `mc check` is also the upgrade step after a binary with a new schema
 /// is installed. A store with no schema, a newer one, or one that will not open is only
 /// inspected.
-pub fn check_dir(dir: &Path) -> crate::Result<Vec<String>> {
+///
+/// Item links are checked against `hosts`, the settings' link hosts.
+pub fn check_dir(dir: &Path, hosts: &[String]) -> crate::Result<Vec<String>> {
     if let Ok(v) = Store::open_inspect(dir).and_then(|s| s.schema_version())
         && (1..crate::schema::current_version()).contains(&v)
         && let Err(e) = Store::open(dir)
@@ -39,16 +41,16 @@ pub fn check_dir(dir: &Path) -> crate::Result<Vec<String>> {
         Err(e @ crate::Error::NoStore(_)) => return Err(e),
         Err(e) => return Ok(vec![format!("cannot open store: {e}")]),
     };
-    match store.read(|c| Ok(check(c))) {
+    match store.read(|c| Ok(check(c, hosts))) {
         Ok(p) => Ok(p),
         Err(e) => Ok(vec![format!("cannot read store: {e}")]),
     }
 }
 
 /// Every problem found; empty means the store is sound.
-pub fn check(conn: &Connection) -> Vec<String> {
+pub fn check(conn: &Connection, hosts: &[String]) -> Vec<String> {
     let mut p = Vec::new();
-    if let Err(e) = check_inner(conn, &mut p) {
+    if let Err(e) = check_inner(conn, hosts, &mut p) {
         p.push(format!("check could not finish: {e}"));
     }
     p
@@ -126,7 +128,7 @@ fn check_times(p: &mut Vec<String>, who: &str, rec: &Rec, cols: &[(&str, bool)])
     }
 }
 
-fn check_inner(conn: &Connection, p: &mut Vec<String>) -> crate::Result<()> {
+fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crate::Result<()> {
     // File level.
     let mut stmt = conn.prepare("PRAGMA integrity_check")?;
     let lines: Vec<String> = stmt
@@ -352,7 +354,7 @@ fn check_inner(conn: &Connection, p: &mut Vec<String>) -> crate::Result<()> {
     let mut stmt = conn.prepare(&format!("SELECT {ITEM_SELECT} FROM items ORDER BY id"))?;
     let loaded: Vec<rusqlite::Result<Item>> = stmt.query_map([], Item::from_row)?.collect();
     for it in loaded.into_iter().flatten() {
-        if let Err(e) = validate::check_item(&it) {
+        if let Err(e) = validate::check_item(&it, hosts) {
             p.push(format!("item {}: {e}", it.id));
         }
     }
