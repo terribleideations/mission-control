@@ -282,14 +282,15 @@ fn the_example_settings_files_are_read() {
     for f in mc::config::FIELDS {
         assert_eq!(out["settings"][f]["source"], "default", "{f}: {out}");
     }
-    // Every commented-out field, uncommented, is the default too (bar the pictures, which the
-    // copy has not got): the file shows the real defaults.
+    // Every commented-out field, uncommented, is the default too (bar the pictures and the
+    // sound, which the copy has not got): the file shows the real defaults.
     let text = std::fs::read_to_string(&reference).unwrap();
     let mut fields = String::new();
     for line in text.lines() {
         if let Some(l) = line.strip_prefix("# ")
             && l.split_once(" = ").is_some_and(|(k, _)| {
-                mc::config::FIELDS.contains(&k) && !["face", "icon", "icon_maskable"].contains(&k)
+                mc::config::FIELDS.contains(&k)
+                    && !["face", "icon", "icon_maskable", "message_sound"].contains(&k)
             })
         {
             fields.push_str(l);
@@ -311,6 +312,7 @@ fn the_example_settings_files_are_read() {
             "face",
             "icon",
             "icon_maskable",
+            "message_sound",
             "phone_host",
             "tailscale_login",
         ]
