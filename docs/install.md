@@ -84,6 +84,14 @@ at most one every 5 s): the Mac's alert sound, or the file `message_sound` names
 file (WAV, AIFF, AIFC or CAF, at most 1 MiB; `mc config` checks it). "Sound for messages" in the
 menu-bar menu turns it off and on; the app keeps that choice itself.
 
+The repository has one to use, `examples/sounds/chirp.wav`:
+
+```sh
+cp examples/sounds/chirp.wav ~/.config/mission-control/
+```
+
+then set `message_sound = "~/.config/mission-control/chirp.wav"`.
+
 ## 6. The agent
 
 The agent is a Claude Code session in tmux, with Telegram and the Mission Control channel. Its
