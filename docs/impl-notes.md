@@ -1052,3 +1052,15 @@ Planned and signed off by the design session and the user.
 ### Known, not fixed
 
 - The `message_sound` mistake text names the line twice (`config.toml:2: message_sound <path> (line 2): …`), as the plan's wording has it.
+
+## Three intermittent browser cases (M, W, PT)
+
+Each was a fault in the page, found from CI logs; each fix has a case that failed in CI without it. No waits were added.
+
+- **M, a move refused with an older state.** A frame that came while a move was on its way (the move laid over it) has a newer `seq` than the refusal's state, so `takeState` dropped the refusal's state and the move stayed shown. Now `moveTo` asks the hub again (`reloadState()`) when the answer's state is older than the one shown; the seq rule is unchanged. The refusal case waits for the reverted order, not the flash (a refusal with no state reverts only after `GET /state`). Case: "M a refusal older than a frame shown meanwhile" (the check's `fakeEvents.gate` holds the answer).
+- **W, a message seen in the open card, still unread.** The card's thread fetch can show a message before a state frame carries it; if the item then closed and the card moved on before that frame, `seen:<id>` stayed at the older `lastAt` (CB did this, leaving W's title one high). `markSeen` for the open card now also takes the newest message in its loaded thread (that card only). Case: "W a message the open card showed before any frame" (the check's fetch wrapper can hold and drop the stream: `__holdStream`, `__dropStream`).
+- **PT, scrolled details moved by a redraw.** `renderCard` clears and refills the details, then moves the title into them; the browser lost their scroll across that (to the end, on the phone). A state frame during the keyboard's rise moved details the user had scrolled. `renderCard` now keeps the details' `scrollTop` across a redraw of the same item. Case: "PT phone: a redraw (a new state) leaves the scrolled details where they were".
+
+### Known, not chased
+
+- UN "two ⌘Z, then two ⇧⌘Z: redone in reverse order" and "a new action ends the redos" fail now and then in CI (the flash names the other item's redo). Not looked into.
