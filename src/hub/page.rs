@@ -22,6 +22,9 @@ pub const APP_JS: &str = include_str!("../../page/app.js");
 pub const APP_CSS: &str = include_str!("../../page/app.css");
 /// highlight.js, the official "common" build, vendored unmodified (docs/impl-notes.md, Crates).
 pub const HL_JS: &str = include_str!("../../page/vendor/highlight-11.12.0/highlight.min.js");
+/// Inter 4.1, the release's upright variable font (`web/InterVariable.woff2`), vendored
+/// unmodified with its licence (docs/impl-notes.md, Crates).
+pub const INTER_WOFF2: &[u8] = include_bytes!("../../page/vendor/inter-4.1/InterVariable.woff2");
 /// What the phone host shows instead of the page when the request is not from the user's own
 /// tailnet login: plain words, no script, no style (the shell's assets are refused too).
 pub const FORBIDDEN_HTML: &str = include_str!("../../page/forbidden.html");
@@ -37,6 +40,8 @@ pub const PATHS: &[&str] = &[
     "/app.css",
     // highlight.js, for code blocks in messages and docs.
     "/hl.js",
+    // Inter, the page's font.
+    "/fonts/InterVariable.woff2",
     "/theme.css",
     "/manifest.webmanifest",
     // The avatar: the face, or the mark in the accent. Also the favicon.
@@ -283,11 +288,15 @@ pub(super) async fn hl_js() -> Response {
     asset("text/javascript; charset=utf-8", HL_JS)
 }
 
+pub(super) async fn inter_woff2() -> Response {
+    ([(header::CONTENT_TYPE, "font/woff2")], INTER_WOFF2).into_response()
+}
+
 pub(super) async fn app_css() -> Response {
     page_file("text/css; charset=utf-8", "app.css", APP_CSS)
 }
 
-/// One of the shell's made files ([`PATHS`] past the page's own three), by path.
+/// One of the shell's made files ([`PATHS`] past the embedded four), by path.
 pub(super) fn shell_file(hub: &Hub, path: &str) -> Response {
     match hub.shell.asset(path) {
         Some(a) => ([(header::CONTENT_TYPE, a.content_type)], a.body.to_vec()).into_response(),
@@ -313,6 +322,22 @@ mod tests {
             "8ab71eb09c51f501e5e25157d9cff100e46cc29bcbfc744d0b746d451fca7f53"
         );
         assert!(HL_JS.starts_with("/*!\n  Highlight.js v11.12.0 "));
+    }
+
+    /// The vendored Inter is the release file as published, byte for byte
+    /// (docs/impl-notes.md, Crates: the version and its SHA-256).
+    #[test]
+    fn the_vendored_font_is_the_published_file() {
+        use sha2::{Digest, Sha256};
+        let hex: String = Sha256::digest(INTER_WOFF2)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "693b77d4f32ee9b8bfc995589b5fad5e99adf2832738661f5402f9978429a8e3"
+        );
+        assert!(INTER_WOFF2.starts_with(b"wOF2"));
     }
 
     #[test]

@@ -1674,6 +1674,25 @@ try {
     await waitFor('the agent\'s copy', async () => js(`${lastOf('agent')}.textContent.startsWith('Mine:')`), 6000);
     const both = await js(`({ user: ${lastOf('user')}.innerHTML, agent: ${lastOf('agent')}.innerHTML })`);
     ok('CB code blocks and inline code render the same in the user\'s messages as in the agent\'s', both.user === both.agent && both.user.includes('hljs-keyword') && both.user.includes('inline-code'), both);
+    // Message text reads at 1.5 line height; a code block inside keeps its own (normal).
+    const lh = await js(`(() => { const t = ${lastOf('user')}; const b = t.querySelector('pre.code-block'); const c = getComputedStyle(t); return { text: parseFloat(c.lineHeight) / parseFloat(c.fontSize), block: getComputedStyle(b).lineHeight }; })()`);
+    ok('CB message text has line height 1.5, and a code block in it keeps normal', Math.abs(lh.text - 1.5) < 0.01 && lh.block === 'normal', lh);
+    // Inter is the page's font, bundled and served by the hub (/fonts/InterVariable.woff2), and
+    // it loads (a CSP or path that refused it leaves the face in "error"). Code keeps monospace:
+    // inline code, a code block and a path link.
+    const font = await js(`(async () => {
+      const t = ${lastOf('user')};
+      const first = (el) => el ? getComputedStyle(el).fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '') : null;
+      const mono = (el) => !!el && /mono|menlo|courier/i.test(getComputedStyle(el).fontFamily) && !/inter/i.test(getComputedStyle(el).fontFamily);
+      const p = document.createElement('a'); p.className = 'path-link'; p.textContent = '/tmp/x'; t.appendChild(p);
+      let loaded = false;
+      try { loaded = (await document.fonts.load('16px Inter')).length > 0; } catch (e) { loaded = String(e); }
+      const faces = [...document.fonts].filter((f) => f.family.replace(/["']/g, '') === 'Inter').map((f) => f.status);
+      const out = { body: first(document.body), text: first(t), button: first(document.querySelector('button')), loaded, check: document.fonts.check('16px Inter'), faces, inline: mono(t.querySelector('code.inline-code')), block: mono(t.querySelector('pre.code-block code')), path: mono(p) };
+      p.remove();
+      return out;
+    })()`);
+    ok('CB the page\'s text is Inter, loaded from the hub, and code (inline, block, path link) stays monospace', font.body === 'Inter' && font.text === 'Inter' && font.button === 'Inter' && font.loaded === true && font.check === true && font.faces.length === 1 && font.faces[0] === 'loaded' && font.inline && font.block && font.path, font);
 
     // Token colours: 4.5:1 on what is behind them, and none the urgency red, the amber or the
     // question blue. In a bubble here, in a doc below.

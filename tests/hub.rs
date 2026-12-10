@@ -68,6 +68,29 @@ async fn every_data_route_needs_a_valid_token() {
     }
 }
 
+/// The page's font is a tokenless GET of the vendored file, as `font/woff2`, and the CSP lets
+/// the page load fonts from the hub and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_font_is_served_as_woff2_and_the_csp_allows_only_its_own_fonts() {
+    let hub = start().await;
+    let path = "/fonts/InterVariable.woff2";
+    assert!(mc::hub::is_public(&axum::http::Method::GET, path));
+    let r = hub.get(path, None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("font/woff2"));
+    assert_eq!(r.bytes, mc::hub::page::INTER_WOFF2);
+    assert_eq!(r.header("content-security-policy"), Some(CSP));
+    // The hub's header, not only the test's copy of it (the window's is in tests/window.rs).
+    let font: Vec<&str> = r
+        .header("content-security-policy")
+        .unwrap()
+        .split(';')
+        .map(str::trim)
+        .filter(|d| d.starts_with("font-src"))
+        .collect();
+    assert_eq!(font, ["font-src 'self'"]);
+}
+
 /// The shell's made files are tokenless GETs with their own content type and the security
 /// headers: with no settings, the mark in the default accent and its stylesheet. Their
 /// neighbours are not public.

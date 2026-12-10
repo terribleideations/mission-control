@@ -128,11 +128,13 @@ The numbers are Codex review 3 findings.
   - Redo: after a partial undo, of a Decide (the same words); two ⌘Z redone in reverse order; a new action ends the redos; a refused redo says "Not redone: …" and is dropped.
   - Not checked: Done or Not mine on a Later item, "reopened (was later)". A Later card offers only Put back, so the page never sends one.
   - On the phone layout ⌘Z undoes nothing. After a reload ⌘Z and ⇧⌘Z do nothing (a regression guard: the stack lives in memory, so it passes without the change too).
-- **CB, code blocks** (18 checks; one item's thread, General, a shared doc):
+- **CB, code blocks** (20 checks; one item's thread, General, a shared doc):
   - An agent message with fenced blocks: rust is highlighted (keyword, string, number, comment, title); no language and an unknown one (`nosuchlang`) are plain monospace; `TS` is highlighted through hljs's alias lookup; every block keeps `white-space: pre`, scrolls sideways and has its own background, not the bubble's; the fence lines are not shown.
   - Inside code a URL is not a link; outside it still is. A pair of backticks is inline code, not highlighted; a lone backtick stays as typed. An unclosed fence runs to the end of the message.
   - A script tag and an `onerror` attribute, inside and outside a block, are shown as text and nothing runs. A regression guard: message text was always text, so it passes on the page before code blocks too.
   - The user's own message (typed and sent) and the same text from the agent render the same HTML.
+  - That message's text has line height 1.5; a code block in it keeps `normal`.
+  - The page's text (body, a message, a button) is Inter, the hub's bundled face loads (`document.fonts`: status `loaded`, `check('16px Inter')`), and inline code, a code block and a `.path-link` stay monospace.
   - The General row's preview: the words of a message with a block ("See this:"); a message that is all code shows its first non-empty line.
   - At 380 px a 300-character code line scrolls inside its block and the page does not scroll sideways.
   - A shared doc: the rust block keeps `language-rust` and is highlighted, a `bad.name` block has no class; inline code in a doc and in a message have the same font, size, colour, radius and padding.

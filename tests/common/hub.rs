@@ -19,8 +19,8 @@ use tokio::net::{TcpStream, UnixStream};
 use super::fresh;
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
-frame-ancestors 'none'";
+img-src 'self' data:; font-src 'self'; manifest-src 'self'; base-uri 'none'; \
+form-action 'none'; frame-ancestors 'none'";
 
 // ---------------------------------------------------------------------------------------------
 // A hub under test
