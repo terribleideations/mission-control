@@ -1364,7 +1364,7 @@
       const b = byId('voice-btn');
       b.setAttribute('aria-pressed', voice.on ? 'true' : 'false');
       for (const p of document.querySelectorAll('.msg-play')) {
-        const reading = !!voice.now && p.dataset.msg === voice.now.id;
+        const reading = !!voice.now && p.dataset.play === voice.now.id;
         p.textContent = reading ? 'Stop' : 'Play';
         p.setAttribute('aria-label', (reading ? 'Stop reading' : 'Read aloud') + ' this message');
         p.classList.toggle('is-reading', reading);
@@ -2119,7 +2119,8 @@
           ? el('button', {
               cls: 'msg-play',
               text: voice.now && voice.now.id === m.id ? 'Stop' : 'Play',
-              attrs: { type: 'button', 'data-msg': m.id, 'aria-label': 'Read aloud this message' },
+              // data-play, not data-msg: [data-msg] marks the message nodes themselves.
+              attrs: { type: 'button', 'data-play': m.id, 'aria-label': 'Read aloud this message' },
               on: { click: () => voice.press(key, m.id) },
             })
           : null,
