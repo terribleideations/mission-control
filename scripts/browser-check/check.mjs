@@ -1674,6 +1674,9 @@ try {
     await waitFor('the agent\'s copy', async () => js(`${lastOf('agent')}.textContent.startsWith('Mine:')`), 6000);
     const both = await js(`({ user: ${lastOf('user')}.innerHTML, agent: ${lastOf('agent')}.innerHTML })`);
     ok('CB code blocks and inline code render the same in the user\'s messages as in the agent\'s', both.user === both.agent && both.user.includes('hljs-keyword') && both.user.includes('inline-code'), both);
+    // Message text reads at 1.5 line height; a code block inside keeps its own (normal).
+    const lh = await js(`(() => { const t = ${lastOf('user')}; const b = t.querySelector('pre.code-block'); const c = getComputedStyle(t); return { text: parseFloat(c.lineHeight) / parseFloat(c.fontSize), block: getComputedStyle(b).lineHeight }; })()`);
+    ok('CB message text has line height 1.5, and a code block in it keeps normal', Math.abs(lh.text - 1.5) < 0.01 && lh.block === 'normal', lh);
 
     // Token colours: 4.5:1 on what is behind them, and none the urgency red, the amber or the
     // question blue. In a bubble here, in a doc below.
