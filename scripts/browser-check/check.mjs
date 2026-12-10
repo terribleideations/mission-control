@@ -5189,6 +5189,164 @@ try {
     await sleep(300);
   }
 
+  // --- VO: Voice (slice 15). The page reads through its engine; here, a plain tab, it uses
+  // window.__mcSpeechProbe (the stand-in): what was said is recorded, and the check ends each
+  // speech itself. The window is behind (document.hasFocus false) for the whole block. ---------
+  {
+    await js(`(() => {
+      window.__said = []; window.__spStops = 0; window.__spEnd = null;
+      window.__mcSpeechProbe = {
+        speak(t) { window.__said.push(t); return new Promise((r) => { window.__spEnd = r; }); },
+        stop() { window.__spStops++; const e = window.__spEnd; window.__spEnd = null; if (e) e(false); },
+      };
+      document.hasFocus = () => false;
+      return true;
+    })()`);
+    const said = () => js('window.__said.slice()');
+    const stops = () => js('window.__spStops');
+    const endSpeech = () => js(`(() => { const e = window.__spEnd; window.__spEnd = null; if (e) e(true); return !!e; })()`);
+    const playOf = (sel, words) => `[...document.querySelectorAll(${JSON.stringify(sel + ' .msg')})].find((m) => m.querySelector('.msg-text') && m.querySelector('.msg-text').textContent.includes(${JSON.stringify(words)}))`;
+    const pressPlay = (sel, words) => js(`(() => { const m = ${playOf(sel, words)}; const b = m && m.querySelector('.msg-head .msg-play'); if (!b) return false; b.click(); return true; })()`);
+    const buttons = (sel) => js(`[...document.querySelectorAll(${JSON.stringify(sel + ' .msg-play')})].map((b) => b.textContent)`);
+    const voAdd = (title, level) => run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'voice', urgency: { level }, position: 1 })).item.id;
+    const voA = voAdd('VO the thread read aloud', 'today');
+    const voB = voAdd('VO another thread', 'whenever');
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Old news, from before Voice.' }));
+    await click('#filters [data-filter="all"]');
+    await waitFor('row ' + voA, async () => rowClick(voA));
+    await waitFor('card ' + voA + ' with its message', async () => (await card()) === voA && js(`!!(${playOf('#card', 'Old news')})`), 6000);
+    const first = { pressed: await js(`document.getElementById('voice-btn').getAttribute('aria-pressed')`), plays: await buttons('#card'), inHead: await js(`!!(${playOf('#card', 'Old news')}).querySelector('.msg-head .msg-play')`) };
+    ok('VO Voice is off after a load; a message has Play in its head line', first.pressed === 'false' && first.plays.length >= 1 && first.plays.every((p) => p === 'Play') && first.inHead, first);
+
+    await click('#voice-btn');
+    await sleep(800);
+    const on = { pressed: await js(`document.getElementById('voice-btn').getAttribute('aria-pressed')`), said: await said() };
+    ok('VO Voice on reads nothing that came before it', on.pressed === 'true' && on.said.length === 0, on);
+
+    // The last sound (SN) was over 5 s ago, so a chirp here would sound.
+    await sleep(5300);
+    const snd0 = await js('window.__snd');
+    run(['say'], JSON.stringify({ itemId: voA, text: 'The deploy is done. See https://github.com/acme/pr/1 for it.\n```sh\nmake deploy\n```\nRun `make check` next.' }));
+    await waitFor('the message read aloud', async () => (await said()).length === 1, 8000);
+    await sleep(1200);
+    const r1 = { said: await said(), stopShown: await buttons('#card'), snd: await js('window.__snd') };
+    const t1 = r1.said[0] || '';
+    ok('VO a message from the agent in the open thread is read by itself, with the window behind, and plays no chirp', t1.includes('The deploy is done.') && r1.snd === snd0, r1);
+    ok('VO what is read leaves out links and code blocks; inline code is read as words', !t1.includes('https') && !t1.includes('github') && !t1.includes('make deploy') && t1.includes('Run make check next.'), t1);
+    ok('VO the message being read shows Stop, the others Play', r1.stopShown.filter((b) => b === 'Stop').length === 1, r1.stopShown);
+
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Second message.' }));
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Third message.' }));
+    await waitFor('both in the thread', async () => js(`!!(${playOf('#card', 'Third message.')})`), 8000);
+    await sleep(800);
+    const oneAtATime = (await said()).length;
+    await endSpeech();
+    await waitFor('the second read', async () => (await said()).length === 2, 4000);
+    await endSpeech();
+    await waitFor('the third read', async () => (await said()).length === 3, 4000);
+    const s3 = await said();
+    ok('VO one at a time, then the next in the order they came', oneAtATime === 1 && s3[1] === 'Second message.' && s3[2] === 'Third message.', { oneAtATime, s3 });
+    await endSpeech();
+    await sleep(400);
+    ok('VO when the speech ends, Stop is Play again', (await buttons('#card')).every((b) => b === 'Play'), await buttons('#card'));
+
+    run(['say'], JSON.stringify({ itemId: voB, text: 'VO elsewhere' }));
+    await waitFor('the chirp for another thread', async () => (await js('window.__snd')) === snd0 + 1, 6000);
+    await sleep(500);
+    ok('VO a message in another thread is not read and still chirps', (await said()).length === 3 && (await js('window.__snd')) === snd0 + 1, { said: await said(), snd: await js('window.__snd') });
+
+    // Stop on the message: at once, and the one waiting behind it is not read.
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Fourth, to stop.' }));
+    await waitFor('the fourth read', async () => (await said()).length === 4, 8000);
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Fifth, dropped by the stop.' }));
+    await waitFor('the fifth in the thread', async () => js(`!!(${playOf('#card', 'Fifth, dropped')})`), 8000);
+    await sleep(500);
+    let st = await stops();
+    await pressPlay('#card', 'Fourth, to stop.');
+    await sleep(800);
+    const r4 = { stops: (await stops()) - st, said: (await said()).length, buttons: await buttons('#card') };
+    ok('VO Stop on the message stops it at once; the one waiting is not read', r4.stops === 1 && r4.said === 4 && r4.buttons.every((b) => b === 'Play'), r4);
+
+    // Play on any message, an old one too; Play on another stops the one being read.
+    await pressPlay('#card', 'Old news');
+    await waitFor('the old one read', async () => (await said()).length === 5, 4000);
+    st = await stops();
+    await pressPlay('#card', 'Fifth, dropped');
+    await waitFor('the fifth read', async () => (await said()).length === 6, 4000);
+    const s6 = await said();
+    ok('VO Play reads any message, an old one too; Play on another stops the one being read', s6[4] === 'Old news, from before Voice.' && s6[5] === 'Fifth, dropped by the stop.' && (await stops()) - st === 1, { s6, stops: (await stops()) - st });
+
+    // Typing in the reply box stops it; a message that arrives meanwhile waits for Play.
+    st = await stops();
+    await typeInto('#card .card-composer textarea', 'VO typed with Voice on');
+    await sleep(300);
+    ok('VO typing in the reply box stops the voice', (await stops()) - st === 1 && (await buttons('#card')).every((b) => b === 'Play'), await stops());
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Sixth, held while typing.' }));
+    await waitFor('the sixth in the thread', async () => js(`!!(${playOf('#card', 'Sixth, held')})`), 8000);
+    await sleep(1200);
+    ok('VO a message that arrives while the box holds text is not read', (await said()).length === 6, await said());
+    await pressPlay('#card', 'Sixth, held');
+    await waitFor('the sixth on Play', async () => (await said()).length === 7, 4000);
+    ok('VO it is read on Play', (await said())[6] === 'Sixth, held while typing.', await said());
+
+    // Sending stops it, and the message carries voice: true.
+    st = await stops();
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the voice message saved', async () => (run(['export']).events || []).some((e) => e.payload && e.payload.text === 'VO typed with Voice on'), 8000);
+    const sentEv = (run(['export']).events || []).find((e) => e.payload && e.payload.text === 'VO typed with Voice on');
+    ok('VO sending stops the voice, and a message sent with Voice on carries voice: true', (await stops()) - st === 1 && !!sentEv && sentEv.payload.voice === true, { stops: (await stops()) - st, payload: sentEv && sentEv.payload });
+    await waitFor('my message in the thread', async () => js(`!!(${playOf('#card', 'VO typed with Voice on')})`), 6000);
+    await sleep(800);
+    ok('VO the user\'s own message is not read by itself', (await said()).length === 7, await said());
+    await pressPlay('#card', 'VO typed with Voice on');
+    await waitFor('my message on Play', async () => (await said()).length === 8, 4000);
+    ok('VO Play reads the user\'s own message too', (await said())[7] === 'VO typed with Voice on', await said());
+
+    // Opening another thread stops it; General is read as an item's thread is.
+    st = await stops();
+    await toGeneral();
+    await sleep(500);
+    ok('VO opening another thread stops the voice', (await stops()) - st >= 1 && !(await js('!!window.__spEnd')), await stops());
+    run(['say'], JSON.stringify({ text: 'VO read in General.' }));
+    await waitFor('General read aloud', async () => (await said()).length === 9, 8000);
+    ok('VO a message from the agent in General, open, is read by itself', (await said())[8] === 'VO read in General.', await said());
+
+    // Voice off: stops at once; a new message is not read; Play still works; no flag is sent.
+    st = await stops();
+    await click('#voice-btn');
+    await sleep(300);
+    ok('VO Voice off stops the voice', (await stops()) - st === 1 && (await js(`document.getElementById('voice-btn').getAttribute('aria-pressed')`)) === 'false', await stops());
+    run(['say'], JSON.stringify({ text: 'VO after Voice off.' }));
+    await waitFor('the message after Voice off', async () => js(`!!(${playOf('#general', 'VO after Voice off.')})`), 8000);
+    await sleep(1200);
+    const offSaid = (await said()).length;
+    await pressPlay('#general', 'VO after Voice off.');
+    await waitFor('Play with Voice off', async () => (await said()).length === 10, 4000);
+    ok('VO with Voice off nothing is read by itself, and Play still reads', offSaid === 9 && (await said())[9] === 'VO after Voice off.', { offSaid, said: await said() });
+    await endSpeech();
+    await typeInto('#general-composer textarea', 'VO quiet');
+    await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    await waitFor('the quiet message saved', async () => (run(['export']).events || []).some((e) => e.payload && e.payload.text === 'VO quiet'), 8000);
+    const quietEv = (run(['export']).events || []).find((e) => e.payload && e.payload.text === 'VO quiet');
+    ok('VO a message sent with Voice off carries no voice flag', !!quietEv && !('voice' in quietEv.payload), quietEv && quietEv.payload);
+
+    // The phone: the switch in the bar, a full tap target, nothing overflowing.
+    await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await sleep(500);
+    const ph = await js(`(() => { const b = document.getElementById('voice-btn').getBoundingClientRect(); return { w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right), inner: innerWidth, page: document.documentElement.scrollWidth }; })()`);
+    ok('VO on the phone the Voice switch is in the bar, 44 px tall, and the page does not overflow', ph.w > 0 && ph.h >= 44 && ph.right <= ph.inner && ph.page <= ph.inner, ph);
+    await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
+    await sleep(300);
+
+    await js('delete document.hasFocus; delete window.__mcSpeechProbe; true');
+    for (const id of [voA, voB]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'voice check' }));
+    // General read with the window in front again, so its messages here count as seen.
+    await toGeneral();
+    await sleep(800);
+    await toNext();
+    await sleep(300);
+  }
+
   // --- BN: an action asked for while the last one saves is not taken, and the note says so,
   // once per save: "Still saving the last action. Try again." The save's own note, when it
   // ends well, says so again after its progress; a refusal shows only the refusal. Enter in a

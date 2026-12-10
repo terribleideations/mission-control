@@ -516,10 +516,15 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
         v.as_array()
             .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
     });
+    // Voice (slice 15): a message or decide sent while the device's Voice switch was on says
+    // so with `voice: true`; absent when off, and never false.
+    let voice_ok = obj.get("voice").is_none_or(|v| v == &Value::Bool(true));
     // ⌘Z (focus-undo part B): the event a reopen, putback, start or later undoes.
     let undoes_ok = obj.get("undoes").is_none_or(Value::is_string);
     let ok = match t {
-        EventType::Message => is_str("text") && only(&["text", "images"]) && images_ok,
+        EventType::Message => {
+            is_str("text") && only(&["text", "images", "voice"]) && images_ok && voice_ok
+        }
         EventType::Later => {
             only(&["until", "undoes"])
                 && undoes_ok
@@ -531,9 +536,10 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
         // An option, words (with pictures), or neither (Decide on an empty box: the user's
         // latest messages are the decision), pictures alone included.
         EventType::Decide => {
-            (is_str("optionId") && only(&["optionId"]))
-                || (is_str("text") && only(&["text", "images"]) && images_ok)
-                || (only(&["images"]) && images_ok)
+            voice_ok
+                && ((is_str("optionId") && only(&["optionId", "voice"]))
+                    || (is_str("text") && only(&["text", "images", "voice"]) && images_ok)
+                    || (only(&["images", "voice"]) && images_ok))
         }
         EventType::Add => {
             is_str("title")
@@ -1089,5 +1095,35 @@ mod tests {
         assert!(payload_problem(EventType::Start, &json!({})).is_none());
         assert!(payload_problem(EventType::Ping, &json!({"x": 1})).is_some());
         assert!(payload_problem(EventType::Start, &json!([])).is_some());
+    }
+
+    /// Voice (slice 15): `voice: true` rides on a message or decide in each of its shapes; false,
+    /// a non-boolean, or voice on any other event is refused.
+    #[test]
+    fn voice_rides_on_a_message_or_decide_only_as_true() {
+        let m = EventType::Message;
+        let d = EventType::Decide;
+        assert!(payload_problem(m, &json!({"text": "hi", "voice": true})).is_none());
+        assert!(payload_problem(m, &json!({"text": "", "images": ["a"], "voice": true})).is_none());
+        assert!(payload_problem(d, &json!({"text": "yes", "voice": true})).is_none());
+        assert!(payload_problem(d, &json!({"optionId": "a", "voice": true})).is_none());
+        assert!(payload_problem(d, &json!({"voice": true})).is_none());
+        assert!(payload_problem(d, &json!({"images": ["a"], "voice": true})).is_none());
+        for bad in [json!(false), json!("true"), json!(1), json!(null)] {
+            assert!(
+                payload_problem(m, &json!({"text": "hi", "voice": bad})).is_some(),
+                "{bad}"
+            );
+            assert!(
+                payload_problem(d, &json!({"optionId": "a", "voice": bad})).is_some(),
+                "{bad}"
+            );
+            assert!(
+                payload_problem(d, &json!({"voice": bad})).is_some(),
+                "{bad}"
+            );
+        }
+        assert!(payload_problem(EventType::Start, &json!({"voice": true})).is_some());
+        assert!(payload_problem(EventType::Add, &json!({"title": "x", "voice": true})).is_some());
     }
 }
