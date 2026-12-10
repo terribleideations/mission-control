@@ -1,3 +1,13 @@
+/* Inter 4.1, the release's upright variable font, served by the hub (docs/impl-notes.md, Crates).
+   Weights 100 to 900; no italic file, so italics are synthesized. */
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/InterVariable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 /* Dark, the only theme. The palette was taken from the first copy's avatar picture: deep teal surfaces, the
    ring's green as the accent, red kept for real alerts (and the eye). Every text colour here is
    at least 4.5:1 on the surfaces it sits on, and every bar, control border and focus ring at
@@ -53,7 +63,9 @@
   --tok-title: #7fd6e8;
   --tok-addition: #8fe3b0;
   --tok-deletion: #f5a3a3;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  /* The page's one family: Inter (bundled, below), then the system stack. Code keeps its
+     monospace (the browser's own for code and pre; .path-link sets its own). */
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   color: var(--ink);
   background: var(--bg);
 }

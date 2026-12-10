@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 /// The window's CSP: the TCP one with the IPC origins in `connect-src`.
 const SOCKET_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; manifest-src 'self'; \
-base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; font-src 'self'; \
+manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 async fn hub_with_item() -> TestHub {
     let (tmp, dir) = fresh();

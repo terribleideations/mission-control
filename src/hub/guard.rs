@@ -70,16 +70,16 @@ pub const UPLOAD_BODY_MAX: usize = crate::uploads::MAX_BYTES as usize;
 pub const UPLOAD_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-connect-src 'self'; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; \
-form-action 'none'; frame-ancestors 'none'";
+connect-src 'self'; img-src 'self' data:; font-src 'self'; manifest-src 'self'; \
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The CSP on the Unix socket's page responses: [`CSP`] with the Mac window's IPC added to
 /// `connect-src` (Tauri's `ipc://localhost`; the `mc:` scheme the window loads the page from is
 /// already `'self'`). Only the window reaches the page over the socket; the TCP ports keep
 /// [`CSP`].
 pub const SOCKET_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; manifest-src 'self'; \
-base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; font-src 'self'; \
+manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The requests that need no token: the page shell, which carries no work data and must load
 /// before pairing, and the pairing exchange. Everything else, including paths no route
