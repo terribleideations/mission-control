@@ -5194,9 +5194,9 @@ try {
   // speech itself. The window is behind (document.hasFocus false) for the whole block. ---------
   {
     await js(`(() => {
-      window.__said = []; window.__spStops = 0; window.__spEnd = null;
+      window.__said = []; window.__spOpts = []; window.__spStops = 0; window.__spEnd = null;
       window.__mcSpeechProbe = {
-        speak(t) { window.__said.push(t); return new Promise((r) => { window.__spEnd = r; }); },
+        speak(t, o) { window.__said.push(t); window.__spOpts.push(o || null); return new Promise((r) => { window.__spEnd = r; }); },
         stop() { window.__spStops++; const e = window.__spEnd; window.__spEnd = null; if (e) e(false); },
       };
       document.hasFocus = () => false;
@@ -5330,11 +5330,114 @@ try {
     const quietEv = (run(['export']).events || []).find((e) => e.payload && e.payload.text === 'VO quiet');
     ok('VO a message sent with Voice off carries no voice flag', !!quietEv && !('voice' in quietEv.payload), quietEv && quietEv.payload);
 
+    // Esc while reading stops the voice and drops the waiting messages, from a reply box too;
+    // it does nothing else. With nothing reading, Esc is as before.
+    const escKey = () => key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    const levelMenu = () => js(`!!document.querySelector('#card .level-menu')`);
+    await click('#voice-btn');
+    await sleep(300);
+    let n0 = (await said()).length;
+    run(['say'], JSON.stringify({ text: 'VO esc one.' }));
+    await waitFor('the first read', async () => (await said()).length === n0 + 1, 8000);
+    run(['say'], JSON.stringify({ text: 'VO esc two, waiting.' }));
+    await waitFor('the second in General', async () => js(`!!(${playOf('#general', 'VO esc two')})`), 8000);
+    await sleep(800);
+    st = await stops();
+    n0 = (await said()).length;
+    await js(`(() => { document.querySelector('#general-composer textarea').focus(); return true; })()`);
+    await escKey();
+    await sleep(600);
+    const esc1 = { stops: (await stops()) - st, said: (await said()).length - n0, buttons: await buttons('#general'), on: await js(`document.getElementById('voice-btn').getAttribute('aria-pressed')`) };
+    ok('VO Esc while reading stops it, from the reply box, and the waiting message is not read', esc1.stops === 1 && esc1.said === 0 && esc1.buttons.every((b) => b === 'Play') && esc1.on === 'true', esc1);
+    await toNext();
+    await waitFor('row ' + voA, async () => rowClick(voA));
+    await waitFor('card ' + voA, async () => (await card()) === voA);
+    await pressPlay('#card', 'Old news');
+    await waitFor('reading on the card', async () => (await buttons('#card')).includes('Stop'), 4000);
+    await click('#card [data-action=level]');
+    await waitFor('the level menu', levelMenu);
+    st = await stops();
+    await escKey();
+    await sleep(400);
+    const esc2 = { stops: (await stops()) - st, menu: await levelMenu() };
+    await escKey();
+    await sleep(400);
+    esc2.menuAfter = await levelMenu();
+    esc2.stopsAfter = (await stops()) - st;
+    ok('VO with a menu open while reading, the first Esc stops the voice and leaves the menu; the second closes it', esc2.stops === 1 && esc2.menu === true && esc2.menuAfter === false && esc2.stopsAfter === 1, esc2);
+    await click('#card [data-action=level]');
+    await waitFor('the level menu again', levelMenu);
+    st = await stops();
+    await escKey();
+    await sleep(400);
+    const esc3 = { menu: await levelMenu(), stops: (await stops()) - st };
+    ok('VO with nothing reading, Esc closes the menu as before', esc3.menu === false && esc3.stops === 0, esc3);
+    await click('#voice-btn');
+    await sleep(200);
+
+    // The speed: 1.25× on a device with none saved; the button cycles and wraps.
+    const rateLabel = () => js(`(() => { const b = document.getElementById('voice-rate'); return b ? b.textContent : null; })()`);
+    const toRate = async (want) => {
+      for (let i = 0; i < 4 && (await rateLabel()) !== want; i++) await click('#voice-rate');
+    };
+    const freshRate = await rateLabel();
+    const cycle = [];
+    for (let i = 0; i < 4; i++) {
+      await click('#voice-rate');
+      cycle.push(await rateLabel());
+    }
+    ok('VO a device with no speed saved reads at 1.25×, and the button goes 1.5×, 2×, 1× and wraps to 1.25×', freshRate === '1.25×' && cycle.join(' ') === '1.5× 2× 1× 1.25×', { freshRate, cycle });
+    // What the window's say would be given, at each speed: [[ and ]] taken out of the message,
+    // and above 1× the page's [[rate N]] first.
+    run(['say'], JSON.stringify({ itemId: voA, text: 'Say [[slnc 900]] this ]] now.' }));
+    await waitFor('the bracket message', async () => js(`!!(${playOf('#card', 'Say [[slnc')})`), 8000);
+    const sayAt = {};
+    for (const want of ['1×', '1.25×', '1.5×', '2×']) {
+      await toRate(want);
+      const n = await js('window.__spOpts.length');
+      await pressPlay('#card', 'Say [[slnc');
+      await waitFor('read at ' + want, async () => (await js('window.__spOpts.length')) === n + 1, 4000);
+      sayAt[want] = { text: (await said()).pop(), opts: await js('window.__spOpts[window.__spOpts.length - 1]') };
+      await endSpeech();
+      await sleep(200);
+    }
+    const sayOf = (w) => ((sayAt[w] || {}).opts || {}).say;
+    const plainSay = ((sayAt['1×'] || {}).text || '').replace(/\[\[|\]\]/g, '');
+    ok('VO the window\'s say gets the message with [[ and ]] taken out: no prefix at 1×, then [[rate 206]], [[rate 248]], [[rate 330]]', plainSay.includes('slnc 900 this') && !plainSay.includes('[[') && sayOf('1×') === plainSay && sayOf('1.25×') === '[[rate 206]] ' + plainSay && sayOf('1.5×') === '[[rate 248]] ' + plainSay && sayOf('2×') === '[[rate 330]] ' + plainSay, sayAt);
+    // A change of speed while a message is read does not restart it.
+    await pressPlay('#card', 'Old news');
+    await waitFor('reading before the change', async () => (await buttons('#card')).includes('Stop'), 4000);
+    st = await stops();
+    n0 = (await said()).length;
+    const rateBefore = await rateLabel();
+    await click('#voice-rate');
+    await sleep(500);
+    const mid = { stops: (await stops()) - st, said: (await said()).length - n0, reading: (await buttons('#card')).includes('Stop'), before: rateBefore, after: await rateLabel() };
+    ok('VO a change of speed mid-message does not restart it', mid.stops === 0 && mid.said === 0 && mid.reading && mid.before !== mid.after && !!mid.after, mid);
+    await endSpeech();
+    // The browser's own engine: the utterance's rate is the speed.
+    const fake = await js(`(() => {
+      window.__utt = [];
+      window.__keepProbe = window.__mcSpeechProbe;
+      delete window.__mcSpeechProbe;
+      try {
+        Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: { speak(u) { window.__utt.push({ text: u.text, rate: u.rate }); setTimeout(() => u.onend && u.onend(), 0); }, cancel() {} } });
+        return true;
+      } catch (e) { return String(e); }
+    })()`);
+    await toRate('1.5×');
+    await pressPlay('#card', 'Old news');
+    await sleep(500);
+    const utt = await js('window.__utt.slice()');
+    await js(`(() => { window.__mcSpeechProbe = window.__keepProbe; return true; })()`);
+    ok('VO in a browser the utterance\'s rate is the speed (1.5×)', fake === true && utt.length === 1 && utt[0].rate === 1.5 && utt[0].text === 'Old news, from before Voice.', { fake, utt });
+
     // The phone: the switch in the bar, a full tap target, nothing overflowing.
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await sleep(500);
-    const ph = await js(`(() => { const b = document.getElementById('voice-btn').getBoundingClientRect(); return { w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right), inner: innerWidth, page: document.documentElement.scrollWidth }; })()`);
+    const ph = await js(`(() => { const b = document.getElementById('voice-btn').getBoundingClientRect(); const r = document.getElementById('voice-rate'); const q = r ? r.getBoundingClientRect() : { width: 0, height: 0, right: 0 }; return { w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right), rateW: Math.round(q.width), rateH: Math.round(q.height), rateRight: Math.round(q.right), inner: innerWidth, page: document.documentElement.scrollWidth }; })()`);
     ok('VO on the phone the Voice switch is in the bar, 44 px tall, and the page does not overflow', ph.w > 0 && ph.h >= 44 && ph.right <= ph.inner && ph.page <= ph.inner, ph);
+    ok('VO on the phone the speed button is in the bar beside it, 44 px tall', ph.rateW > 0 && ph.rateH >= 44 && ph.rateRight <= ph.inner, ph);
     await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
     await sleep(300);
 
@@ -5343,6 +5446,16 @@ try {
     // General read with the window in front again, so its messages here count as seen.
     await toGeneral();
     await sleep(800);
+    await toNext();
+    await sleep(300);
+    // The speed is kept per device: it survives a reload (Voice itself does not).
+    await toRate('2×');
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after the reload', async () => (await connTone()) === 'ok');
+    const kept = { rate: await rateLabel(), voice: await js(`(() => { const b = document.getElementById('voice-btn'); return b ? b.getAttribute('aria-pressed') : null; })()`) };
+    ok('VO the speed survives a reload, and Voice is off again', kept.rate === '2×' && kept.voice === 'false', kept);
+    await js(`(() => { localStorage.removeItem('voice:rate'); return true; })()`);
     await toNext();
     await sleep(300);
   }
