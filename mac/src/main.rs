@@ -175,6 +175,10 @@ fn reload_main(app: &AppHandle) {
     }
     if let Err(e) = rebuild_main(app, &want) {
         log(&format!("the main window for {want}: {e}"));
+        #[cfg(debug_assertions)]
+        probe::write(&format!("hub refused {want}"));
+        let why = format!("The hub was not opened: {e}.");
+        tauri::async_runtime::spawn_blocking(move || dialog::tell(&why));
     }
 }
 
@@ -263,6 +267,25 @@ fn refuse_remote(hub: &str) {
     tauri::async_runtime::spawn_blocking(|| dialog::tell(NO_OWN_STORE));
 }
 
+/// The data store `hub`'s page is built on: the default one (`None`) for the local hub, and for
+/// a remote hub one of its own or nothing at all. A key with no store, or a Mac whose WebKit
+/// would quietly use the shared store (`own`: macOS 14 and later), refuses, with the reason;
+/// never the shared store.
+fn store_for(hub: &str, own: impl FnOnce() -> bool) -> Result<Option<[u8; 16]>, String> {
+    if hub == hubs::LOCAL {
+        return Ok(None);
+    }
+    let Some(id) = profile_for(hub) else {
+        return Err(format!("hub {hub}: its key gives no data store of its own"));
+    };
+    if !own() {
+        return Err(format!(
+            "hub {hub}: needs macOS 14 or later for a data store of its own"
+        ));
+    }
+    Ok(Some(id))
+}
+
 /// Builds the main window for `hub` under `label`, hidden or shown, at `place` (position and
 /// size, logical) or the default size.
 fn build_main(
@@ -272,11 +295,7 @@ fn build_main(
     visible: bool,
     place: Option<(f64, f64, f64, f64)>,
 ) -> Result<tauri::WebviewWindow, String> {
-    // A remote hub's page has a data store of its own, or it is not shown: never the shared one.
-    let profile = profile_for(hub);
-    if hub != hubs::LOCAL && (profile.is_none() || !own_stores()) {
-        return Err(format!("{hub}: no data store of its own"));
-    }
+    let profile = store_for(hub, own_stores)?;
     *app.state::<MainWindow>().0.lock().unwrap() = (label.to_string(), hub.to_string());
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::CustomProtocol(page_url(hub)));
     let window = match profile {
@@ -1605,6 +1624,20 @@ mod tests {
                 problem: true
             }
         );
+    }
+
+    #[test]
+    fn a_remote_hub_gets_its_own_store_or_is_refused_never_the_shared_one() {
+        let k = hubs::key_for("a.tail1.ts.net");
+        assert_eq!(store_for(hubs::LOCAL, || false), Ok(None));
+        assert_eq!(store_for(&k, || true), Ok(profile_for(&k)));
+        assert!(store_for(&k, || true).unwrap().is_some());
+        let old = store_for(&k, || false).unwrap_err();
+        assert!(old.contains("macOS 14") && old.contains(&k), "{old}");
+        for bad in ["hzz", "h0123", "work", ""] {
+            let e = store_for(bad, || true).unwrap_err();
+            assert!(e.contains("no data store"), "{bad}: {e}");
+        }
     }
 
     #[test]
