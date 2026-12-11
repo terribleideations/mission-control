@@ -6,7 +6,7 @@ the menu bar and on the Dock icon. It talks to the hub only over the hub's Unix 
 no token and no pairing.
 
 - **Window.** The same page as the browser, loaded through the app's `mc://` scheme, titled
-  "Mission Control". The live stream comes through the app over IPC. Closing the window hides it; Quit, in the menu bar
+  with the hub's name (with two or more hubs open, this Mac's `app_name`). The live stream comes through the app over IPC. Closing the window hides it; Quit, in the menu bar
   menu, ends the app.
 - **Menu bar and Dock.** The urgent count, refreshed every 2 s, with `!` when the channel is off
   or an event is stuck, and `–` when the hub is down.

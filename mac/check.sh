@@ -35,8 +35,8 @@
 #      markdown file in the text editor, a PNG in its viewer, a folder in Finder, shows a
 #      .command file in Finder and never runs it, and says when a file is missing; http, a
 #      user name in the URL and markdown link syntax stay text;
-#  17. the settings file (MC_CONFIG, written here): the window's tab takes its title from
-#      app_name (the window's is "Mission Control") and an item link's hosts from link_hosts (one of the defaults outside them is refused);
+#  17. the settings file (MC_CONFIG, written here): the window and its tab take their title
+#      from app_name and an item link's hosts from link_hosts (one of the defaults outside them is refused);
 #  18. ⌘N opens Add with the cursor in its title, from the reply box (the draft stays); with
 #      Add open it puts the cursor back in the title; Esc and adding put it back in the box; in
 #      a doc it does nothing.
@@ -395,10 +395,9 @@ page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link',
 wait_for "^link rules " 5
 grep -qxF "link rules item refused, user refused, http refused, relative not a local path" "$log" || fail "the window's link rules: $(grep '^link rules ' "$log")"
 
-# 17. The settings file: the window's title is the app's ("Mission Control", slice 17) and its
-# tab's is app_name; an item link goes by link_hosts (example.org is in them; linear.app, a
-# default, is not).
-grep -qxF 'window title "Mission Control"' "$log" || fail "the window's title: $(grep '^window title ' "$log")"
+# 17. The settings file: with one hub open the window's title is its app_name, and so is its
+# tab's; an item link goes by link_hosts (example.org is in them; linear.app, a default, is not).
+grep -qxF 'window title "Work Control"' "$log" || fail "the window's title: $(grep '^window title ' "$log")"
 grep -qE '^tab localhost "Work Control( ● [0-9]+)?"$' "$log" || fail "the tab's title: $(grep '^tab localhost ' "$log")"
 page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link', { url: 'https://docs.example.org/a' }).then(() => 'example.org ok', () => 'example.org refused'), i.invoke('open_link', { url: 'https://linear.app/x' }).then(() => 'linear.app ok', () => 'linear.app refused')]).then((a) => ($report)('host rules ' + a.join(', '))); }"
 wait_for "^host rules " 5
@@ -913,6 +912,8 @@ front_is "$bkey" || fail "a notification moved the hub in front: $(cat "$probe/h
 printf 'hub-localhost' >"$probe/close"
 wait_for "^hub closed localhost\$" 5
 open_is "$bkey" || fail "the open hubs after closing one: $(cat "$probe/open.json")"
+# One hub open: the window takes its name.
+grep '^window title ' "$log" | tail -1 | grep -qxF 'window title "Remote Control"' || fail "the title with hub B alone: $(grep '^window title ' "$log" | tail -1)"
 notes="$(grep -c '^notify ' "$log")"
 add '{"kind":"question","title":"Asked with its tab closed","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
 sleep 3
@@ -934,6 +935,8 @@ choose "hub:localhost"
 wait_for "^hub opened localhost\$" 5
 wait_count "page load Finished" $((loads + 1)) 10
 open_is "$bkey localhost" || fail "the open hubs after reopening: $(cat "$probe/open.json")"
+# Two open: the local hub's name.
+grep '^window title ' "$log" | tail -1 | grep -qxF 'window title "Work Control"' || fail "the title with two hubs: $(grep '^window title ' "$log" | tail -1)"
 
 # 21j. Real tabs (slice 17, ruling 3): the windows shown off every screen (a probe seam), so the
 # hubs are in one tab group with the bar showing and one tab behind the other. The hub behind
@@ -975,4 +978,4 @@ l = json.load(open(sys.argv[1]))
 assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
 kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the window's title is the app's, its tab's is app_name, and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, each hub's count is in the menu, the hubs are tabs (choosing an open one brings it forward with no reload, the open ones come back after a restart, one behind another is showing and its notification names it, closing one of two makes it quiet, the last one hides, the + offers the closed hubs and Add hub, each tab carries its count), a hub in a real background tab chirps and notifies, and Remove forgets it, its tab and its token"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the window's title is its hub's name alone and the local app_name with two, its tab's is its hub's name, and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, each hub's count is in the menu, the hubs are tabs (choosing an open one brings it forward with no reload, the open ones come back after a restart, one behind another is showing and its notification names it, closing one of two makes it quiet, the last one hides, the + offers the closed hubs and Add hub, each tab carries its count), a hub in a real background tab chirps and notifies, and Remove forgets it, its tab and its token"

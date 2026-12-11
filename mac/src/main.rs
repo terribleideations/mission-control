@@ -251,10 +251,34 @@ fn store_for(hub: &str, own: impl FnOnce() -> bool) -> Result<Option<[u8; 16]>, 
     Ok(Some(id))
 }
 
-/// The window's title: the app's own name as installed ("Mission Control"). Each tab carries
-/// its hub's name and count ([`tab_title`]).
+/// The windows' title (design ruling): with one hub open, that hub's name, as before slice 16;
+/// with two or more, the local hub's name (`app_name`), and each tab carries its hub's name and
+/// count ([`tab_title`]).
+fn title_for(open: &[String], name_of: impl Fn(&str) -> Option<String>, local: &str) -> String {
+    match open {
+        [one] => name_of(one).unwrap_or_else(|| local.to_string()),
+        _ => local.to_string(),
+    }
+}
+
 fn window_title(app: &AppHandle) -> String {
-    app.package_info().name.clone()
+    title_for(
+        &app.state::<HubWindows>().hubs(),
+        |k| hub_name(app, k),
+        app_name(),
+    )
+}
+
+/// Sets every hub window's title by [`window_title`] (the open hubs changed).
+fn retitle_windows(app: &AppHandle) {
+    let title = window_title(app);
+    for hub in app.state::<HubWindows>().hubs() {
+        if let Some(w) = window_for(app, &hub) {
+            let _ = w.set_title(&title);
+        }
+    }
+    #[cfg(debug_assertions)]
+    probe::write(&format!("window title {title:?}"));
 }
 
 /// Probe mode with `MCW_PROBE_OFFSCREEN=1` (debug builds only): the hub windows are shown, but
@@ -583,6 +607,7 @@ fn open_hub(app: &AppHandle, key: &str, forward: bool) {
             #[cfg(debug_assertions)]
             probe::write(&format!("hub opened {key}"));
             keep_open(app);
+            retitle_windows(app);
             menu::refresh(app);
             if forward {
                 bring_forward(app, &w);
@@ -654,6 +679,7 @@ fn hub_window_gone(app: &AppHandle, label: &str) {
     #[cfg(debug_assertions)]
     probe::write(&format!("hub closed {hub}"));
     keep_open(app);
+    retitle_windows(app);
     if app.state::<Hubs>().main() == hub
         && let Some(next) = windows.hubs().first()
     {
@@ -1833,13 +1859,6 @@ fn main() {
                 #[cfg(debug_assertions)]
                 probe::write(&format!("plus installed {plus}"));
             }
-            #[cfg(debug_assertions)]
-            probe::write(&format!(
-                "window title {:?}",
-                main_window(&handle)
-                    .and_then(|w| w.title().ok())
-                    .unwrap_or_default()
-            ));
 
             // The global shortcut; if it cannot be had, the menu says so on its first line.
             let registered = app
@@ -1987,6 +2006,36 @@ mod tests {
         assert_eq!(count_text(None), "–");
         assert_eq!(hub_entry("Work Control", "2!"), "Work Control  2!");
         assert_eq!(hub_entry("Work Control", ""), "Work Control");
+    }
+
+    #[test]
+    fn the_window_is_titled_by_its_hub_alone_else_by_the_local_hub() {
+        let name = |k: &str| match k {
+            "localhost" => Some("Work Control".to_string()),
+            "h1" => Some("Home Control".to_string()),
+            _ => None,
+        };
+        let open = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            title_for(&open(&["h1"]), name, "Work Control"),
+            "Home Control"
+        );
+        assert_eq!(
+            title_for(&open(&["localhost"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h1", "localhost"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h1", "h2"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h9"]), name, "Work Control"),
+            "Work Control"
+        );
     }
 
     #[test]
