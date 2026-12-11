@@ -113,23 +113,61 @@ fn thread_query(q: &str) -> bool {
     true
 }
 
-/// The request may go to the hub: `host` is `localhost`, and (`method`, `path?query`) is one
-/// the page makes.
+/// The request may go to the local hub: `host` is `localhost`, and (`method`, `path?query`) is
+/// one the page makes.
 pub fn allowed(method: &str, host: Option<&str>, path_and_query: &str) -> bool {
-    if host != Some("localhost") {
-        return false;
+    host == Some("localhost") && page_request(method, path_and_query, &|p| FILES.contains(&p))
+}
+
+/// The request may go to a remote hub (slice 16): the page's API routes by the same shapes as
+/// for the local hub, and its static files by the shape of the path ([`static_shape`]) instead
+/// of [`FILES`], since a remote hub may run another version. The adapter's routes, `/healthz`,
+/// pairing and the stream are never forwarded. Which hub it goes to is the app's to decide (the
+/// webview's hub), never the request's.
+pub fn allowed_remote(method: &str, path_and_query: &str) -> bool {
+    page_request(method, path_and_query, &static_shape)
+}
+
+/// The paths a page may never reach, on any hub: the adapter's routes, the socket's health
+/// check, pairing (the app pairs, not the page) and the stream (it goes over IPC).
+fn never(path: &str) -> bool {
+    let first = path[1..].split('/').next().unwrap_or("");
+    matches!(first, "adapter" | "healthz" | "pair" | "stream")
+}
+
+/// A static file's path by its shape: `/`, or 1 to 4 parts of letters, digits, `.`, `_` and
+/// `-` (1 to 100 each), none starting with a dot (so no `..`), and none of [`never`].
+fn static_shape(path: &str) -> bool {
+    if path == "/" {
+        return true;
     }
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    (1..=4).contains(&parts.len())
+        && parts.iter().all(|p| {
+            (1..=100).contains(&p.len())
+                && !p.starts_with('.')
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        && !never(path)
+}
+
+/// (`method`, `path?query`) is one the page makes, with `file` deciding the static files.
+fn page_request(method: &str, path_and_query: &str, file: &dyn Fn(&str) -> bool) -> bool {
     let (path, query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (path_and_query, None),
     };
+    if !path.starts_with('/') || never(path) {
+        return false;
+    }
     match method {
         "GET" => {
             if query.is_none()
-                && (FILES.contains(&path)
-                    || path == "/state"
-                    || docs_path(path)
-                    || upload_path(path))
+                && (file(path) || path == "/state" || docs_path(path) || upload_path(path))
             {
                 return true;
             }
@@ -209,6 +247,13 @@ fn link_allowed_in(url: &str, hosts: &[String]) -> bool {
                 .any(|h| host == *h || host.ends_with(&format!(".{h}")));
     }
     codex(url)
+}
+
+/// A link from a remote hub's page (slice 16), item or message alike: `https://` to a host on
+/// that hub's own list (or a subdomain of one), with no port. Nothing else: no `codex://` (the
+/// thread is on the other Mac), no other host.
+pub fn remote_link_allowed(url: &str, hosts: &[String]) -> bool {
+    https_host(url).is_some() && link_allowed_in(url, hosts)
 }
 
 /// A link in a message, by the page's rule (`messageLinks`): `https://` with a plain ASCII host
@@ -527,6 +572,89 @@ mod tests {
         ] {
             assert!(!ok("GET", p), "{p}");
         }
+    }
+
+    #[test]
+    fn a_remote_hub_gets_the_api_by_its_shapes_and_files_by_shape() {
+        for p in FILES {
+            assert!(allowed_remote("GET", p), "{p}");
+        }
+        for (m, p) in [
+            ("GET", "/state"),
+            ("GET", "/general?before=m-12&limit=200"),
+            ("GET", "/items/Q-2?limit=1"),
+            ("POST", "/events"),
+            ("POST", "/presence"),
+            ("POST", "/uploads"),
+            ("GET", "/docs/plan.md/img/0123456789abcdef-0.png"),
+            ("GET", "/uploads/0123456789abcdef0123456789abcdef.png"),
+            // Files a newer hub may serve, by shape.
+            ("GET", "/app2.js"),
+            ("GET", "/fonts/Other-1.2.woff2"),
+            ("GET", "/vendor/x_y/z.js"),
+            ("GET", "/img/new-picture"),
+        ] {
+            assert!(allowed_remote(m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            ("GET", "/adapter"),
+            ("GET", "/adapter?session=ada"),
+            ("GET", "/adapter/ack"),
+            ("POST", "/adapter/ack"),
+            ("POST", "/adapter/heartbeat"),
+            ("GET", "/healthz"),
+            ("GET", "/healthz/x"),
+            ("GET", "/pair"),
+            ("POST", "/pair"),
+            ("GET", "/pair/phone-qr"),
+            ("POST", "/stream"),
+            ("GET", "/stream"),
+            ("GET", "/app.js?v=2"),
+            ("GET", "/../state"),
+            ("GET", "/img/../adapter"),
+            ("GET", "/.hidden"),
+            ("GET", "//state"),
+            ("GET", "/a/b/c/d/e"),
+            ("GET", "/a b"),
+            ("GET", "/a%2fb"),
+            ("GET", "/a\\b"),
+            ("GET", "relative"),
+            ("GET", ""),
+            ("POST", "/app.js"),
+            ("PUT", "/events"),
+            ("DELETE", "/items/Q-2"),
+            ("HEAD", "/"),
+        ] {
+            assert!(!allowed_remote(m, p), "{m} {p}");
+        }
+        // The local hub keeps its fixed list.
+        assert!(!ok("GET", "/app2.js"));
+    }
+
+    #[test]
+    fn a_remote_hubs_links_go_only_to_its_own_hosts() {
+        let hosts = vec!["github.com".to_string(), "example.org".to_string()];
+        for u in [
+            "https://github.com/acme/app/pull/3",
+            "https://docs.example.org/a?x=1#y",
+            "HTTPS://GitHub.COM",
+        ] {
+            assert!(remote_link_allowed(u, &hosts), "{u}");
+        }
+        for u in [
+            "codex://threads/abc-123",
+            "https://example.com/",
+            "https://github.com:8443/x",
+            "https://user@github.com/",
+            "https://github.com.evil.example/",
+            "http://github.com/",
+            "/docs/x.md",
+            "/Users/me/secret.txt",
+            "file:///etc/passwd",
+        ] {
+            assert!(!remote_link_allowed(u, &hosts), "{u}");
+        }
+        assert!(!remote_link_allowed("https://github.com/", &[]));
     }
 
     #[test]

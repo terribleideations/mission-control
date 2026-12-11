@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("MCW_PROBE_DIR")
@@ -71,12 +71,12 @@ pub fn start(app: AppHandle) {
             let cmd = dir.join("cmd.js");
             if let Ok(js) = std::fs::read_to_string(&cmd) {
                 let _ = std::fs::remove_file(&cmd);
-                if let Some(w) = app.get_webview_window("main") {
+                if let Some(w) = crate::main_window(&app) {
                     let _ = w.eval(js);
                 }
             }
             if std::fs::remove_file(dir.join("hide")).is_ok()
-                && let Some(w) = app.get_webview_window("main")
+                && let Some(w) = crate::main_window(&app)
             {
                 let _ = w.hide();
                 write("window hidden");

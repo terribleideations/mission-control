@@ -85,6 +85,6 @@ jobs:
       - name: build
         run: |
           cargo build
-          cargo build --manifest-path mac/Cargo.toml
+          cargo build --manifest-path mac/Cargo.toml --bins --examples
       - name: mac/check.sh
         run: sh mac/check.sh

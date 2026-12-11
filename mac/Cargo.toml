@@ -31,6 +31,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 libc = "0.2"
+# Slice 16, the remote hubs (approved: exact versions). TLS with rustls on the aws-lc-rs
+# provider; the server's chain checked by macOS's own trust evaluation; tokens in the Keychain.
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12", "aws_lc_rs"] }
+rustls-platform-verifier = "=0.7.1"
+security-framework = "=3.7.0"
 
 [profile.release]
 opt-level = "s"

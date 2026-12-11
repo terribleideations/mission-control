@@ -343,7 +343,7 @@ impl Caller {
     /// The device its actions are recorded from.
     fn device(&self) -> crate::model::Device {
         match self {
-            Caller::Session(s) => actions::device_for(s.client),
+            Caller::Session(s) => actions::device_for_session(s),
             Caller::Socket => crate::model::Device::Mac,
         }
     }

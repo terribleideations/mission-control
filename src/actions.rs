@@ -195,6 +195,20 @@ pub fn device_for(client: ClientKind) -> Device {
     }
 }
 
+/// The device a session's actions are recorded from: its kind's ([`device_for`]), except that
+/// a tailnet session labelled [`crate::auth::MAC_APP_LABEL`] (made from an `mc pair --mac`
+/// code; the label comes from the code, not the client) is the Mac window app on another Mac.
+/// This only names the device: nothing may ever grant or widen anything by the label. A proper
+/// kind needs a migration of `sessions` and `pair_codes`.
+pub fn device_for_session(session: &crate::model::Session) -> Device {
+    if session.client == ClientKind::Phone
+        && session.label.as_deref() == Some(crate::auth::MAC_APP_LABEL)
+    {
+        return Device::Mac;
+    }
+    device_for(session.client)
+}
+
 /// What became of one `POST /events`.
 #[derive(Debug)]
 pub enum Applied {

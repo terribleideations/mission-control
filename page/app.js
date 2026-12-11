@@ -254,6 +254,13 @@
     return location.protocol === 'mc:';
   }
 
+  // The local hub's page in the Mac window (mc://localhost/). A remote hub's page in the window
+  // (mc://<key>/, slice 16) is another Mac's: its local paths are not this Mac's, so they stay
+  // text (the window app refuses to open them anyway).
+  function localWindow() {
+    return inWindow() && location.host === 'localhost';
+  }
+
   // In the window the live stream cannot come through the scheme (its answers are buffered):
   // the window's stream_open command opens it on the socket and pushes its text over an IPC
   // channel, here turned back into a Response with a readable body, as fetch would give.
@@ -3659,7 +3666,7 @@
   // - `https://` with a plain ASCII host (letters, digits, dots, dashes; a port allowed) and no
   //   user name, and `codex://`: links showing the whole URL. `http://` and markdown link
   //   syntax are not read. (mac/src/route.rs message_link_allowed is the same rule.)
-  // - In the Mac window only, a local path: it starts with `/` or `~/`, has at least two parts
+  // - In the Mac window only, on the local hub's page, a local path: it starts with `/` or `~/`, has at least two parts
   //   and no spaces; a `:123` line number at the end is shown and left to the window app. A
   //   click hands it to the app (open_path), which decides what opening it means and never runs
   //   anything. In a browser tab or on the phone it stays text.
@@ -3714,7 +3721,7 @@
   }
   function messageLinks(text) {
     const out = [];
-    const paths = inWindow();
+    const paths = localWindow();
     const re = /\S+/g;
     let at = 0;
     let m;

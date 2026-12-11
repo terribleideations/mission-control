@@ -58,8 +58,9 @@ pub enum Command {
     Serve(PortArg),
     /// Make a one-time pairing code (valid 60 s) and open the page with it.
     Open(OpenArgs),
-    /// Pair the phone: a one-time pairing URL on the phone host (valid 60 s), printed with a
-    /// QR code to scan.
+    /// Pair the phone (--phone: a one-time pairing URL on the phone host, valid 60 s, printed
+    /// with a QR code to scan), or another Mac's window app (--mac: the same link alone, to copy
+    /// into that app's "Add hub from copied link").
     Pair(PairArgs),
     /// Paired devices.
     #[command(subcommand)]
@@ -185,9 +186,12 @@ pub struct OpenArgs {
 
 #[derive(Debug, Args)]
 pub struct PairArgs {
-    /// Pair the phone (the only kind `mc pair` makes; the Mac's browser pairs with mc open).
-    #[arg(long)]
+    /// Pair the phone (the Mac's own browser pairs with mc open).
+    #[arg(long, conflicts_with = "mac")]
     pub phone: bool,
+    /// Pair another Mac's window app with this hub, as a remote hub: prints the link to copy.
+    #[arg(long)]
+    pub mac: bool,
 }
 
 impl PortArg {
@@ -698,10 +702,17 @@ fn open(dir: PathBuf, port: u16, print: bool) -> Result<Output> {
 
 /// `mc pair --phone`: writes a one-time phone pairing code and prints its URL on the phone
 /// host as JSON on stdout, and as a QR code on stderr (so stdout stays one JSON object).
+///
+/// `mc pair --mac` (slice 16): a code for another Mac's window app to add this hub as a remote
+/// hub, printed with `validSeconds` and no QR (the link is copied). It reaches the hub as the
+/// phone does, on the tailnet port, so the code is of that kind; it lives 5 minutes, and its
+/// session is labelled "Mac" from the code, so its actions are recorded as the Mac's
+/// (`auth::MAC_APP_LABEL`, `actions::device_for_session`).
 fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Result<Output> {
-    if !a.phone {
+    if !a.phone && !a.mac {
         return Err(Error::other(
-            "mc pair pairs the phone: use mc pair --phone (the Mac's browser pairs with mc open)",
+            "mc pair pairs the phone (mc pair --phone) or another Mac's window app (mc pair \
+             --mac); the Mac's browser pairs with mc open",
         ));
     }
     let Some(phone) = settings.phone() else {
@@ -711,16 +722,33 @@ fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Re
         ));
     };
     let mut store = Store::open_for_write(&dir)?;
-    let code = store.write(|tx, now| auth::create_pair_code(tx, now, ClientKind::Phone))?;
+    let code = store.write(|tx, now| {
+        if a.mac {
+            auth::create_mac_app_code(tx, now)
+        } else {
+            auth::create_pair_code(tx, now, ClientKind::Phone)
+        }
+    })?;
     let url = phone.pair_url(&code.code);
-    let _ = writeln!(
-        io.stderr,
-        "Scan with the phone's camera (valid 60 s, once):\n{}",
-        crate::phone::qr_terminal(&url)?
-    );
-    Ok(Output::ok(
-        json!({ "url": url, "expiresAt": code.expires_at }),
-    ))
+    if a.mac {
+        let _ = writeln!(
+            io.stderr,
+            "Copy the url, then on the other Mac choose Add hub from copied link in the window \
+             app's menu-bar menu. The link lasts {} minutes and works once.",
+            auth::MAC_APP_CODE_TTL_SECS / 60
+        );
+    } else {
+        let _ = writeln!(
+            io.stderr,
+            "Scan with the phone's camera (valid 60 s, once):\n{}",
+            crate::phone::qr_terminal(&url)?
+        );
+    }
+    let mut out = json!({ "url": url, "expiresAt": code.expires_at });
+    if a.mac {
+        out["validSeconds"] = json!(auth::MAC_APP_CODE_TTL_SECS);
+    }
+    Ok(Output::ok(out))
 }
 
 fn run_item(cmd: ItemCommand, dir: PathBuf, hosts: &[String], io: &mut Io) -> Result<Output> {
