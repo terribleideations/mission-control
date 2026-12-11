@@ -116,14 +116,16 @@ pub fn install_plus(mtm: MainThreadMarker, f: impl Fn() + Send + Sync + 'static)
     class.responds_to(selector)
 }
 
-/// Calls the "+" as AppKit would (probe mode: the button cannot be clicked in a test).
+/// Presses the "+" (probe mode: the button cannot be clicked in a test): if the app delegate
+/// answers `newWindowForTab:`, what AppKit would call.
 #[cfg(debug_assertions)]
 pub fn press_plus(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
-    if let Some(delegate) = app.delegate() {
-        let object: &AnyObject = delegate.as_ref();
-        // SAFETY: newWindowForTab: takes one object (nil here) and returns nothing.
-        let _: () =
-            unsafe { objc2::msg_send![object, newWindowForTab: std::ptr::null_mut::<AnyObject>()] };
+    let answers = app.delegate().is_some_and(|d| {
+        let object: &AnyObject = d.as_ref();
+        object.class().responds_to(sel!(newWindowForTab:))
+    });
+    if answers && let Some(f) = PLUS.get() {
+        f();
     }
 }
