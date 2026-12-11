@@ -99,8 +99,13 @@ fn end(child: &mut Child) {
 #[tauri::command]
 pub async fn speak(
     speech: tauri::State<'_, std::sync::Arc<Speech>>,
+    window: tauri::WebviewWindow,
     text: String,
 ) -> Result<bool, ()> {
+    // A quiet hub's page speaks nothing (slice 16).
+    if !crate::page_showing(&window, "speak") {
+        return Ok(false);
+    }
     #[cfg(debug_assertions)]
     if crate::probe::on() {
         crate::probe::write(&format!("speak {text}"));
@@ -121,7 +126,10 @@ pub async fn speak(
 
 /// Stops the speech at once (the page's Stop, typing, sending, another thread, Voice off).
 #[tauri::command]
-pub fn stop_speaking(speech: tauri::State<'_, std::sync::Arc<Speech>>) {
+pub fn stop_speaking(speech: tauri::State<'_, std::sync::Arc<Speech>>, window: tauri::WebviewWindow) {
+    if !crate::page_showing(&window, "speak stop") {
+        return;
+    }
     #[cfg(debug_assertions)]
     if crate::probe::on() {
         crate::probe::write("speak stop");

@@ -195,6 +195,21 @@ pub fn device_for(client: ClientKind) -> Device {
     }
 }
 
+/// The label the Mac window app pairs with when it adds this hub as a remote hub (slice 16,
+/// `mc pair --mac`; mac/src/remote.rs `PAIR_LABEL`). It pairs on the tailnet port, so its
+/// session is of the phone port's kind, but its actions are the Mac's.
+pub const MAC_APP_LABEL: &str = "Mac";
+
+/// The device a session's actions are recorded from: its kind's ([`device_for`]), except that
+/// a tailnet session labelled [`MAC_APP_LABEL`] is the Mac window app on another Mac. The label
+/// is the client's own word at pairing: it names the device and grants nothing.
+pub fn device_for_session(session: &crate::model::Session) -> Device {
+    if session.client == ClientKind::Phone && session.label.as_deref() == Some(MAC_APP_LABEL) {
+        return Device::Mac;
+    }
+    device_for(session.client)
+}
+
 /// What became of one `POST /events`.
 #[derive(Debug)]
 pub enum Applied {

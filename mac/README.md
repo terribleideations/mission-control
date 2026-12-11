@@ -23,9 +23,19 @@ no token and no pairing.
   (`/usr/bin/afplay`, at the output volume), else the Mac's alert sound. "Sound for messages" in
   the menu bar menu, beside Show and Quit, turns it off and on; the choice is kept in
   `prefs.json` in the app's app-support folder (`src/sound.rs`).
+- **Several hubs.** Besides this Mac's own hub (over the socket, always there), the app can show
+  other Macs' hubs, reached over HTTPS inside the tailnet with a device token kept in the
+  Keychain. The main window shows one hub at a time, chosen from the menu-bar menu or the
+  Window menu. "Add hub from copied link…" pairs with a link from `mc pair --mac` on the other
+  Mac, after asking with the host shown; "Remove hub" forgets one and deletes its token. Each
+  hub's page has its own origin (`mc://<key>/`; this Mac's stays `mc://localhost/`). Only the
+  hub in the main window makes sounds, speaks or notifies; the menu-bar count is the total of
+  every hub. A remote hub's page cannot open local paths and opens links only to its own link
+  hosts. See `docs/install.md` step 7 (`src/hubs.rs`, `src/remote.rs`, `src/keychain.rs`).
 - **Hub down.** The window says "Hub down" and tries again every 2 s. The app never starts or
   stops the hub; launchd runs it.
-- **Only the hub's page.** The window cannot leave `mc://localhost`. Only the page's own
+- **Only the hub's page.** The window cannot leave its hub's page (`mc://localhost` for this
+  Mac's hub). Only the page's own
   requests are forwarded to the socket; anything else, such as the adapter's routes, gets 403
   and never reaches the hub. Answers, and each frame of the live stream, are capped at 32 MiB;
   over that the window says "Too much data" and tries again every 30 s. Page requests and the
@@ -70,7 +80,7 @@ notifications written to a file). The release app does not contain it.
 ## Check
 
 ```sh
-mise exec -- cargo build && mise exec -- cargo build --manifest-path mac/Cargo.toml
+mise exec -- cargo build && mise exec -- cargo build --manifest-path mac/Cargo.toml --bins --examples
 mac/check.sh
 ```
 

@@ -134,9 +134,13 @@ unsafe extern "C" {
     fn NSBeep();
 }
 
-/// A message from the agent arrived (the page's call). Nothing when the switch is off.
+/// A message from the agent arrived (the page's call). Nothing when the switch is off, and
+/// nothing from a page whose hub is not showing (slice 16: a quiet hub makes no sound).
 #[tauri::command]
-pub fn play_sound(app: AppHandle) {
+pub fn play_sound(app: AppHandle, window: tauri::WebviewWindow) {
+    if !crate::page_showing(&window, "sound") {
+        return;
+    }
     let on = app.try_state::<Sound>().is_none_or(|s| s.is_on());
     let play = choose(on, crate::settings::get().0.message_sound.as_deref());
     #[cfg(debug_assertions)]

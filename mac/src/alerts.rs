@@ -46,8 +46,8 @@ pub fn title(item: &str, title: &str) -> String {
     format!("{item} · {t}")
 }
 
-/// Notification id -> item id, and the alerts (item and alert time) already notified in this
-/// run.
+/// Notification id -> its hub and item, and the alerts (hub, item and alert time) already
+/// notified in this run. Item ids repeat across hubs, so each is kept with its hub (slice 16).
 #[derive(Default)]
 pub struct Registry {
     inner: Mutex<Inner>,
@@ -56,27 +56,27 @@ pub struct Registry {
 #[derive(Default)]
 struct Inner {
     last: i32,
-    items: HashMap<i32, String>,
+    items: HashMap<i32, (String, String)>,
     posted: HashSet<String>,
 }
 
 impl Registry {
-    /// A new notification id for `item`'s alert at `at`, or `None` when this run has already
-    /// notified that alert (the page's own rule already says once per alert; this holds even
-    /// if the page is reloaded). A new alert time for the same item is a new alert.
-    pub fn record(&self, item: &str, at: &str) -> Option<i32> {
+    /// A new notification id for the alert of `hub`'s `item` at `at`, or `None` when this run
+    /// has already notified that alert (the page's own rule already says once per alert; this
+    /// holds even if the page is reloaded). A new alert time for the same item is a new alert.
+    pub fn record(&self, hub: &str, item: &str, at: &str) -> Option<i32> {
         let mut g = self.inner.lock().unwrap();
-        if !g.posted.insert(format!("{item}@{at}")) {
+        if !g.posted.insert(format!("{hub}/{item}@{at}")) {
             return None;
         }
         g.last += 1;
         let id = g.last;
-        g.items.insert(id, item.to_string());
+        g.items.insert(id, (hub.to_string(), item.to_string()));
         Some(id)
     }
 
-    /// The item notification `id` was for.
-    pub fn item(&self, id: i32) -> Option<String> {
+    /// The hub and item notification `id` was for.
+    pub fn item(&self, id: i32) -> Option<(String, String)> {
         self.inner.lock().unwrap().items.get(&id).cloned()
     }
 }
@@ -119,16 +119,23 @@ mod tests {
         let r = Registry::default();
         let t1 = "2026-12-04T10:00:00.000Z";
         let t2 = "2026-12-05T09:30:00.000Z";
-        assert_eq!(r.record("Q-2", t1), Some(1));
-        assert_eq!(r.record("D-5", t1), Some(2));
-        assert_eq!(r.record("Q-2", t1), None);
-        assert_eq!(r.item(1).as_deref(), Some("Q-2"));
-        assert_eq!(r.item(2).as_deref(), Some("D-5"));
+        let l = "localhost";
+        let it = |h: &str, i: &str| Some((h.to_string(), i.to_string()));
+        assert_eq!(r.record(l, "Q-2", t1), Some(1));
+        assert_eq!(r.record(l, "D-5", t1), Some(2));
+        assert_eq!(r.record(l, "Q-2", t1), None);
+        assert_eq!(r.item(1), it(l, "Q-2"));
+        assert_eq!(r.item(2), it(l, "D-5"));
         assert_eq!(r.item(3), None);
-        assert_eq!(r.record("Q-3", t1), Some(3));
+        assert_eq!(r.record(l, "Q-3", t1), Some(3));
         // Returned to the queue at now: a new alert time, a new notification.
-        assert_eq!(r.record("Q-2", t2), Some(4));
-        assert_eq!(r.item(4).as_deref(), Some("Q-2"));
+        assert_eq!(r.record(l, "Q-2", t2), Some(4));
+        assert_eq!(r.item(4), it(l, "Q-2"));
+        // The same id and time on another hub is another item.
+        let h = "h0123456789abcdef";
+        assert_eq!(r.record(h, "Q-2", t2), Some(5));
+        assert_eq!(r.item(5), it(h, "Q-2"));
+        assert_eq!(r.record(h, "Q-2", t2), None);
     }
 
     #[test]

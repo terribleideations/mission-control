@@ -48,10 +48,20 @@
 #      (probe mode plays nothing) logs the settings' message_sound; "Sound for messages" in the
 #      menu-bar menu turns it off ("sound off"), the prefs file keeps that across a restart of
 #      the app, and turned on again with no message_sound it is the Mac's alert sound.
+#  21. a remote hub (slice 16), a second scratch hub behind a TLS front: Add hub from copied
+#      link refuses a link that is not one and asks before pairing (no pairs nothing); yes pairs
+#      it as the Mac, keeps address, label and key only, and shows it; its page, stream and an
+#      action work through the app; it cannot open local paths, opens only its own link hosts,
+#      shows paths as text, cannot reach another hub's origin or the never-forwarded routes, and
+#      cannot navigate away; the menu bar is the total; each hub's page has its own storage; the
+#      chosen hub is kept across a restart; hub down and an unverified certificate are said;
+#      Remove hub forgets it and its token.
 #
 #   mac/check.sh            (from the repo, after `cargo build` of both crates)
 #
-# Needs target/debug/mc and mac/target/debug/mc-window. Never touches the live state or ports.
+# Needs target/debug/mc, mac/target/debug/mc-window and its example tls_front
+# (`cargo build --manifest-path mac/Cargo.toml --bins --examples`). Never touches the live state
+# or ports, or the app's own Keychain items (only the test-only service's).
 set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -63,8 +73,15 @@ app="$here/target/debug/mc-window"
 work="$(mktemp -d "${MC_CHECK_TMP:-${TMPDIR:-/tmp}}/mcw-check.XXXXXX")"
 hub_pid=""
 app_pid=""
+hubb_pid=""
+front_pid=""
+other_pid=""
+bkey=""
 cleanup() {
     [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
+    for p in "$hubb_pid" "$front_pid" "$other_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+    # The remote hub's token, if a failure left it: the test-only service's item, never the app's.
+    [ -n "$bkey" ] && security delete-generic-password -s local.missioncontrol.window.test-only -a "$bkey" >/dev/null 2>&1 || true
     [ -n "$hub_pid" ] && kill -CONT "$hub_pid" 2>/dev/null || true
     [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null || true
     rm -rf "$work"
@@ -564,5 +581,201 @@ wait_for "^sound for messages on\$" 5
 page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('sound asked on'));"
 wait_for "^sound asked on" 5
 grep -qx "sound beep" "$log" || fail "on with no message_sound: $(grep '^sound ' "$log")"
+
+# 21. A remote hub (slice 16). A second scratch hub (B) with phone access set up for the
+# tailnet name hub-a.test.ts.net, behind a TLS front that stands in for `tailscale serve`
+# (examples/tls_front: a test certificate from a test CA made here, the tailnet login added).
+# The app trusts only that CA and connects that name to the front (MCW_TEST_CA,
+# MCW_TEST_CONNECT: debug builds in probe mode only). Its token goes to the Keychain under the
+# test-only service, and Remove hub deletes it.
+front="$here/target/debug/examples/tls_front"
+[ -x "$front" ] || fail "build the TLS front first: cargo build --example tls_front"
+ossl=/usr/bin/openssl
+mkcert() { # $1 name, $2 CA name, $3 host
+    "$ossl" req -x509 -newkey rsa:2048 -nodes -keyout "$work/$2.key" -out "$work/$2.pem" -days 2 -subj "/CN=$2" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" >/dev/null 2>&1
+    "$ossl" req -newkey rsa:2048 -nodes -keyout "$work/$1.key" -out "$work/$1.csr" -subj "/CN=$3" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' "$3" >"$work/$1.ext"
+    "$ossl" x509 -req -in "$work/$1.csr" -CA "$work/$2.pem" -CAkey "$work/$2.key" -CAcreateserial -out "$work/$1.pem" -days 2 -extfile "$work/$1.ext" >/dev/null 2>&1
+}
+mkcert srv testca hub-a.test.ts.net
+mkcert other otherca hub-a.test.ts.net
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+bport="$(free_port)"
+bphone="$(free_port)"
+fport="$(free_port)"
+oport="$(free_port)"
+cat >"$work/config-b.toml" <<TOML
+app_name = "Remote Control"
+agent_name = "Bo"
+session = "bo"
+link_hosts = ["example.net"]
+phone_host = "hub-a.test.ts.net"
+tailscale_login = "tester@example.com"
+TOML
+mcb() { MC_STATE_DIR="$work/state-b" MC_CONFIG="$work/config-b.toml" "$mc" "$@"; }
+mcb init >/dev/null
+MC_STATE_DIR="$work/state-b" MC_CONFIG="$work/config-b.toml" MC_PORT="$bport" MC_PHONE_PORT="$bphone" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >"$work/hub-b.log" 2>&1 &
+hubb_pid=$!
+"$front" "127.0.0.1:$fport" "$work/srv.pem" "$work/srv.key" tester@example.com "127.0.0.1:$bphone" >"$work/front.log" 2>&1 &
+front_pid=$!
+"$front" "127.0.0.1:$oport" "$work/other.pem" "$work/other.key" tester@example.com "127.0.0.1:$bphone" >"$work/front-other.log" 2>&1 &
+other_pid=$!
+i=0
+until grep -q '^listening' "$work/front.log" && grep -q '^listening' "$work/front-other.log" && [ -S "$work/state-b/hub.sock" ]; do
+    i=$((i + 1))
+    [ "$i" -gt 100 ] && fail "hub B or the TLS front did not start: $(cat "$work/hub-b.log" "$work/front.log")"
+    sleep 0.1
+done
+printf '%s' '{"kind":"question","title":"Remote urgent question","why":"on hub B","urgency":{"level":"now"},"ask":"Go?","position":1}' | mcb item add >/dev/null
+bkey="$(python3 -c 'import sys
+h = 0xcbf29ce484222325
+for b in sys.argv[1].encode():
+    h ^= b
+    h = (h * 0x100000001b3) % (1 << 64)
+print("h%016x" % h)' hub-a.test.ts.net)"
+restart_app() { # the app again, its front at $1
+    kill "$app_pid"
+    wait "$app_pid" 2>/dev/null || true
+    loads="$(grep -c 'page load Finished' "$log")"
+    MCW_TEST_CA="$work/testca.pem" MCW_TEST_CONNECT="127.0.0.1:$1" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
+    app_pid=$!
+    wait_count "page load Finished" $((loads + 1)) 20
+}
+restart_app "$fport"
+# The local count alone, before the remote hub is added.
+sleep 3
+local_urgent="$(grep '^menu bar ' "$log" | tail -1 | tr -cd '0-9')"
+local_urgent="${local_urgent:-0}"
+
+# 21a. The clipboard is not trusted: not a pairing link, nothing is asked or sent.
+printf '%s' "https://evil.example.com/#pair=0123456789abcdef0123456789abcdef" >"$probe/clipboard"
+choose hub-add
+wait_for "^tell The clipboard does not hold a pairing link" 10
+grep -q '^ask ' "$log" && fail "asked for a link that is not a pairing link"
+# A pairing link, but the user says no: nothing is paired.
+link="$(mcb pair --mac 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["url"])')"
+case "$link" in "https://hub-a.test.ts.net/#pair="*) ;; *) fail "mc pair --mac: $link" ;; esac
+printf '%s\n' "$link" >"$probe/clipboard"
+echo no >"$probe/answer"
+choose hub-add
+wait_for "^ask Pair with the hub at hub-a.test.ts.net?" 10
+sleep 2
+grep -q '^hub added' "$log" && fail "paired after the user said no"
+[ "$(mcb auth list | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["sessions"]))')" = 0 ] || fail "a session on hub B after no"
+# Yes: paired, kept, and shown in the main window.
+echo yes >"$probe/answer"
+choose hub-add
+wait_for "^hub added $bkey hub-a.test.ts.net Remote Control\$" 15
+wait_for "^hub chosen $bkey\$" 5
+wait_for "page load Finished mc://$bkey/" 10
+mcb auth list | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["sessions"]
+assert len(s) == 1 and s[0]["client"] == "phone" and s[0]["label"] == "Mac", s' || fail "hub B's session for the app: $(mcb auth list)"
+# The list holds address, label and key only; no token anywhere in the app's files or logs.
+python3 -c '
+import json, sys
+l = json.load(open(sys.argv[1]))
+assert l == {"main": sys.argv[2], "remotes": [{"key": sys.argv[2], "host": "hub-a.test.ts.net", "label": "Remote Control"}]}, l' "$probe/hubs.json" "$bkey" || fail "hubs.json: $(cat "$probe/hubs.json")"
+if grep -Eq '[0-9a-f]{64}' "$probe/hubs.json" "$log" "$work/app.log"; then fail "something token-shaped in the app's files or logs"; fi
+
+# 21b. The remote page works through the app: its rows, its live stream, an action (recorded
+# on hub B as the Mac's).
+page "(function w(n) { const r = Array.from(document.querySelectorAll('#list .row')).find((r) => r.textContent.includes('Remote urgent question')); if (r) ($report)('remote ready ' + location.host + ' ' + document.title); else if (n < 100) setTimeout(() => w(n + 1), 100); else ($report)('remote not ready ' + document.body.innerText.slice(0, 200)); })(0);"
+wait_for "^remote ready $bkey " 15
+grep -q "^remote ready $bkey .*Remote Control" "$log" || fail "the remote page's title: $(grep '^remote ready' "$log")"
+bitem="$(printf '%s' '{"kind":"do","title":"Arrived over the stream","why":"live","urgency":{"level":"whenever"}}' | mcb item add | python3 -c 'import json, sys; print(json.load(sys.stdin)["item"]["id"])')"
+page "(function w(n) { if (Array.from(document.querySelectorAll('#list .row')).some((r) => r.textContent.includes('Arrived over the stream'))) ($report)('remote live'); else if (n < 100) setTimeout(() => w(n + 1), 100); })(0);"
+wait_for "^remote live" 15
+page "fetch('/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: crypto.randomUUID(), type: 'message', itemId: '$bitem', payload: { text: 'From the app' } }) }).then((r) => ($report)('remote event ' + r.status));"
+wait_for "^remote event " 10
+grep -qE "^remote event 20[01]\$" "$log" || fail "an action on the remote hub: $(grep '^remote event ' "$log")"
+mcb item show "$bitem" | python3 -c '
+import json, sys
+v = json.load(sys.stdin)
+d = [e.get("device") for e in v["events"] if e["type"] == "message"]
+assert d == ["mac"], d' || fail "the action's device on hub B: $(mcb item show "$bitem")"
+
+# 21c. What the remote page may not do (decided by its webview's hub, not by the page).
+page "const i = window.__TAURI_INTERNALS__; i.invoke('open_path', { path: '/etc/hosts' }).then(() => ($report)('rp opened'), (e) => ($report)('rp refused ' + e));"
+wait_for "^rp " 5
+grep -q "^rp refused " "$log" || fail "a remote page opened a local path: $(grep '^rp ' "$log")"
+for u in "https://example.net/ok" "https://www.example.net/also" "https://github.com/acme" "https://example.com/msg" "codex://threads/abc" "http://example.net/x"; do
+    page "window.__TAURI_INTERNALS__.invoke('open_link', { url: '$u', message: true }).then(() => ($report)('rl ok $u'), () => ($report)('rl refused $u'));"
+    wait_for "^rl [a-z]* $u\$" 5
+done
+for u in "https://example.net/ok" "https://www.example.net/also"; do
+    grep -qxF "rl ok $u" "$log" && grep -qxF "open_link $u" "$log" || fail "a link on hub B's list was refused: $u"
+done
+for u in "https://github.com/acme" "https://example.com/msg" "codex://threads/abc" "http://example.net/x"; do
+    grep -qxF "rl refused $u" "$log" || fail "a remote page opened $u"
+done
+# A local path in a remote hub's message stays text.
+printf '{"itemId":"%s","text":"See /etc/hosts and ~/notes/plan.md here."}' "$bitem" | mcb say >/dev/null
+page "(function w(n) { const r = Array.from(document.querySelectorAll('#list .row')).find((r) => r.textContent.includes('Arrived over the stream')); r.click(); setTimeout(function v(m) { const t = document.getElementById('card').innerText; if (t.includes('/etc/hosts')) ($report)('rpath links ' + document.querySelectorAll('#card .path-link').length); else if (m < 50) setTimeout(() => v(m + 1), 100); }, 300); })(0);"
+wait_for "^rpath links " 10
+grep -qx "rpath links 0" "$log" || fail "a remote hub's path became a link: $(grep '^rpath links ' "$log")"
+# Requests for another hub's origin, or for routes the page never makes, go nowhere.
+page "Promise.all([fetch('mc://localhost/events', { method: 'POST', mode: 'no-cors', body: '{}' }).catch(() => 0), fetch('/healthz').then((r) => r.status), fetch('/adapter').then((r) => r.status), fetch('/pair', { method: 'POST', body: '{}' }).then((r) => r.status), fetch('/stream', { method: 'POST', body: '{}' }).then((r) => r.status)]).then((x) => ($report)('rq ' + x.slice(1).join(' ')));"
+wait_for "^rq " 10
+grep -qx "rq 403 403 403 403" "$log" || fail "the remote page's other requests: $(grep '^rq ' "$log")"
+grep -q 'refused POST "/events": not this webview.s hub' "$work/app.log" || fail "a request for the local hub's origin from the remote page was not refused"
+# It cannot navigate to another hub's page.
+loads="$(grep -c 'page load Started' "$log")"
+page "location.href = 'mc://localhost/';"
+sleep 2
+[ "$(grep -c 'page load Started' "$log")" -eq "$loads" ] || fail "the remote page navigated to the local hub's page"
+
+# 21d. The menu-bar count is the total, the remote hub's urgent item included.
+want=$((local_urgent + 1))
+i=0
+until [ "$(grep '^menu bar ' "$log" | tail -1 | tr -cd '0-9')" = "$want" ]; do
+    i=$((i + 1))
+    [ "$i" -gt 250 ] && fail "the menu bar is not the total $want: $(grep '^menu bar ' "$log" | tail -3)"
+    sleep 0.1
+done
+
+# 21e. Choosing hubs: each page has its own origin and storage; the local one keeps its own.
+choose "hub:localhost"
+wait_for "^hub chosen localhost\$" 5
+wait_for "page load Finished mc://localhost/" 10
+page "localStorage.setItem('mcw-hub-check', 'local'); ($report)('rs set ' + location.host);"
+wait_for "^rs set localhost" 5
+grep -q "^check hub:localhost .* on\$" "$log" || fail "the menu does not tick the local hub: $(grep '^check hub:' "$log" | tail -2)"
+choose "hub:$bkey"
+wait_for "page load Finished mc://$bkey/" 10
+page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+wait_for "^rs remote " 5
+grep -qx "rs remote $bkey null" "$log" || fail "the remote page shares the local page's storage: $(grep '^rs remote ' "$log")"
+# The main window's hub is kept across a restart.
+restart_app "$fport"
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/" || fail "after a restart the main window is not the remote hub: $(grep 'page load Finished' "$log" | tail -1)"
+
+# 21f. Hub down, and a certificate that does not verify: the window says so and names it.
+kill "$front_pid"
+wait "$front_pid" 2>/dev/null || true
+page "location.reload();"
+sleep 3
+page "($report)('rdown ' + document.body.innerText.replace(/\s+/g, ' '));"
+wait_for "^rdown " 5
+grep -q "^rdown Hub down The Remote Control hub is not answering" "$log" || fail "remote hub down: $(grep '^rdown ' "$log")"
+restart_app "$oport"
+page "($report)('rbadcert ' + document.body.innerText.replace(/\s+/g, ' '));"
+wait_for "^rbadcert " 5
+grep -q "^rbadcert Hub not verified The connection to hub-a.test.ts.net did not verify" "$log" || fail "a certificate from another CA: $(grep '^rbadcert ' "$log")"
+
+# 21g. Remove hub: asked, then the hub and its token are gone and the main window is local.
+echo yes >"$probe/answer"
+loads="$(grep -c 'page load Finished' "$log")"
+choose "hub-remove:$bkey"
+wait_for "^ask Remove Remote Control (hub-a.test.ts.net)?" 5
+wait_for "^hub removed $bkey token true\$" 5
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/" || fail "after Remove the main window is not the local hub"
+python3 -c '
+import json, sys
+l = json.load(open(sys.argv[1]))
+assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
+kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
 echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound"

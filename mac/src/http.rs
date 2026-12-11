@@ -9,7 +9,7 @@
 use std::io;
 use std::path::Path;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 /// The most an answer (or one stream frame, a whole snapshot) may hold: far above any real
@@ -86,27 +86,57 @@ async fn send(
     ctype: Option<&str>,
     body: &[u8],
 ) -> io::Result<UnixStream> {
+    check_request(method, path)?;
+    let mut s = UnixStream::connect(sock).await?;
+    if !peer_is(&s, uid) {
+        return Err(io::Error::other(NotVerified));
+    }
+    write_request(&mut s, "localhost", &[], method, path, ctype, body).await?;
+    Ok(s)
+}
+
+/// A method and path that cannot split the request head.
+fn check_request(method: &str, path: &str) -> io::Result<()> {
     if path.contains(['\r', '\n', ' ']) || !path.starts_with('/') {
         return Err(bad("bad path"));
     }
     if !method.bytes().all(|b| b.is_ascii_uppercase()) || method.is_empty() {
         return Err(bad("bad method"));
     }
-    let mut s = UnixStream::connect(sock).await?;
-    if !peer_is(&s, uid) {
-        return Err(io::Error::other(NotVerified));
+    Ok(())
+}
+
+/// Writes one request (`Connection: close`) on `s`: `Host: host`, then `extra` headers, then
+/// the body's length and type. A header value with a line break is never sent: the request
+/// fails (for `extra`) or the type is left out.
+pub(crate) async fn write_request<S: AsyncWrite + Unpin>(
+    s: &mut S,
+    host: &str,
+    extra: &[(&str, &str)],
+    method: &str,
+    path: &str,
+    ctype: Option<&str>,
+    body: &[u8],
+) -> io::Result<()> {
+    check_request(method, path)?;
+    let line_safe = |v: &str| !v.contains(['\r', '\n']);
+    if !line_safe(host) || extra.iter().any(|(k, v)| !line_safe(k) || !line_safe(v)) {
+        return Err(bad("a header with a line break"));
     }
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
     );
-    if let Some(c) = ctype.filter(|c| !c.contains(['\r', '\n'])) {
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(c) = ctype.filter(|c| line_safe(c)) {
         head.push_str(&format!("Content-Type: {c}\r\n"));
     }
     head.push_str("\r\n");
     s.write_all(head.as_bytes()).await?;
     s.write_all(body).await?;
-    Ok(s)
+    s.flush().await
 }
 
 /// The response's headers, as received.
@@ -258,6 +288,11 @@ async fn request_as(
     body: &[u8],
 ) -> io::Result<Reply> {
     let s = send(sock, uid, method, path, ctype, body).await?;
+    read_reply(s).await
+}
+
+/// Reads a whole answer from `s`, to the end of the connection, within the limits.
+pub(crate) async fn read_reply<S: AsyncRead + Unpin>(s: S) -> io::Result<Reply> {
     let mut raw = Vec::new();
     let limit = (MAX_HEAD + MAX_BODY + 1) as u64;
     s.take(limit).read_to_end(&mut raw).await?;
@@ -277,8 +312,8 @@ async fn request_as(
 }
 
 /// An open response body, read a piece at a time.
-pub struct Body {
-    sock: UnixStream,
+pub struct Body<S = UnixStream> {
+    sock: S,
     raw: Vec<u8>,
     chunked: bool,
     /// Decoded bytes not yet handed out (the part after the last whole SSE frame).
@@ -286,7 +321,7 @@ pub struct Body {
     done: bool,
 }
 
-impl Body {
+impl<S: AsyncRead + Unpin> Body<S> {
     /// The next whole SSE frames (up to and including the last `\n\n` received), or None at
     /// the end. More than [`MAX_BODY`] unread is an error.
     pub async fn next_frames(&mut self) -> io::Result<Option<String>> {
@@ -325,7 +360,7 @@ impl Body {
 
 /// `POST path` with `{}`; the status, and the body to read as it arrives.
 pub async fn open_stream(sock: &Path, path: &str) -> io::Result<(u16, Body)> {
-    let mut s = send(
+    let s = send(
         sock,
         my_uid(),
         "POST",
@@ -334,6 +369,11 @@ pub async fn open_stream(sock: &Path, path: &str) -> io::Result<(u16, Body)> {
         b"{}",
     )
     .await?;
+    read_stream(s).await
+}
+
+/// Reads a stream's response head from `s`: the status, and the body to read as it arrives.
+pub(crate) async fn read_stream<S: AsyncRead + Unpin>(mut s: S) -> io::Result<(u16, Body<S>)> {
     let mut raw = Vec::new();
     let (status, headers, at) = loop {
         if let Some(h) = parse_head(&raw) {

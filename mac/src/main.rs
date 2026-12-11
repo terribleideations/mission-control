@@ -31,11 +31,15 @@
 compile_error!("release builds need the custom-protocol feature (on by default; see Cargo.toml)");
 
 mod alerts;
+mod dialog;
 mod http;
+mod hubs;
+mod keychain;
 mod menu;
 mod paths;
 #[cfg(debug_assertions)]
 mod probe;
+mod remote;
 mod route;
 mod settings;
 mod shortcut;
@@ -51,7 +55,6 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::image::Image;
 use tauri::ipc::Channel;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::utils::config::BackgroundThrottlingPolicy;
 use tauri::webview::PageLoadEvent;
@@ -59,7 +62,13 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
-const PAGE: &str = "mc://localhost/";
+/// A hub's page: `mc://localhost/` for the local hub (its origin as it always was), and
+/// `mc://<key>/` for a remote hub, an origin of its own.
+fn page_url(key: &str) -> tauri::Url {
+    format!("mc://{key}/")
+        .parse()
+        .unwrap_or_else(|_| "mc://localhost/".parse().unwrap())
+}
 
 /// The hub's socket, in the store's folder from the settings (`MC_STATE_DIR` over the file's
 /// `state_dir`, as in `mc`).
@@ -74,7 +83,12 @@ fn app_name() -> &'static str {
 
 /// One of the pages below, with the app's name in it.
 fn named(page: &str) -> String {
-    page.replace("Mission Control", &escape_html(app_name()))
+    named_for(page, app_name())
+}
+
+/// One of the pages below, with `name` (a remote hub's label) in it.
+fn named_for(page: &str, name: &str) -> String {
+    page.replace("Mission Control", &escape_html(name))
 }
 
 fn escape_html(s: &str) -> String {
@@ -117,6 +131,24 @@ const TOO_LARGE: &str = "<!doctype html><html lang=en><meta charset=utf-8>\
 the page cannot show it. This is a fault in the hub's answer, not a network problem. Trying \
 again every 30 seconds.</p></body></html>";
 
+/// What the window shows for a remote hub whose token is not in the Keychain.
+const NO_PAIRING: &str = "<!doctype html><html lang=en><meta charset=utf-8>\
+<title>Mission Control</title><body><h1>Not paired</h1><p>This Mac has no pairing for \
+Mission Control. Remove the hub in the menu-bar menu, then add it again from a new link \
+(<code>mc pair --mac</code> on the other Mac).</p></body></html>";
+
+/// What the window shows when a remote hub's certificate did not verify for its name: nothing
+/// was sent to it.
+fn remote_not_verified(host: &str) -> String {
+    format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta http-equiv=refresh content=2>\
+<title>Mission Control</title><body><h1>Hub not verified</h1><p>The connection to {} did not \
+verify (its certificate is not valid for that name), so nothing was sent. Trying again every 2 \
+seconds.</p></body></html>",
+        escape_html(host)
+    )
+}
+
 /// Set when an answer was too large: the next load of the page shows [`TOO_LARGE`] instead
 /// (once), rather than loading the page into the same failure again and again.
 static TOO_LARGE_SEEN: AtomicBool = AtomicBool::new(false);
@@ -125,8 +157,13 @@ static TOO_LARGE_SEEN: AtomicBool = AtomicBool::new(false);
 fn too_large(app: &AppHandle) {
     log("an answer from the hub was too large");
     TOO_LARGE_SEEN.store(true, Ordering::SeqCst);
+    reload_main(app);
+}
+
+/// The main window loads its hub's page again (the views above reload until it answers).
+fn reload_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.navigate(PAGE.parse().unwrap());
+        let _ = w.navigate(page_url(&app.state::<Hubs>().main()));
     }
 }
 
@@ -148,13 +185,247 @@ fn log(msg: &str) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The hubs (slice 16)
+
+/// The hubs: the list (kept in `hubs.json`), each remote hub's link hosts as its own page shell
+/// gave them, and the tokens read from the Keychain in this run (so the Keychain is asked once
+/// per hub per run; never written anywhere else).
+#[derive(Default)]
+struct Hubs {
+    list: Mutex<hubs::List>,
+    path: Option<PathBuf>,
+    links: Mutex<HashMap<String, Vec<String>>>,
+    tokens: Mutex<HashMap<String, String>>,
+}
+
+impl Hubs {
+    fn load(path: Option<PathBuf>) -> Hubs {
+        let list = path.as_deref().map(hubs::List::load).unwrap_or_default();
+        Hubs {
+            list: Mutex::new(list),
+            path,
+            ..Hubs::default()
+        }
+    }
+
+    /// The hub the main window shows.
+    fn main(&self) -> String {
+        self.list.lock().unwrap().main.clone()
+    }
+
+    fn list(&self) -> hubs::List {
+        self.list.lock().unwrap().clone()
+    }
+
+    fn remote(&self, key: &str) -> Option<hubs::Remote> {
+        self.list.lock().unwrap().remote(key).cloned()
+    }
+
+    /// Changes the list and keeps it. A failure to write is logged; the change holds for this
+    /// run.
+    fn change<T>(&self, f: impl FnOnce(&mut hubs::List) -> T) -> T {
+        let mut l = self.list.lock().unwrap();
+        let out = f(&mut l);
+        if let Some(p) = &self.path
+            && let Err(e) = l.save(p)
+        {
+            log(&format!("{}: {e}", p.display()));
+        }
+        out
+    }
+
+    /// The remote hub `key`'s token: from this run's memory, else the Keychain.
+    fn token(&self, key: &str) -> Option<String> {
+        if let Some(t) = self.tokens.lock().unwrap().get(key) {
+            return Some(t.clone());
+        }
+        let t = keychain::token(key)?;
+        self.tokens.lock().unwrap().insert(key.to_string(), t.clone());
+        Some(t)
+    }
+
+    fn links(&self, key: &str) -> Vec<String> {
+        self.links
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The hub a webview belongs to, by its label (never by anything its page says): the main
+/// window's is the hub chosen for it.
+fn hub_of(app: &AppHandle, label: &str) -> Option<String> {
+    (label == "main").then(|| app.state::<Hubs>().main())
+}
+
+/// The hub of the page in `w`: its webview's hub, and only while the document in it is that
+/// hub's page (a page left over from before a switch has none).
+fn page_hub(w: &tauri::WebviewWindow) -> Option<String> {
+    let hub = hub_of(w.app_handle(), w.label())?;
+    let url = w.url().ok()?;
+    (url.scheme() == "mc" && url.host_str() == Some(hub.as_str())).then_some(hub)
+}
+
+/// Whether `hub` is showing: the hub chosen in the main window, whether that window is in
+/// front, behind or closed. Every other hub is quiet.
+fn showing(app: &AppHandle, hub: &str) -> bool {
+    app.state::<Hubs>().main() == hub
+}
+
+/// Whether the page in `w` may make a sound, speak or notify: its hub is showing. A call from
+/// any other page is dropped (and logged as `<what> dropped`).
+fn page_showing(w: &tauri::WebviewWindow, what: &str) -> bool {
+    let ok = page_hub(w).is_some_and(|h| showing(w.app_handle(), &h));
+    if !ok {
+        log(&format!("{what} dropped: its hub is not showing"));
+        #[cfg(debug_assertions)]
+        probe::write(&format!("{what} dropped"));
+    }
+    ok
+}
+
+/// The main window shows `key`'s page (already showing it: it is only brought forward).
+fn choose_hub(app: &AppHandle, key: &str) {
+    let hubs = app.state::<Hubs>();
+    let changed = hubs.change(|l| {
+        if l.key(key).is_none() || l.main == key {
+            return false;
+        }
+        l.main = key.to_string();
+        true
+    });
+    log(&format!("hub chosen {key} (changed {changed})"));
+    #[cfg(debug_assertions)]
+    probe::write(&format!("hub chosen {key}"));
+    if changed {
+        reload_main(app);
+        menu::refresh(app);
+    }
+    show_window(app);
+}
+
+/// Only one "Add hub" at a time.
+static ADDING: AtomicBool = AtomicBool::new(false);
+
+/// "Add hub from copied link": reads the link from the clipboard (not trusted: it must be a
+/// pairing link to a tailnet name), shows the host it is about to pair with and asks, then
+/// exchanges the code for a token, keeps the token in the Keychain and the hub in the list, and
+/// shows it in the main window.
+fn add_hub(app: &AppHandle) {
+    if ADDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let asked = tauri::async_runtime::spawn_blocking(|| {
+            let Some(link) = hubs::parse_pair_link(&dialog::clipboard()) else {
+                dialog::tell(
+                    "The clipboard does not hold a pairing link. On the other Mac, run \
+                     mc pair --mac and copy the link it prints, then choose Add hub again \
+                     within a minute.",
+                );
+                return None;
+            };
+            let ok = dialog::confirm(
+                &format!(
+                    "Pair with the hub at {}?\n\nOnly go on if you just ran mc pair --mac on \
+                     that Mac.",
+                    link.host
+                ),
+                "Pair",
+            );
+            ok.then_some(link)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(link) = asked {
+            let r = pair_hub(&app, &link).await;
+            if let Err(why) = &r {
+                let host = link.host.clone();
+                let why = why.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    dialog::tell(&format!("Not added: {host}. {why}"))
+                })
+                .await;
+            }
+        }
+        ADDING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// The pairing itself, once the user said yes.
+async fn pair_hub(app: &AppHandle, link: &hubs::PairLink) -> Result<(), String> {
+    let token = remote::pair(&link.host, &link.code)
+        .await
+        .map_err(|e| e.to_string())?;
+    let key = hubs::key_for(&link.host);
+    keychain::save(&key, &token)?;
+    let hubs = app.state::<Hubs>();
+    hubs.tokens.lock().unwrap().insert(key.clone(), token);
+    // Its name, from its own page; the tailnet name's first part if the page gives none.
+    let shell = remote::shell(&link.host).await.unwrap_or_default();
+    let label = shell
+        .name
+        .unwrap_or_else(|| link.host.split('.').next().unwrap_or("Hub").to_string());
+    hubs.links.lock().unwrap().insert(key.clone(), shell.link_hosts);
+    hubs.change(|l| l.add(&link.host, &label));
+    log(&format!("hub added {key} {} {label:?}", link.host));
+    #[cfg(debug_assertions)]
+    probe::write(&format!("hub added {key} {} {label}", link.host));
+    menu::refresh(app);
+    choose_hub(app, &key);
+    Ok(())
+}
+
+/// "Remove hub" for `key`: asks, then forgets the hub and deletes its token. The main window
+/// goes back to the local hub if it showed it. (The other Mac's hub keeps the session until it
+/// is revoked there: `mc auth revoke`.)
+fn remove_hub(app: &AppHandle, key: &str) {
+    let Some(r) = app.state::<Hubs>().remote(key) else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let ok = dialog::confirm(
+            &format!(
+                "Remove {} ({})?\n\nThis Mac forgets the hub and its pairing.",
+                r.label, r.host
+            ),
+            "Remove",
+        );
+        if !ok {
+            return;
+        }
+        let hubs = app.state::<Hubs>();
+        let was_main = hubs.main() == r.key;
+        hubs.change(|l| l.remove(&r.key));
+        hubs.tokens.lock().unwrap().remove(&r.key);
+        hubs.links.lock().unwrap().remove(&r.key);
+        let forgot = keychain::forget(&r.key);
+        log(&format!("hub removed {} (token deleted {forgot})", r.key));
+        #[cfg(debug_assertions)]
+        probe::write(&format!("hub removed {} token {forgot}", r.key));
+        menu::refresh(&app);
+        if was_main {
+            reload_main(&app);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
 // The scheme
 
-/// One page request, forwarded to the hub as it came (method, path and query, body, its
-/// Content-Type), and the hub's answer returned as it is. Only the requests the page makes are
-/// forwarded ([`route::allowed`]); anything else gets 403 and never reaches the socket.
+/// One page request, forwarded to its hub as it came (method, path and query, body, its
+/// Content-Type), and the hub's answer returned as it is. The hub is the one the asking webview
+/// belongs to (`label`), and the request must be for that hub's own origin; a request for any
+/// other gets 403 and goes nowhere. Only the requests the page makes are forwarded
+/// ([`route::allowed`], [`route::allowed_remote`]); anything else gets 403 too.
 async fn forward(
     app: &AppHandle,
+    label: &str,
     req: tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
     let path = req
@@ -163,8 +434,18 @@ async fn forward(
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".into());
     let method = req.method().as_str().to_string();
-    if !route::allowed(&method, req.uri().host(), &path) {
-        let shown: String = path.chars().take(80).collect();
+    let shown: String = path.chars().take(80).collect();
+    let Some(hub) = hub_of(app, label).filter(|h| req.uri().host() == Some(h.as_str())) else {
+        log(&format!("refused {method} {shown:?}: not this webview's hub"));
+        return error_response(403, "not this window's hub");
+    };
+    let local = hub == hubs::LOCAL;
+    let ok = if local {
+        route::allowed(&method, req.uri().host(), &path)
+    } else {
+        route::allowed_remote(&method, &path)
+    };
+    if !ok {
         log(&format!("refused {method} {shown:?}: not a page request"));
         return error_response(403, "not a page request");
     }
@@ -173,7 +454,7 @@ async fn forward(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    if let Some(why) = &settings::get().1 {
+    if local && let Some(why) = &settings::get().1 {
         return if method == "GET" && path == "/" {
             html_page(&named(&settings_wrong(why)))
         } else {
@@ -183,30 +464,14 @@ async fn forward(
     if method == "GET" && path == "/" && TOO_LARGE_SEEN.swap(false, Ordering::SeqCst) {
         return html_page(&named(TOO_LARGE));
     }
+    if !local {
+        return forward_remote(app, &hub, &method, &path, ctype.as_deref(), req.body()).await;
+    }
     let sock = socket();
     let sent = http::request(&sock, &method, &path, ctype.as_deref(), req.body());
-    let r = match tokio::time::timeout(DEADLINE, sent).await {
-        Ok(r) => r,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "no answer in time",
-        )),
-    };
+    let r = within(DEADLINE, sent).await;
     match r {
-        Ok(r) => {
-            let mut b = tauri::http::Response::builder().status(r.status);
-            for (k, v) in &r.headers {
-                let k = k.to_ascii_lowercase();
-                if !matches!(
-                    k.as_str(),
-                    "transfer-encoding" | "connection" | "content-length" | "keep-alive"
-                ) {
-                    b = b.header(k, v);
-                }
-            }
-            b.body(r.body)
-                .unwrap_or_else(|_| error_response(502, "bad answer"))
-        }
+        Ok(r) => answer(r, None),
         Err(e) => {
             let unverified = http::is_not_verified(&e);
             log(&format!("{method} {path}: {e}"));
@@ -220,6 +485,96 @@ async fn forward(
                 } else {
                     HUB_DOWN
                 }))
+            } else if unverified {
+                error_response(502, "hub not verified")
+            } else {
+                error_response(502, "hub down")
+            }
+        }
+    }
+}
+
+/// `f` within `d`, or a timeout error.
+async fn within<T>(
+    d: Duration,
+    f: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(d, f).await.unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "no answer in time",
+        ))
+    })
+}
+
+/// The hub's answer as the page gets it: its headers but the connection's own, and for a
+/// remote hub (`csp` rewriting) its CSP with the window's IPC let in ([`remote::window_csp`]).
+fn answer(r: http::Reply, csp: Option<fn(&str) -> String>) -> tauri::http::Response<Vec<u8>> {
+    let mut b = tauri::http::Response::builder().status(r.status);
+    for (k, v) in &r.headers {
+        let k = k.to_ascii_lowercase();
+        if matches!(
+            k.as_str(),
+            "transfer-encoding" | "connection" | "content-length" | "keep-alive"
+        ) {
+            continue;
+        }
+        match (k.as_str(), csp) {
+            ("content-security-policy", Some(f)) => b = b.header(k, f(v)),
+            _ => b = b.header(k, v),
+        }
+    }
+    b.body(r.body)
+        .unwrap_or_else(|_| error_response(502, "bad answer"))
+}
+
+/// A page request for the remote hub `key`, over HTTPS with its token.
+async fn forward_remote(
+    app: &AppHandle,
+    key: &str,
+    method: &str,
+    path: &str,
+    ctype: Option<&str>,
+    body: &[u8],
+) -> tauri::http::Response<Vec<u8>> {
+    let hubs = app.state::<Hubs>();
+    let Some(hub) = hubs.remote(key) else {
+        return error_response(403, "not a hub");
+    };
+    let page = method == "GET" && path == "/";
+    let Some(token) = hubs.token(key) else {
+        log(&format!("{method} {path} for {key}: no pairing in the Keychain"));
+        return if page {
+            html_page(&named_for(NO_PAIRING, &hub.label))
+        } else {
+            error_response(502, "not paired")
+        };
+    };
+    let sent = remote::request(&hub.host, Some(&token), method, path, ctype, body);
+    match within(DEADLINE, sent).await {
+        Ok(r) => {
+            if page && r.status == 200 {
+                let shell = remote::read_shell(&String::from_utf8_lossy(&r.body));
+                hubs.links
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), shell.link_hosts);
+            }
+            answer(r, Some(remote::window_csp))
+        }
+        Err(e) => {
+            log(&format!("{method} {path} for {key}: {e}"));
+            let unverified = remote::is_not_verified(&e);
+            if http::is_too_large(&e) {
+                too_large(app);
+                return error_response(502, "answer too large");
+            }
+            if page {
+                if unverified {
+                    html_page(&remote_not_verified(&hub.host))
+                } else {
+                    html_page(&named_for(HUB_DOWN, &hub.label))
+                }
             } else if unverified {
                 error_response(502, "hub not verified")
             } else {
@@ -275,7 +630,39 @@ struct Opened {
 /// How long the hub may take to answer `POST /stream` with its head.
 const STREAM_HEAD_DEADLINE: Duration = Duration::from_secs(15);
 
-/// Opens `POST /stream` on the socket and pushes its text to `on_frame`, whole SSE frames at a
+/// An open stream: from the local hub's socket, or from a remote hub over HTTPS.
+enum Frames {
+    Local(http::Body),
+    Remote(http::Body<remote::Stream>),
+}
+
+impl Frames {
+    async fn next_frames(&mut self) -> std::io::Result<Option<String>> {
+        match self {
+            Frames::Local(b) => b.next_frames().await,
+            Frames::Remote(b) => b.next_frames().await,
+        }
+    }
+}
+
+/// Opens `POST /stream` on `hub`.
+async fn open_frames(app: &AppHandle, hub: &str) -> std::io::Result<(u16, Frames)> {
+    if hub == hubs::LOCAL {
+        let (status, b) = http::open_stream(&socket(), "/stream").await?;
+        return Ok((status, Frames::Local(b)));
+    }
+    let hubs = app.state::<Hubs>();
+    let r = hubs
+        .remote(hub)
+        .ok_or_else(|| std::io::Error::other("not a hub"))?;
+    let token = hubs
+        .token(hub)
+        .ok_or_else(|| std::io::Error::other("not paired"))?;
+    let (status, b) = remote::open_stream(&r.host, &token).await?;
+    Ok((status, Frames::Remote(b)))
+}
+
+/// Opens `POST /stream` on the page's hub and pushes its text to `on_frame`, whole SSE frames at a
 /// time, until it ends; dropping the channel then tells the page. If the hub cannot be
 /// reached, the window goes to the "Hub down" view, which reloads until the hub is back.
 ///
@@ -288,9 +675,9 @@ async fn stream_open(
     streams: tauri::State<'_, Streams>,
     on_frame: Channel<String>,
 ) -> Result<Opened, String> {
-    if window.label() != "main" {
-        return Err("not the window".into());
-    }
+    let Some(hub) = page_hub(&window) else {
+        return Err("not a hub's page".into());
+    };
     let document = streams.document.load(Ordering::SeqCst);
     let id = streams.next.fetch_add(1, Ordering::Relaxed);
     let (go, ready) = tokio::sync::oneshot::channel::<()>();
@@ -302,17 +689,7 @@ async fn stream_open(
         if ready.await.is_err() {
             return;
         }
-        let opened = tokio::time::timeout(
-            STREAM_HEAD_DEADLINE,
-            http::open_stream(&socket(), "/stream"),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "no stream head in time",
-            ))
-        });
+        let opened = within(STREAM_HEAD_DEADLINE, open_frames(&app, &hub)).await;
         let mut body = match opened {
             Ok((status, body)) => {
                 if head_tx.send(Ok(status)).is_err() {
@@ -367,10 +744,10 @@ async fn stream_open(
                 if http::is_too_large(&e) {
                     too_large(window.app_handle());
                 } else {
-                    let _ = window.navigate(PAGE.parse().unwrap());
+                    reload_main(window.app_handle());
                 }
             }
-            Err(if http::is_not_verified(&e) {
+            Err(if http::is_not_verified(&e) || remote::is_not_verified(&e) {
                 "hub not verified".into()
             } else {
                 "hub down".into()
@@ -406,12 +783,19 @@ fn open_command(url: &str) -> std::process::Command {
     c
 }
 
-/// Opens a link outside the window, if it is one the page may show: an item's labelled link
-/// by the allowlist ([`route::link_allowed`]), a link in a message (`message`) by the message
-/// rule ([`route::message_link_allowed`]).
+/// Opens a link outside the window, if it is one the page may show. On the local hub's page:
+/// an item's labelled link by the allowlist ([`route::link_allowed`]), a link in a message
+/// (`message`) by the message rule ([`route::message_link_allowed`]). On a remote hub's page:
+/// only https to a host on that hub's own list ([`route::remote_link_allowed`]), whatever the
+/// page says the link is.
 #[tauri::command]
-fn open_link(url: String, message: Option<bool>) -> Result<(), String> {
-    let ok = if message == Some(true) {
+fn open_link(window: tauri::WebviewWindow, url: String, message: Option<bool>) -> Result<(), String> {
+    let Some(hub) = page_hub(&window) else {
+        return Err("not a hub's page".into());
+    };
+    let ok = if hub != hubs::LOCAL {
+        route::remote_link_allowed(&url, &window.state::<Hubs>().links(&hub))
+    } else if message == Some(true) {
         route::message_link_allowed(&url)
     } else {
         route::link_allowed(&url)
@@ -432,9 +816,15 @@ fn open_link(url: String, message: Option<bool>) -> Result<(), String> {
 
 /// Opens a local path written in a message, by what is there ([`paths`]): a folder in Finder,
 /// a picture or PDF in its default app, a text file in the text editor, anything else shown in
-/// Finder. Nothing is ever run. The error says why in words ("not found").
+/// Finder. Nothing is ever run. The error says why in words ("not found"). Only the local
+/// hub's page may: a remote hub's paths are the other Mac's.
 #[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
+fn open_path(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    if page_hub(&window).as_deref() != Some(hubs::LOCAL) {
+        #[cfg(debug_assertions)]
+        probe::write("open_path refused: not the local hub's page");
+        return Err("not on this Mac: the path is on the other hub's Mac".into());
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "no home folder".to_string())?;
@@ -472,14 +862,23 @@ fn probing() -> bool {
 /// its rule (once per alert); this posts it, once per alert (item and `alertedAt`) in this run,
 /// and keeps which item it was for. A page from before `alertedAt` was sent counts each item
 /// once, as before.
+///
+/// A page whose hub is not showing notifies nothing (slice 16).
 #[tauri::command]
 fn notify(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     notified: tauri::State<'_, alerts::Registry>,
     item_id: String,
     title: String,
     alerted_at: Option<String>,
 ) -> Result<(), String> {
+    if !page_showing(&window, "notify") {
+        return Ok(());
+    }
+    let Some(hub) = page_hub(&window) else {
+        return Ok(());
+    };
     if !alerts::valid_item_id(&item_id) {
         return Err("not an item id".into());
     }
@@ -487,7 +886,7 @@ fn notify(
     if !at.is_empty() && !alerts::valid_alert_time(&at) {
         return Err("not an alert time".into());
     }
-    let Some(id) = notified.record(&item_id, &at) else {
+    let Some(id) = notified.record(&hub, &item_id, &at) else {
         return Ok(());
     };
     let text = alerts::title(&item_id, &title);
@@ -503,43 +902,51 @@ fn notify(
         .title(text)
         .body(alerts::BODY)
         .show();
-    log(&format!("notification {id} for {item_id}: {r:?}"));
+    log(&format!("notification {id} for {hub} {item_id}: {r:?}"));
     r.map_err(|e| e.to_string())
 }
 
-/// A click on notification `id`: the window comes forward with its item's card open (just the
-/// window when the item is not known: a notification from an earlier run).
+/// A click on notification `id`: the window comes forward with its item's card open, on the
+/// item's own hub (just the window when the item is not known: a notification from an earlier
+/// run).
 fn notification_clicked(app: &AppHandle, id: Option<i32>) {
     let item = id.and_then(|id| app.state::<alerts::Registry>().item(id));
     #[cfg(debug_assertions)]
     probe::write(&format!(
-        "[{}] notification {id:?} clicked: {item:?}",
-        probe::now_ms()
+        "[{}] notification {id:?} clicked: {:?}",
+        probe::now_ms(),
+        item.as_ref().map(|(_, i)| i)
     ));
     match item {
-        Some(item) => open_item(app, &item),
+        Some((hub, item)) => open_item(app, &hub, &item),
         None => show_window(app),
     }
 }
 
-/// The item a notification click asked for, until the page takes it.
+/// The item a notification click asked for, and its hub, until that hub's page takes it.
 #[derive(Default)]
-struct PendingOpen(Mutex<Option<String>>);
+struct PendingOpen(Mutex<Option<(String, String)>>);
 
 impl PendingOpen {
-    fn set(&self, item: &str) {
-        *self.0.lock().unwrap() = Some(item.to_string());
+    fn set(&self, hub: &str, item: &str) {
+        *self.0.lock().unwrap() = Some((hub.to_string(), item.to_string()));
     }
 
-    /// The item waiting to be opened; it stays until the page says it has opened it.
-    fn peek(&self) -> Option<String> {
-        self.0.lock().unwrap().clone()
+    /// The item waiting to be opened on `hub`; it stays until the page says it has opened it.
+    fn peek(&self, hub: &str) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(h, _)| h == hub)
+            .map(|(_, i)| i.clone())
     }
 
-    /// The page has opened `item`: it is no longer waiting (unless a newer click replaced it).
-    fn ack(&self, item: &str) {
+    /// `hub`'s page has opened `item`: it is no longer waiting (unless a newer click replaced
+    /// it).
+    fn ack(&self, hub: &str, item: &str) {
         let mut p = self.0.lock().unwrap();
-        if p.as_deref() == Some(item) {
+        if p.as_ref().is_some_and(|(h, i)| h == hub && i == item) {
             *p = None;
         }
     }
@@ -548,25 +955,38 @@ impl PendingOpen {
 /// The page asks for the item to open: when told to, and once it has its first state, so a
 /// click that came while the page was loading (or the hub was down) is not lost. It stays
 /// until [`ack_pending_open`]: a page that goes away before opening it leaves it for the next.
+/// Only the page of the item's own hub gets it.
 #[tauri::command]
-fn take_pending_open(pending: tauri::State<'_, PendingOpen>) -> Option<String> {
-    pending.peek()
+fn take_pending_open(
+    window: tauri::WebviewWindow,
+    pending: tauri::State<'_, PendingOpen>,
+) -> Option<String> {
+    pending.peek(&page_hub(&window)?)
 }
 
 /// The page has opened `item` (from [`take_pending_open`]).
 #[tauri::command]
-fn ack_pending_open(pending: tauri::State<'_, PendingOpen>, item: String) {
-    pending.ack(&item);
+fn ack_pending_open(
+    window: tauri::WebviewWindow,
+    pending: tauri::State<'_, PendingOpen>,
+    item: String,
+) {
+    if let Some(hub) = page_hub(&window) {
+        pending.ack(&hub, &item);
+    }
 }
 
-/// Brings the window forward with `item`'s card open, through the page's own way in (the alert
-/// banner's Open). A closed or unknown item leaves the list on screen.
-fn open_item(app: &AppHandle, item: &str) {
-    show_window(app);
-    if !alerts::valid_item_id(item) {
+/// Brings the window forward with `hub`'s `item` card open, through the page's own way in (the
+/// alert banner's Open), switching the main window to that hub first if need be. A closed or
+/// unknown item leaves the list on screen.
+fn open_item(app: &AppHandle, hub: &str, item: &str) {
+    if !alerts::valid_item_id(item) || app.state::<Hubs>().list().key(hub).is_none() {
+        show_window(app);
         return;
     }
-    app.state::<PendingOpen>().set(item);
+    app.state::<PendingOpen>().set(hub, item);
+    // Another hub's page takes it once it has loaded and has its first state.
+    choose_hub(app, hub);
     if let Some(w) = app.get_webview_window("main") {
         // A page that is not ready yet takes it when it is.
         let _ = w.eval("if (typeof window.mcPendingOpen === 'function') window.mcPendingOpen();");
@@ -576,33 +996,105 @@ fn open_item(app: &AppHandle, item: &str) {
 // ---------------------------------------------------------------------------------------------
 // Counts in the menu bar and the Dock
 
-/// The menu bar's text and the Dock badge, from `/state`: the urgent count (blank at zero),
-/// "!" when the channel is off or an event is stuck, "–" when the hub is down.
+/// One hub's part of the counts, from its `/state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Count {
+    urgent: i64,
+    /// The channel is off or an event is stuck.
+    problem: bool,
+}
+
+fn read_count(body: &[u8]) -> Count {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let urgent = v["header"]["urgent"].as_i64().unwrap_or(0);
+    let stuck = v["stuck"].as_array().is_some_and(|a| !a.is_empty());
+    let off = v["channel"]["state"].as_str() == Some("off") || v["channel"].as_str() == Some("off");
+    Count {
+        urgent,
+        problem: stuck || off,
+    }
+}
+
+/// The menu bar's text and the Dock badge from every hub's count (`None`: it did not answer):
+/// the urgent total across the hubs that answered (blank at zero), "!" when any of them has
+/// the channel off or an event stuck, "–" when none answered.
+fn total(counts: &[Option<Count>]) -> (String, Option<i64>) {
+    let up: Vec<Count> = counts.iter().flatten().copied().collect();
+    if up.is_empty() {
+        return ("–".to_string(), None);
+    }
+    let urgent: i64 = up.iter().map(|c| c.urgent).sum();
+    let mut t = if urgent > 0 {
+        urgent.to_string()
+    } else {
+        String::new()
+    };
+    if up.iter().any(|c| c.problem) {
+        t.push('!');
+    }
+    (t, (urgent > 0).then_some(urgent))
+}
+
+/// How often a remote hub's `/state` is read for the counts: often enough for a count, far
+/// less than the local hub's 2 s (each read is an HTTPS request across the tailnet).
+const REMOTE_COUNT_EVERY: Duration = Duration::from_secs(10);
+
+/// Each remote hub's last count (`None`: it did not answer), kept by [`remote_counts_loop`].
+#[derive(Default)]
+struct RemoteCounts(Mutex<HashMap<String, Option<Count>>>);
+
+/// Reads each remote hub's `/state` every [`REMOTE_COUNT_EVERY`], with its token.
+fn remote_counts_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let hubs = app.state::<Hubs>();
+            let list = hubs.list();
+            let mut fresh = HashMap::new();
+            for r in &list.remotes {
+                let count = match hubs.token(&r.key) {
+                    Some(t) => {
+                        let sent = remote::request(&r.host, Some(&t), "GET", "/state", None, &[]);
+                        match within(DEADLINE, sent).await {
+                            Ok(a) if a.status == 200 => Some(read_count(&a.body)),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                fresh.insert(r.key.clone(), count);
+            }
+            *app.state::<RemoteCounts>().0.lock().unwrap() = fresh;
+            tokio::time::sleep(REMOTE_COUNT_EVERY).await;
+        }
+    });
+}
+
+/// The menu bar's text and the Dock badge, every 2 s: the local hub's `/state` read then, and
+/// each remote hub's last count ([`total`]).
 fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
     tauri::async_runtime::spawn(async move {
         let mut last: Option<String> = None;
         loop {
-            let (title, badge) = match http::request(&socket(), "GET", "/state", None, &[]).await {
-                Ok(r) if r.status == 200 => {
-                    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or_default();
-                    let urgent = v["header"]["urgent"].as_i64().unwrap_or(0);
-                    let stuck = v["stuck"].as_array().is_some_and(|a| !a.is_empty());
-                    let off = v["channel"]["state"].as_str() == Some("off")
-                        || v["channel"].as_str() == Some("off");
-                    let mut t = if urgent > 0 {
-                        urgent.to_string()
-                    } else {
-                        String::new()
-                    };
-                    if stuck || off {
-                        t.push('!');
-                    }
-                    (t, (urgent > 0).then_some(urgent))
-                }
-                _ => ("–".to_string(), None),
+            let local = match http::request(&socket(), "GET", "/state", None, &[]).await {
+                Ok(r) if r.status == 200 => Some(read_count(&r.body)),
+                _ => None,
             };
+            let mut counts = vec![local];
+            {
+                let remotes = app.state::<RemoteCounts>();
+                let remotes = remotes.0.lock().unwrap();
+                let list = app.state::<Hubs>().list();
+                counts.extend(
+                    list.remotes
+                        .iter()
+                        .map(|r| remotes.get(&r.key).copied().flatten()),
+                );
+            }
+            let (title, badge) = total(&counts);
             if last.as_deref() != Some(title.as_str()) {
                 log(&format!("menu bar: {title:?}, badge {badge:?}"));
+                #[cfg(debug_assertions)]
+                probe::write(&format!("menu bar {title:?}"));
                 if let Some(tray) = &tray {
                     let _ = tray.set_title(Some(title.as_str()));
                 }
@@ -638,6 +1130,18 @@ fn really_show(app: &AppHandle) {
 
 /// The menu-bar icon: the settings' face, else the built-in mark. A face that cannot be read
 /// as a picture is logged and the mark used.
+/// The menu-bar item, once it exists (none in probe mode), so its menu can be built again.
+#[derive(Default)]
+struct TrayHold(Mutex<Option<TrayIcon>>);
+
+/// What the menu-bar menu keeps across rebuilds: the shortcut's failure line, and whether Show
+/// carries the shortcut.
+#[derive(Default)]
+struct TrayParts {
+    failed: Option<String>,
+    accel: bool,
+}
+
 fn tray_icon() -> tauri::Result<Image<'static>> {
     if let Some(face) = &settings::get().0.face {
         match std::fs::read(face)
@@ -670,10 +1174,14 @@ fn main() {
         .manage(alerts::Registry::default())
         .manage(PendingOpen::default())
         .manage(Arc::new(speech::Speech::default()))
+        .manage(TrayHold::default())
+        .manage(RemoteCounts::default())
         .register_asynchronous_uri_scheme_protocol("mc", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
+            // Which webview asked: its hub decides where the request may go.
+            let label = ctx.webview_label().to_string();
             tauri::async_runtime::spawn(async move {
-                responder.respond(forward(&app, req).await);
+                responder.respond(forward(&app, &label, req).await);
             });
         });
     #[cfg(debug_assertions)]
@@ -710,16 +1218,24 @@ fn main() {
             let probing = probing();
             // The sound's switch, as the prefs file has it (on at first).
             app.manage(sound::Sound::load(sound::prefs_path(&handle)));
+            // The hubs, as the list has them (the local hub alone at first).
+            app.manage(Hubs::load(hubs::path(&handle)));
+            let first = app.state::<Hubs>().main();
             // Probe mode (tests) shows nothing: no Dock icon, no menu bar item, a hidden window.
             if probing {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
             let window =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::CustomProtocol(PAGE.parse()?));
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::CustomProtocol(page_url(&first)));
+            let nav = handle.clone();
             let window = window
-                // The window only ever shows the hub's page: no other origin, whatever a link,
-                // a script or a redirect asks.
-                .on_navigation(|url| url.scheme() == "mc" && url.host_str() == Some("localhost"))
+                // The window only ever shows its hub's page: no other origin, another hub's
+                // included, whatever a link, a script or a redirect asks. The app switches hubs
+                // by choosing the hub first (choose_hub), then loading its page.
+                .on_navigation(move |url| {
+                    url.scheme() == "mc"
+                        && url.host_str() == hub_of(&nav, "main").as_deref()
+                })
                 .on_page_load(|w, p| {
                     // A new document: the old one's streams end with it, and so does its speech.
                     if p.event() == PageLoadEvent::Started {
@@ -773,48 +1289,29 @@ fn main() {
             #[cfg(debug_assertions)]
             probe::write(&format!("shortcut {}: {registered:?}", shortcut::SHOW));
 
+            app.manage(TrayParts {
+                failed: shortcut::failure_line(&registered),
+                accel: registered.is_ok(),
+            });
+            // The menu bar again, now that the hubs are known (its Window menu lists them).
+            menu::refresh(&handle);
             let tray = if probing {
                 None
             } else {
-                let failed = shortcut::failure_line(&registered)
-                    .map(|line| MenuItem::with_id(app, "shortcut", line, false, None::<&str>))
-                    .transpose()?;
-                let accel = registered.is_ok().then_some(shortcut::SHOW);
-                let show =
-                    MenuItem::with_id(app, "show", format!("Show {}", app_name()), true, accel)?;
-                // Its events reach the app's own menu handler (menu::chosen).
-                let sound_item = CheckMenuItem::with_id(
-                    app,
-                    sound::MENU_ID,
-                    sound::MENU_TITLE,
-                    true,
-                    app.state::<sound::Sound>().is_on(),
-                    None::<&str>,
-                )?;
-                app.state::<sound::Sound>().set_item(sound_item.clone());
-                let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-                let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = Vec::new();
-                if let Some(f) = &failed {
-                    items.push(f);
-                }
-                items.push(&show);
-                items.push(&sound_item);
-                items.push(&quit);
-                let menu = Menu::with_items(app, &items)?;
-                Some(
-                    TrayIconBuilder::with_id("mc")
-                        .icon(tray_icon()?)
-                        .title("…")
-                        .tooltip(app_name())
-                        .menu(&menu)
-                        .show_menu_on_left_click(true)
-                        .on_menu_event(|app, e| match e.id().as_ref() {
-                            "show" => show_window(app),
-                            "quit" => app.exit(0),
-                            _ => {}
-                        })
-                        .build(app)?,
-                )
+                let tray = TrayIconBuilder::with_id("mc")
+                    .icon(tray_icon()?)
+                    .title("…")
+                    .tooltip(app_name())
+                    .menu(&menu::tray(&handle)?)
+                    .show_menu_on_left_click(true)
+                    .on_menu_event(|app, e| match e.id().as_ref() {
+                        "show" => show_window(app),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .build(app)?;
+                *app.state::<TrayHold>().0.lock().unwrap() = Some(tray.clone());
+                Some(tray)
             };
 
             // A click on a notification: the window comes forward with that item's card open.
@@ -831,6 +1328,7 @@ fn main() {
             })?;
 
             counts_loop(handle.clone(), tray);
+            remote_counts_loop(handle.clone());
             #[cfg(debug_assertions)]
             probe::start(handle);
             Ok(())
@@ -869,21 +1367,60 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_open_stays_until_the_page_has_opened_it() {
+    fn a_pending_open_stays_until_its_hubs_page_has_opened_it() {
+        let l = hubs::LOCAL;
+        let h = "h0123456789abcdef";
         let p = PendingOpen::default();
-        assert_eq!(p.peek(), None);
-        p.set("Q-2");
+        assert_eq!(p.peek(l), None);
+        p.set(l, "Q-2");
         // Taken by a page that then went away: still there for the next.
-        assert_eq!(p.peek().as_deref(), Some("Q-2"));
-        assert_eq!(p.peek().as_deref(), Some("Q-2"));
+        assert_eq!(p.peek(l).as_deref(), Some("Q-2"));
+        assert_eq!(p.peek(l).as_deref(), Some("Q-2"));
+        // Another hub's page never gets it, nor acks it.
+        assert_eq!(p.peek(h), None);
+        p.ack(h, "Q-2");
+        assert_eq!(p.peek(l).as_deref(), Some("Q-2"));
         // An ack for another item (an older click) leaves it.
-        p.ack("Q-1");
-        assert_eq!(p.peek().as_deref(), Some("Q-2"));
+        p.ack(l, "Q-1");
+        assert_eq!(p.peek(l).as_deref(), Some("Q-2"));
         // A newer click replaces it; the older one's ack does not clear the newer.
-        p.set("R-3");
-        p.ack("Q-2");
-        assert_eq!(p.peek().as_deref(), Some("R-3"));
-        p.ack("R-3");
-        assert_eq!(p.peek(), None);
+        p.set(h, "R-3");
+        p.ack(l, "Q-2");
+        assert_eq!(p.peek(h).as_deref(), Some("R-3"));
+        assert_eq!(p.peek(l), None);
+        p.ack(h, "R-3");
+        assert_eq!(p.peek(h), None);
+    }
+
+    #[test]
+    fn the_menu_bar_shows_the_total_of_every_hub_that_answered() {
+        let c = |urgent, problem| Some(Count { urgent, problem });
+        assert_eq!(total(&[c(2, false)]), ("2".into(), Some(2)));
+        assert_eq!(total(&[c(0, false)]), (String::new(), None));
+        assert_eq!(total(&[c(0, true)]), ("!".into(), None));
+        assert_eq!(total(&[None]), ("–".into(), None));
+        // A quiet hub's urgent items count too; a hub that is down adds nothing.
+        assert_eq!(total(&[c(1, false), c(3, false), None]), ("4".into(), Some(4)));
+        assert_eq!(total(&[None, c(1, true)]), ("1!".into(), Some(1)));
+        assert_eq!(total(&[None, None]), ("–".into(), None));
+    }
+
+    #[test]
+    fn a_count_is_read_from_a_state() {
+        let s = br#"{"header":{"urgent":3},"stuck":[],"channel":{"state":"live"}}"#;
+        assert_eq!(read_count(s), Count { urgent: 3, problem: false });
+        let s = br#"{"header":{"urgent":0},"stuck":[{"id":1}],"channel":null}"#;
+        assert_eq!(read_count(s), Count { urgent: 0, problem: true });
+        let s = br#"{"header":{"urgent":1},"channel":{"state":"off"}}"#;
+        assert_eq!(read_count(s), Count { urgent: 1, problem: true });
+    }
+
+    #[test]
+    fn a_hubs_page_is_its_own_origin_and_the_local_one_is_unchanged() {
+        assert_eq!(page_url(hubs::LOCAL).as_str(), "mc://localhost/");
+        assert_eq!(
+            page_url("h0123456789abcdef").as_str(),
+            "mc://h0123456789abcdef/"
+        );
     }
 }

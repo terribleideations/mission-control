@@ -979,3 +979,58 @@ async fn a_navigation_from_another_site_opens_the_page_and_nothing_else() {
         r.header("content-security-policy")
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Another Mac's window app (slice 16): it pairs on the tailnet port like the phone, with the
+// label "Mac", and its actions are the Mac's.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mc_pair_mac_prints_the_link_alone_and_the_app_acts_as_the_mac() {
+    let hub = phone_hub().await;
+    let (code, out, hint) = mc_env_bin(&hub.dir, &["pair", "--mac"], PHONE_ENV);
+    assert_eq!(code, 0, "{out}");
+    let url = out["url"].as_str().unwrap();
+    let pair_code = url
+        .strip_prefix("https://mac.tail0000.ts.net/#pair=")
+        .unwrap_or_else(|| panic!("{url}"));
+    assert_eq!(pair_code.len(), 32);
+    assert!(out["expiresAt"].is_string());
+    // No QR: the link is copied, and stderr says where it goes.
+    assert!(!hint.contains('▀') && !hint.contains('▄'), "{hint}");
+    assert!(hint.contains("Add hub from copied link"), "{hint}");
+    // Both kinds at once is a usage error; neither still refuses.
+    let (code, _, _) = mc_env(&hub.dir, &["pair", "--mac", "--phone"], PHONE_ENV);
+    assert_ne!(code, 0);
+    let (code, out, _) = mc_env(&hub.dir, &["pair", "--mac"], &[]);
+    assert_ne!(code, 0, "{out}");
+
+    // The app pairs as the window app does: the tailnet port, the label "Mac".
+    let body = json!({ "code": pair_code, "label": "Mac" }).to_string();
+    let r = send(hub.phone_port, hub.phone_req("POST", "/pair").body(&body)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["session"]["client"], json!("phone"));
+    assert_eq!(r.json()["session"]["label"], json!("Mac"));
+    let token = r.json()["token"].as_str().unwrap().to_string();
+    // Its token is still only for the tailnet port.
+    assert_eq!(hub.get("/state", Some(&token)).await.status, 403);
+    let ev = json!({ "id": "7a2d4e5f-0000-4000-8000-0000000000a1", "type": "message",
+                     "itemId": "D-1", "payload": { "text": "from the other Mac" } });
+    let r = hub.phone_post("/events", &token, &ev).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["event"]["device"], json!("mac"), "{}", r.body);
+
+    // The phone, paired the phone's way, is still the phone.
+    let (phone, _) = hub.pair_as(ClientKind::Phone).await;
+    let ev = json!({ "id": "7a2d4e5f-0000-4000-8000-0000000000a2", "type": "message",
+                     "itemId": "D-1", "payload": { "text": "from the phone" } });
+    let r = hub.phone_post("/events", &phone, &ev).await;
+    assert_eq!(r.json()["event"]["device"], json!("phone"), "{}", r.body);
+    let (_, inbox) = mc(&hub.dir, &["inbox", "read"]);
+    let devices: Vec<&Value> = inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["device"])
+        .collect();
+    assert_eq!(devices, [&json!("mac"), &json!("phone")], "{inbox}");
+}
