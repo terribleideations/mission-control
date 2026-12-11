@@ -1235,7 +1235,30 @@
   // The voice, chosen in one place: the Mac window's say (its speak call ends when the speech
   // does), the browser check's stand-in, or the browser's own speech synthesis with the
   // device's default voice. speak(text) settles when the speech ends or is stopped.
+  // The speed (signed off at the user's request): 1×, 1.25×, 1.5× or 2×, the header's button
+  // moving to the next and wrapping. Kept per device (voice:rate), unlike Voice itself; a device
+  // with none saved reads at 1.25×. Read when a message starts, so a change applies from the
+  // next one.
+  const VOICE_RATES = [1, 1.25, 1.5, 2];
+  const VOICE_RATE_DEFAULT = 1.25;
+  // say's own words per minute at 1× (the system voice), for its [[rate N]] command.
+  const SAY_WPM = 165;
   const speech = {
+    rate() {
+      const r = Number(stored('voice:rate'));
+      return VOICE_RATES.includes(r) ? r : VOICE_RATE_DEFAULT;
+    },
+    nextRate() {
+      const i = VOICE_RATES.indexOf(speech.rate());
+      store('voice:rate', String(VOICE_RATES[(i + 1) % VOICE_RATES.length]));
+      voice.paint();
+    },
+    // The text the window's say is given: any [[ or ]] in the message taken out (say reads
+    // [[...]] as its own commands), and above 1× the page's one command, [[rate N]], first.
+    forSay(text, rate) {
+      const plain = text.replace(/\[\[|\]\]/g, '');
+      return rate === 1 ? plain : '[[rate ' + Math.round(SAY_WPM * rate) + ']] ' + plain;
+    },
     engine() {
       if (inWindow()) return 'window';
       if (window.__mcSpeechProbe) return 'probe';
@@ -1243,12 +1266,15 @@
     },
     speak(text) {
       const e = speech.engine();
-      if (e === 'window') return window.__TAURI_INTERNALS__.invoke('speak', { text: text }).catch(() => false);
-      // The browser check's stand-in for the voice (scripts/browser-check).
-      if (e === 'probe') return Promise.resolve(window.__mcSpeechProbe.speak(text)).catch(() => false);
+      const rate = speech.rate();
+      if (e === 'window') return window.__TAURI_INTERNALS__.invoke('speak', { text: speech.forSay(text, rate) }).catch(() => false);
+      // The browser check's stand-in for the voice (scripts/browser-check): the text, the rate,
+      // and what the window's say would be given.
+      if (e === 'probe') return Promise.resolve(window.__mcSpeechProbe.speak(text, { rate: rate, say: speech.forSay(text, rate) })).catch(() => false);
       if (e !== 'browser') return Promise.resolve(false);
       return new Promise((done) => {
         const u = new SpeechSynthesisUtterance(text);
+        u.rate = rate;
         u.onend = () => done(true);
         u.onerror = () => done(false);
         window.speechSynthesis.speak(u);
@@ -1363,6 +1389,9 @@
     paint() {
       const b = byId('voice-btn');
       b.setAttribute('aria-pressed', voice.on ? 'true' : 'false');
+      const rb = byId('voice-rate');
+      rb.textContent = speech.rate() + '×';
+      rb.setAttribute('aria-label', 'Reading speed ' + speech.rate() + ' times; press for the next');
       for (const p of document.querySelectorAll('.msg-play')) {
         const reading = !!voice.now && p.dataset.play === voice.now.id;
         p.textContent = reading ? 'Stop' : 'Play';
@@ -5807,6 +5836,7 @@
     });
     byId('docs-btn').addEventListener('click', () => docView.toggleList());
     byId('voice-btn').addEventListener('click', () => voice.toggle());
+    byId('voice-rate').addEventListener('click', () => speech.nextRate());
     // Widening the window shows both panes again; narrowing it starts from the list.
     NARROW.addEventListener('change', () => render());
     byId('face-btn').addEventListener('click', () => {
