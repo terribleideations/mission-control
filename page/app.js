@@ -1940,6 +1940,13 @@
     const mod = e.metaKey || e.ctrlKey;
     const t = e.target;
     const typing = t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.isContentEditable);
+    // Esc while the voice is reading (slice 15) stops it, as Stop does, and does nothing else,
+    // from anywhere, a reply box or a doc included; the next Esc does what it always does.
+    if (e.key === 'Escape' && !mod && !e.altKey && !e.shiftKey && voice.now) {
+      e.preventDefault();
+      voice.stop();
+      return;
+    }
     // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
     // is (a reply box, search, Add's title): never the browser's text undo. In the window the
     // Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo (undoKey, as here), so

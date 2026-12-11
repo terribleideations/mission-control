@@ -5330,6 +5330,51 @@ try {
     const quietEv = (run(['export']).events || []).find((e) => e.payload && e.payload.text === 'VO quiet');
     ok('VO a message sent with Voice off carries no voice flag', !!quietEv && !('voice' in quietEv.payload), quietEv && quietEv.payload);
 
+    // Esc while reading stops the voice and drops the waiting messages, from a reply box too;
+    // it does nothing else. With nothing reading, Esc is as before.
+    const escKey = () => key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
+    const levelMenu = () => js(`!!document.querySelector('#card .level-menu')`);
+    await click('#voice-btn');
+    await sleep(300);
+    let n0 = (await said()).length;
+    run(['say'], JSON.stringify({ text: 'VO esc one.' }));
+    await waitFor('the first read', async () => (await said()).length === n0 + 1, 8000);
+    run(['say'], JSON.stringify({ text: 'VO esc two, waiting.' }));
+    await waitFor('the second in General', async () => js(`!!(${playOf('#general', 'VO esc two')})`), 8000);
+    await sleep(800);
+    st = await stops();
+    n0 = (await said()).length;
+    await js(`(() => { document.querySelector('#general-composer textarea').focus(); return true; })()`);
+    await escKey();
+    await sleep(600);
+    const esc1 = { stops: (await stops()) - st, said: (await said()).length - n0, buttons: await buttons('#general'), on: await js(`document.getElementById('voice-btn').getAttribute('aria-pressed')`) };
+    ok('VO Esc while reading stops it, from the reply box, and the waiting message is not read', esc1.stops === 1 && esc1.said === 0 && esc1.buttons.every((b) => b === 'Play') && esc1.on === 'true', esc1);
+    await toNext();
+    await waitFor('row ' + voA, async () => rowClick(voA));
+    await waitFor('card ' + voA, async () => (await card()) === voA);
+    await pressPlay('#card', 'Old news');
+    await waitFor('reading on the card', async () => (await buttons('#card')).includes('Stop'), 4000);
+    await click('#card [data-action=level]');
+    await waitFor('the level menu', levelMenu);
+    st = await stops();
+    await escKey();
+    await sleep(400);
+    const esc2 = { stops: (await stops()) - st, menu: await levelMenu() };
+    await escKey();
+    await sleep(400);
+    esc2.menuAfter = await levelMenu();
+    esc2.stopsAfter = (await stops()) - st;
+    ok('VO with a menu open while reading, the first Esc stops the voice and leaves the menu; the second closes it', esc2.stops === 1 && esc2.menu === true && esc2.menuAfter === false && esc2.stopsAfter === 1, esc2);
+    await click('#card [data-action=level]');
+    await waitFor('the level menu again', levelMenu);
+    st = await stops();
+    await escKey();
+    await sleep(400);
+    const esc3 = { menu: await levelMenu(), stops: (await stops()) - st };
+    ok('VO with nothing reading, Esc closes the menu as before', esc3.menu === false && esc3.stops === 0, esc3);
+    await click('#voice-btn');
+    await sleep(200);
+
     // The phone: the switch in the bar, a full tap target, nothing overflowing.
     await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await sleep(500);
