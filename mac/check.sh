@@ -74,14 +74,18 @@ work="$(mktemp -d "${MC_CHECK_TMP:-${TMPDIR:-/tmp}}/mcw-check.XXXXXX")"
 hub_pid=""
 app_pid=""
 hubb_pid=""
+hubc_pid=""
+frontc_pid=""
+ckey=""
 front_pid=""
 other_pid=""
 bkey=""
 cleanup() {
     [ -n "$app_pid" ] && kill "$app_pid" 2>/dev/null || true
-    for p in "$hubb_pid" "$front_pid" "$other_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
+    for p in "$hubb_pid" "$front_pid" "$other_pid" "$hubc_pid" "$frontc_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
     # The remote hub's token, if a failure left it: the test-only service's item, never the app's.
     [ -n "$bkey" ] && security delete-generic-password -s local.missioncontrol.window.test-only -a "$bkey" >/dev/null 2>&1 || true
+    [ -n "$ckey" ] && security delete-generic-password -s local.missioncontrol.window.test-only -a "$ckey" >/dev/null 2>&1 || true
     [ -n "$hub_pid" ] && kill -CONT "$hub_pid" 2>/dev/null || true
     [ -n "$hub_pid" ] && kill "$hub_pid" 2>/dev/null || true
     rm -rf "$work"
@@ -599,11 +603,15 @@ mkcert() { # $1 name, $2 CA name, $3 host
 }
 mkcert srv testca hub-a.test.ts.net
 mkcert other otherca hub-a.test.ts.net
+mkcert srvc testca hub-c.test.ts.net
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 bport="$(free_port)"
 bphone="$(free_port)"
 fport="$(free_port)"
 oport="$(free_port)"
+cport="$(free_port)"
+cphone="$(free_port)"
+cfport="$(free_port)"
 cat >"$work/config-b.toml" <<TOML
 app_name = "Remote Control"
 agent_name = "Bo"
@@ -614,6 +622,14 @@ tailscale_login = "tester@example.com"
 TOML
 mcb() { MC_STATE_DIR="$work/state-b" MC_CONFIG="$work/config-b.toml" "$mc" "$@"; }
 mcb init >/dev/null
+# A second remote hub (C), for storage kept apart between remote hubs.
+sed -e 's/^app_name = .*/app_name = "Third Control"/' -e 's/hub-a\.test/hub-c.test/' "$work/config-b.toml" >"$work/config-c.toml"
+mcc() { MC_STATE_DIR="$work/state-c" MC_CONFIG="$work/config-c.toml" "$mc" "$@"; }
+mcc init >/dev/null
+MC_STATE_DIR="$work/state-c" MC_CONFIG="$work/config-c.toml" MC_PORT="$cport" MC_PHONE_PORT="$cphone" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >"$work/hub-c.log" 2>&1 &
+hubc_pid=$!
+"$front" "127.0.0.1:$cfport" "$work/srvc.pem" "$work/srvc.key" tester@example.com "127.0.0.1:$cphone" >"$work/front-c.log" 2>&1 &
+frontc_pid=$!
 MC_STATE_DIR="$work/state-b" MC_CONFIG="$work/config-b.toml" MC_PORT="$bport" MC_PHONE_PORT="$bphone" MC_AGENT_STATUS_CMD="cat $work/agents.json" "$mc" serve >"$work/hub-b.log" 2>&1 &
 hubb_pid=$!
 "$front" "127.0.0.1:$fport" "$work/srv.pem" "$work/srv.key" tester@example.com "127.0.0.1:$bphone" >"$work/front.log" 2>&1 &
@@ -621,7 +637,7 @@ front_pid=$!
 "$front" "127.0.0.1:$oport" "$work/other.pem" "$work/other.key" tester@example.com "127.0.0.1:$bphone" >"$work/front-other.log" 2>&1 &
 other_pid=$!
 i=0
-until grep -q '^listening' "$work/front.log" && grep -q '^listening' "$work/front-other.log" && [ -S "$work/state-b/hub.sock" ]; do
+until grep -q '^listening' "$work/front.log" && grep -q '^listening' "$work/front-other.log" && grep -q '^listening' "$work/front-c.log" && [ -S "$work/state-b/hub.sock" ] && [ -S "$work/state-c/hub.sock" ]; do
     i=$((i + 1))
     [ "$i" -gt 100 ] && fail "hub B or the TLS front did not start: $(cat "$work/hub-b.log" "$work/front.log")"
     sleep 0.1
@@ -633,11 +649,18 @@ for b in sys.argv[1].encode():
     h ^= b
     h = (h * 0x100000001b3) % (1 << 64)
 print("h%016x" % h)' hub-a.test.ts.net)"
-restart_app() { # the app again, its front at $1
+ckey="$(python3 -c 'import sys
+h = 0xcbf29ce484222325
+for b in sys.argv[1].encode():
+    h ^= b
+    h = (h * 0x100000001b3) % (1 << 64)
+print("h%016x" % h)' hub-c.test.ts.net)"
+macos="" # the macOS major version the app is told it runs on (the seam), if set
+restart_app() { # the app again, hub A's front at $1 (hub C's is fixed)
     kill "$app_pid"
     wait "$app_pid" 2>/dev/null || true
     loads="$(grep -c 'page load Finished' "$log")"
-    MCW_TEST_CA="$work/testca.pem" MCW_TEST_CONNECT="127.0.0.1:$1" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
+    MCW_TEST_MACOS="$macos" MCW_TEST_CA="$work/testca.pem" MCW_TEST_CONNECT="hub-a.test.ts.net=127.0.0.1:$1,hub-c.test.ts.net=127.0.0.1:$cfport" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
     app_pid=$!
     wait_count "page load Finished" $((loads + 1)) 20
 }
@@ -760,6 +783,36 @@ grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hu
 page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
 wait_for "^rs remote " 5
 grep -qx "rs remote $bkey null" "$log" || fail "the remote page shares the local page's storage: $(grep '^rs remote ' "$log")"
+page "localStorage.setItem('mcw-hub-check', 'b'); ($report)('rs set-b ' + location.host);"
+wait_for "^rs set-b $bkey" 5
+# A second remote hub cannot read the first one's storage.
+link_c="$(mcc pair --mac 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["url"])')"
+printf '%s\n' "$link_c" >"$probe/clipboard"
+echo yes >"$probe/answer"
+loads="$(grep -c 'page load Finished' "$log")"
+choose hub-add
+wait_for "^hub added $ckey hub-c.test.ts.net Third Control\$" 15
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$ckey/\$" || fail "hub C loaded $(grep 'page load Finished' "$log" | tail -1)"
+page "($report)('rs hub-c ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+wait_for "^rs hub-c " 5
+grep -qx "rs hub-c $ckey null" "$log" || fail "one remote hub's page reads another's storage: $(grep '^rs hub-c ' "$log")"
+# The switches leave the local page's storage as it was, and hub B keeps its own.
+loads="$(grep -c 'page load Finished' "$log")"
+choose "hub:localhost"
+wait_count "page load Finished" $((loads + 1)) 10
+page "($report)('rs local-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+wait_for "^rs local-again " 5
+grep -qx "rs local-again localhost local" "$log" || fail "the local page's storage after the switches: $(grep '^rs local-again ' "$log")"
+loads="$(grep -c 'page load Finished' "$log")"
+choose "hub:$bkey"
+wait_count "page load Finished" $((loads + 1)) 10
+page "($report)('rs b-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+wait_for "^rs b-again " 5
+grep -qx "rs b-again $bkey b" "$log" || fail "hub B's storage after the switches: $(grep '^rs b-again ' "$log")"
+choose "hub-remove:$ckey"
+wait_for "^hub removed $ckey token true\$" 5
+kill "$hubc_pid" "$frontc_pid" 2>/dev/null || true
 # The main window's hub is kept across a restart.
 restart_app "$fport"
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/" || fail "after a restart the main window is not the remote hub: $(grep 'page load Finished' "$log" | tail -1)"
@@ -777,6 +830,26 @@ page "($report)('rbadcert ' + document.body.innerText.replace(/\s+/g, ' '));"
 wait_for "^rbadcert " 5
 grep -q "^rbadcert Hub not verified The connection to hub-a.test.ts.net did not verify" "$log" || fail "a certificate from another CA: $(grep '^rbadcert ' "$log")"
 
+# 21h. A Mac that cannot give a remote hub's page a data store of its own (before macOS 14,
+# by the seam): remote hubs are refused and said so, never shown on the shared store.
+macos=13
+restart_app "$fport"
+macos=""
+wait_for "^hub refused $bkey\$" 5
+wait_for "^tell Remote hubs need macOS 14 or later" 5
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "with no store of its own the window showed $(grep 'page load Finished' "$log" | tail -1)"
+refused="$(grep -c "^hub refused $bkey\$" "$log")"
+choose "hub:$bkey"
+wait_count "^hub refused $bkey\$" $((refused + 1)) 5
+tells="$(grep -c '^tell Remote hubs need macOS 14' "$log")"
+choose hub-add
+wait_count "^tell Remote hubs need macOS 14" $((tells + 1)) 5
+restart_app "$fport"
+loads="$(grep -c 'page load Finished' "$log")"
+choose "hub:$bkey"
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub B after the refusals: $(grep 'page load Finished' "$log" | tail -1)"
+
 # 21g. Remove hub: asked, then the hub and its token are gone and the main window is local.
 echo yes >"$probe/answer"
 loads="$(grep -c 'page load Finished' "$log")"
@@ -791,4 +864,4 @@ l = json.load(open(sys.argv[1]))
 assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
 kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own, the chosen hub survives a restart, down and unverified are said, and Remove forgets it and its token"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, and Remove forgets it and its token"

@@ -89,17 +89,28 @@ fn test_roots() -> io::Result<Option<rustls::RootCertStore>> {
     Ok(Some(roots))
 }
 
-/// Where a hub's name connects: port 443 of the name, or in the test seam `MCW_TEST_CONNECT`.
+/// Where a hub's name connects: port 443 of the name, or in the test seam `MCW_TEST_CONNECT`
+/// (one address for every name, or `name=address,...`).
 fn address(host: &str) -> String {
     #[cfg(debug_assertions)]
     if crate::probe::on()
         && let Some(a) = std::env::var("MCW_TEST_CONNECT")
             .ok()
-            .filter(|a| !a.is_empty())
+            .and_then(|v| test_address(&v, host))
     {
         return a;
     }
     format!("{host}:443")
+}
+
+#[cfg(debug_assertions)]
+fn test_address(seam: &str, host: &str) -> Option<String> {
+    if !seam.contains('=') {
+        return (!seam.is_empty()).then(|| seam.to_string());
+    }
+    seam.split(',')
+        .find_map(|e| e.split_once('=').filter(|(n, _)| *n == host))
+        .map(|(_, a)| a.to_string())
 }
 
 /// Connects to the hub `host` (a tailnet name: [`crate::hubs::is_tailnet_name`]) and does the
@@ -328,6 +339,21 @@ mod tests {
         assert_eq!(read_shell("nothing"), Shell::default());
         let long = format!("<meta name=\"mc-app-name\" content=\"{}\">", "x".repeat(41));
         assert_eq!(read_shell(&long).name, None);
+    }
+
+    #[test]
+    fn the_test_seam_connects_one_address_or_one_per_name() {
+        assert_eq!(
+            test_address("127.0.0.1:9", "a.t.ts.net").as_deref(),
+            Some("127.0.0.1:9")
+        );
+        assert_eq!(test_address("", "a.t.ts.net"), None);
+        let two = "a.t.ts.net=127.0.0.1:1,b.t.ts.net=127.0.0.1:2";
+        assert_eq!(
+            test_address(two, "b.t.ts.net").as_deref(),
+            Some("127.0.0.1:2")
+        );
+        assert_eq!(test_address(two, "c.t.ts.net"), None);
     }
 
     #[test]

@@ -210,6 +210,59 @@ fn profile_for(key: &str) -> Option<[u8; 16]> {
     Some(id)
 }
 
+/// What the app says when it will not open a remote hub: without a data store of its own the
+/// hub's page would share the local page's storage, and the app never lets it.
+const NO_OWN_STORE: &str = "Remote hubs need macOS 14 or later: before that, this Mac \
+     cannot keep a remote hub's page and its saved data apart from the others. The hub was not \
+     opened.";
+
+/// Whether this Mac gives each remote hub's page a data store of its own (macOS 14 and later).
+/// Before 14, WebKit (through wry) quietly uses the shared store instead, so the app refuses
+/// remote hubs there; if the version cannot be read, it refuses too.
+fn own_stores() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OWN.get_or_init(|| {
+        let major = macos_major();
+        log(&format!(
+            "macOS {major}: remote hubs {}",
+            if major >= 14 { "allowed" } else { "refused" }
+        ));
+        major >= 14
+    })
+}
+
+/// The macOS major version (0 if it cannot be read). The test seam `MCW_TEST_MACOS` (debug
+/// builds in probe mode) stands in for it.
+fn macos_major() -> u32 {
+    #[cfg(debug_assertions)]
+    if probe::on()
+        && let Some(v) = std::env::var("MCW_TEST_MACOS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    {
+        return v;
+    }
+    std::process::Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|v| major_of(&v))
+        .unwrap_or(0)
+}
+
+fn major_of(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.parse().ok()
+}
+
+/// Says [`NO_OWN_STORE`] for `hub`, off the main thread.
+fn refuse_remote(hub: &str) {
+    log(&format!("hub refused {hub}: no data store of its own"));
+    #[cfg(debug_assertions)]
+    probe::write(&format!("hub refused {hub}"));
+    tauri::async_runtime::spawn_blocking(|| dialog::tell(NO_OWN_STORE));
+}
+
 /// Builds the main window for `hub` under `label`, hidden or shown, at `place` (position and
 /// size, logical) or the default size.
 fn build_main(
@@ -218,10 +271,15 @@ fn build_main(
     hub: &str,
     visible: bool,
     place: Option<(f64, f64, f64, f64)>,
-) -> tauri::Result<tauri::WebviewWindow> {
+) -> Result<tauri::WebviewWindow, String> {
+    // A remote hub's page has a data store of its own, or it is not shown: never the shared one.
+    let profile = profile_for(hub);
+    if hub != hubs::LOCAL && (profile.is_none() || !own_stores()) {
+        return Err(format!("{hub}: no data store of its own"));
+    }
     *app.state::<MainWindow>().0.lock().unwrap() = (label.to_string(), hub.to_string());
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::CustomProtocol(page_url(hub)));
-    let window = match profile_for(hub) {
+    let window = match profile {
         Some(id) => window.profile_identifier(id),
         None => window,
     };
@@ -260,12 +318,12 @@ fn build_main(
         Some((x, y, w, h)) => window.position(x, y).inner_size(w, h),
         None => window.inner_size(1100.0, 800.0),
     };
-    window.build()
+    window.build().map_err(|e| e.to_string())
 }
 
 /// The main window again, for `hub`: a new one where the old one was (shown or hidden as it
 /// was), then the old one closed.
-fn rebuild_main(app: &AppHandle, hub: &str) -> tauri::Result<()> {
+fn rebuild_main(app: &AppHandle, hub: &str) -> Result<(), String> {
     let old = main_window(app);
     let mut visible = !probing();
     let mut place = None;
@@ -412,6 +470,10 @@ fn page_showing(w: &tauri::WebviewWindow, what: &str) -> bool {
 
 /// The main window shows `key`'s page (already showing it: it is only brought forward).
 fn choose_hub(app: &AppHandle, key: &str) {
+    if key != hubs::LOCAL && !own_stores() {
+        refuse_remote(key);
+        return;
+    }
     let hubs = app.state::<Hubs>();
     let changed = hubs.change(|l| {
         if l.key(key).is_none() || l.main == key {
@@ -444,6 +506,10 @@ fn add_hub(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let asked = tauri::async_runtime::spawn_blocking(|| {
+            if !own_stores() {
+                dialog::tell(NO_OWN_STORE);
+                return None;
+            }
             let Some(link) = hubs::parse_pair_link(&dialog::clipboard()) else {
                 dialog::tell(
                     "The clipboard does not hold a pairing link. On the other Mac, run \
@@ -1358,6 +1424,15 @@ fn main() {
             app.manage(sound::Sound::load(sound::prefs_path(&handle)));
             // The hubs, as the list has them (the local hub alone at first).
             app.manage(Hubs::load(hubs::path(&handle)));
+            // A remote hub chosen on a Mac that cannot keep its page apart: the local hub instead.
+            let chosen = app.state::<Hubs>().main();
+            if chosen != hubs::LOCAL && !own_stores() {
+                app.state::<Hubs>().change(|l| {
+                    l.main = hubs::LOCAL.to_string();
+                    true
+                });
+                refuse_remote(&chosen);
+            }
             let first = app.state::<Hubs>().main();
             // Probe mode (tests) shows nothing: no Dock icon, no menu bar item, a hidden window.
             if probing {
@@ -1530,6 +1605,15 @@ mod tests {
                 problem: true
             }
         );
+    }
+
+    #[test]
+    fn the_macos_version_is_read_by_its_major_number() {
+        assert_eq!(major_of("14.6.1\n"), Some(14));
+        assert_eq!(major_of("27.2.1"), Some(27));
+        assert_eq!(major_of("13"), Some(13));
+        assert_eq!(major_of(""), None);
+        assert_eq!(major_of("x.1"), None);
     }
 
     #[test]

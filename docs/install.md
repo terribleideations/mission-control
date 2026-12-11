@@ -159,7 +159,7 @@ Macs' hubs, one at a time in its main window. A remote hub is reached the way th
 it: HTTPS inside your tailnet through the other Mac's `tailscale serve`, with a device token from
 a one-time link. Nothing new is opened on the other Mac.
 
-Both Macs must be on the same tailnet, and this Mac must be signed in to Tailscale as the login
+This Mac needs macOS 14 or later: before that the app cannot keep a remote hub's page and its saved data apart from this Mac's own, so it refuses remote hubs. Both Macs must be on the same tailnet, and this Mac must be signed in to Tailscale as the login
 the other Mac's settings name (`tailscale_login`). Below, **the other Mac** runs the hub you
 want to add, and **this Mac** runs the app.
 
