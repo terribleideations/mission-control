@@ -244,6 +244,7 @@ mod tests {
             format!("https://work.tail1234.ts.net/x#pair={code}"),
             format!("https://work.tail1234.ts.net/?a=1#pair={code}"),
             format!("https://work.tail1234.ts.net/#pair={code}x"),
+            format!("https://work.tail1234.ts.net/#pair={code}0"),
             format!("https://work.tail1234.ts.net/#pair={}", &code[1..]),
             format!("https://work.tail1234.ts.net/#pair={}", code.to_uppercase()),
             format!("x https://work.tail1234.ts.net/#pair={code}"),
@@ -277,6 +278,9 @@ mod tests {
     #[test]
     fn keys_come_from_the_address_and_never_name_the_local_hub() {
         let k = key_for("work.tail1234.ts.net");
+        // FNV-1a 64 of the address: the same key in every release, so the list and the
+        // Keychain item still match after an update.
+        assert_eq!(k, "hde590972705ed142");
         assert!(k.len() == 17 && k.starts_with('h'), "{k}");
         assert_eq!(k, key_for("work.tail1234.ts.net"));
         assert_ne!(k, key_for("home.tail1234.ts.net"));

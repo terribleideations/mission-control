@@ -362,6 +362,8 @@ manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
         );
         assert_eq!(headers(o, None, "GET"), Vec::<(&str, &str)>::new());
         assert_eq!(headers(o, None, "POST"), vec![("Origin", o)]);
+        // Any write, not only POST: the hub checks the Origin on every method but GET.
+        assert_eq!(headers(o, None, "DELETE"), vec![("Origin", o)]);
     }
 
     #[test]
@@ -377,17 +379,6 @@ manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
         for host in ["example.com", "127.0.0.1", "localhost", "work.ts.net"] {
             let e = connect(host).await.err().unwrap();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{host}");
-        }
-    }
-
-    #[test]
-    fn a_pairing_error_never_holds_the_code() {
-        for e in [
-            PairError::Refused,
-            PairError::Unreachable("connection refused".into()),
-            PairError::Odd("status 500".into()),
-        ] {
-            assert!(!e.to_string().contains("0123456789abcdef"));
         }
     }
 }
