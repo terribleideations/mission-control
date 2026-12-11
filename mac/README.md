@@ -28,9 +28,10 @@ no token and no pairing.
   Keychain. The main window shows one hub at a time, chosen from the menu-bar menu or the
   Window menu. "Add hub from copied link…" pairs with a link from `mc pair --mac` on the other
   Mac, after asking with the host shown; "Remove hub" forgets one and deletes its token. Each
-  hub's page has its own origin (`mc://<key>/`; this Mac's stays `mc://localhost/`). Only the
-  hub in the main window makes sounds, speaks or notifies; the menu-bar count is the total of
-  every hub. A remote hub's page cannot open local paths and opens links only to its own link
+  hub's page has its own origin (`mc://<key>/`; this Mac's stays `mc://localhost/`). "Open in
+  a window of its own" shows a hub in a second window. Only the hub in the main window and hubs
+  in windows of their own make sounds, speak or notify (naming their hub when there are two or
+  more); the menu-bar count is the total of every hub, and the menu shows each hub's count. A remote hub's page cannot open local paths and opens links only to its own link
   hosts. See `docs/install.md` step 7 (`src/hubs.rs`, `src/remote.rs`, `src/keychain.rs`).
 - **Hub down.** The window says "Hub down" and tries again every 2 s. The app never starts or
   stops the hub; launchd runs it.

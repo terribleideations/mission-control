@@ -4,6 +4,10 @@
 //! and opened links are written to `<dir>/probe.log` instead.
 //!
 //! - `<dir>/cmd.js` is run in the page (then deleted);
+//! - `<dir>/wcmd` holds a window's label, a newline, then JS run in that window (a hub's own
+//!   window; then deleted);
+//! - `<dir>/close` holds a window's label: the window is closed as by its close button (then
+//!   deleted);
 //! - `<dir>/hide` hides the window (then is deleted);
 //! - `<dir>/show` really shows the window (then is deleted; only with the user expecting it);
 //! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
@@ -17,7 +21,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("MCW_PROBE_DIR")
@@ -73,6 +77,21 @@ pub fn start(app: AppHandle) {
                 let _ = std::fs::remove_file(&cmd);
                 if let Some(w) = crate::main_window(&app) {
                     let _ = w.eval(js);
+                }
+            }
+            if let Ok(text) = std::fs::read_to_string(dir.join("wcmd")) {
+                let _ = std::fs::remove_file(dir.join("wcmd"));
+                if let Some((label, js)) = text.split_once('\n')
+                    && let Some(w) = app.get_webview_window(label.trim())
+                {
+                    let _ = w.eval(js);
+                }
+            }
+            if let Ok(label) = std::fs::read_to_string(dir.join("close")) {
+                let _ = std::fs::remove_file(dir.join("close"));
+                if let Some(w) = app.get_webview_window(label.trim()) {
+                    write(&format!("closing {}", label.trim()));
+                    let _ = w.close();
                 }
             }
             if std::fs::remove_file(dir.join("hide")).is_ok()
