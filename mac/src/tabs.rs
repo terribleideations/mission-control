@@ -20,29 +20,45 @@ use objc2_foundation::NSString;
 /// The tabbing identifier every hub window shares.
 pub const GROUP: &str = "local.missioncontrol.window.hubs";
 
-/// The window behind a Tauri window. Main thread only.
+/// The window behind a Tauri window. Main thread only: every caller below is on it (the
+/// changes through [`on_main`], the readings from the probe's main-thread calls).
 fn ns(w: &tauri::WebviewWindow) -> Option<&NSWindow> {
     let p = w.ns_window().ok()?;
     // SAFETY: Tauri's ns_window is the window's NSWindow, alive as long as the Tauri window.
     (!p.is_null()).then(|| unsafe { &*p.cast::<NSWindow>() })
 }
 
+/// Runs `f` on the main thread (AppKit's only): now if this is it, else queued there. Menu
+/// choices from the probe, Add hub and the counts come from other threads.
+fn on_main(window: &tauri::WebviewWindow, f: impl FnOnce() + Send + 'static) {
+    if MainThreadMarker::new().is_some() {
+        f();
+    } else {
+        let _ = window.run_on_main_thread(f);
+    }
+}
+
 /// `window` joins `to`'s tab group, as a tab after it, whatever the system's tab setting.
-pub fn join(to: &tauri::WebviewWindow, window: &tauri::WebviewWindow) -> bool {
-    let (Some(a), Some(b)) = (ns(to), ns(window)) else {
-        return false;
-    };
-    a.setTabbingMode(NSWindowTabbingMode::Preferred);
-    b.setTabbingMode(NSWindowTabbingMode::Preferred);
-    a.addTabbedWindow_ordered(b, NSWindowOrderingMode::Above);
-    true
+pub fn join(to: &tauri::WebviewWindow, window: &tauri::WebviewWindow) {
+    let (to, w) = (to.clone(), window.clone());
+    on_main(window, move || {
+        let (Some(a), Some(b)) = (ns(&to), ns(&w)) else {
+            return;
+        };
+        a.setTabbingMode(NSWindowTabbingMode::Preferred);
+        b.setTabbingMode(NSWindowTabbingMode::Preferred);
+        a.addTabbedWindow_ordered(b, NSWindowOrderingMode::Above);
+    });
 }
 
 /// The tab's own title (the window keeps its title).
 pub fn set_title(window: &tauri::WebviewWindow, title: &str) {
-    if let Some(w) = ns(window) {
-        w.tab().setTitle(Some(&NSString::from_str(title)));
-    }
+    let (w, title) = (window.clone(), title.to_string());
+    on_main(window, move || {
+        if let Some(n) = ns(&w) {
+            n.tab().setTitle(Some(&NSString::from_str(&title)));
+        }
+    });
 }
 
 /// The tab's title, as AppKit has it.
@@ -55,14 +71,18 @@ pub fn title(window: &tauri::WebviewWindow) -> String {
 
 /// Brings `window`'s tab to the front of its group.
 pub fn select(window: &tauri::WebviewWindow) {
-    if let Some(w) = ns(window)
-        && let Some(g) = w.tabGroup()
-    {
-        g.setSelectedWindow(Some(w));
-    }
+    let w = window.clone();
+    on_main(window, move || {
+        if let Some(n) = ns(&w)
+            && let Some(g) = n.tabGroup()
+        {
+            g.setSelectedWindow(Some(n));
+        }
+    });
 }
 
 /// How many windows share `window`'s tab group (1 when it is alone).
+#[cfg(debug_assertions)]
 pub fn group_size(window: &tauri::WebviewWindow) -> usize {
     ns(window)
         .and_then(|w| w.tabGroup())

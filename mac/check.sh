@@ -121,6 +121,8 @@ fail() {
     echo "FAIL: $*"
     echo "--- probe.log"
     cat "$log"
+    echo "--- app.log (last 40 lines)"
+    tail -40 "$work/app.log" 2>/dev/null
     exit 1
 }
 
