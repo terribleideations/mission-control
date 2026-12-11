@@ -23,6 +23,9 @@ pub const ADD_TITLE: &str = "Add hub from copied link…";
 /// One of "Remove hub"'s items: this and the hub's key.
 pub const REMOVE: &str = "hub-remove:";
 pub const REMOVE_TITLE: &str = "Remove hub";
+/// "Open in a window of its own" and its items' id prefix (`hub-window:<key>`).
+pub const WINDOW: &str = "hub-window:";
+pub const WINDOW_TITLE: &str = "Open in a window of its own";
 
 /// One of the Edit menu's own items.
 pub struct Item {
@@ -62,6 +65,9 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             edit.append(&PredefinedMenuItem::separator(app)?)?;
             for item in hub_items(app)? {
                 edit.append(&item)?;
+            }
+            if let Some(sub) = window_submenu(app)? {
+                edit.append(&sub)?;
             }
             continue;
         }
@@ -118,7 +124,40 @@ fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
     Ok(items)
 }
 
-/// The menu-bar menu: the shortcut's failure (if it could not be had), Show, the hubs, "Add hub
+/// "Open in a window of its own": every hub but the main window's (a hub is shown in one
+/// window at most), the local one first; none when there is no other hub.
+fn window_submenu(app: &AppHandle) -> tauri::Result<Option<Submenu<Wry>>> {
+    let Some(hubs) = app.try_state::<crate::Hubs>() else {
+        return Ok(None);
+    };
+    let list = hubs.list();
+    let mut entries = vec![(
+        crate::hubs::LOCAL.to_string(),
+        crate::app_name().to_string(),
+    )];
+    entries.extend(
+        list.remotes
+            .iter()
+            .map(|r| (r.key.clone(), r.label.clone())),
+    );
+    entries.retain(|(key, _)| *key != list.main);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let sub = Submenu::with_id(app, "hub-window", WINDOW_TITLE, true)?;
+    for (key, label) in entries {
+        sub.append(&MenuItem::with_id(
+            app,
+            format!("{WINDOW}{key}"),
+            label,
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    Ok(Some(sub))
+}
+
+/// The menu-bar menu: the shortcut's failure (if it could not be had), Show, the hubs, "Open in a window of its own", "Add hub
 /// from copied link…", "Remove hub" (when there is a remote hub), "Sound for messages", Quit.
 pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let parts = app.state::<crate::TrayParts>();
@@ -136,6 +175,7 @@ pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         accel,
     )?;
     let hubs = hub_items(app)?;
+    let windows = window_submenu(app)?;
     let add = MenuItem::with_id(app, ADD, ADD_TITLE, true, None::<&str>)?;
     let remotes = app
         .try_state::<crate::Hubs>()
@@ -178,6 +218,9 @@ pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     items.push(&sep1);
     for h in &hubs {
         items.push(h);
+    }
+    if let Some(w) = &windows {
+        items.push(w);
     }
     items.push(&add);
     if let Some(r) = &remove {
@@ -229,6 +272,10 @@ pub fn chosen(app: &AppHandle, id: &str) {
         // A click flips a check item's tick by itself: the menus are built again, so the tick
         // is on the main window's hub whichever was clicked.
         refresh(app);
+        return;
+    }
+    if let Some(key) = id.strip_prefix(WINDOW) {
+        crate::open_hub_window(app, key);
         return;
     }
     if id == ADD {

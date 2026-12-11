@@ -11,6 +11,17 @@ use std::sync::Mutex;
 /// The notification's body, as the browser's.
 pub const BODY: &str = "Marked now.";
 
+/// The notification's body for a hub named `name` when the app has `hubs` hubs: [`BODY`] with
+/// one, as it always was; with two or more, the hub's name after it ("Marked now · Work
+/// Control").
+pub fn body(hubs: usize, name: &str) -> String {
+    if hubs >= 2 {
+        format!("Marked now · {name}")
+    } else {
+        BODY.to_string()
+    }
+}
+
 /// Longest item id accepted (the store's ids are a letter, a dash and a number).
 const MAX_ID: usize = 40;
 /// Longest title shown, in characters.
@@ -84,6 +95,13 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_body_names_the_hub_only_when_there_are_several() {
+        assert_eq!(body(1, "Work Control"), "Marked now.");
+        assert_eq!(body(2, "Work Control"), "Marked now · Work Control");
+        assert_eq!(body(3, "Home"), "Marked now · Home");
+    }
 
     #[test]
     fn item_ids_are_letters_digits_and_dashes() {

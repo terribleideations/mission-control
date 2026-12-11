@@ -48,7 +48,7 @@ mod speech;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -295,8 +295,22 @@ fn build_main(
     visible: bool,
     place: Option<(f64, f64, f64, f64)>,
 ) -> Result<tauri::WebviewWindow, String> {
-    let profile = store_for(hub, own_stores)?;
+    store_for(hub, own_stores)?;
     *app.state::<MainWindow>().0.lock().unwrap() = (label.to_string(), hub.to_string());
+    build_hub_window(app, label, hub, app_name(), visible, place)
+}
+
+/// Builds a window showing `hub`'s page under `label` (the main window, or a hub's own), on the
+/// hub's data store ([`store_for`]: a remote hub's own, or none at all).
+fn build_hub_window(
+    app: &AppHandle,
+    label: &str,
+    hub: &str,
+    title: &str,
+    visible: bool,
+    place: Option<(f64, f64, f64, f64)>,
+) -> Result<tauri::WebviewWindow, String> {
+    let profile = store_for(hub, own_stores)?;
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::CustomProtocol(page_url(hub)));
     let window = match profile {
         Some(id) => window.profile_identifier(id),
@@ -313,7 +327,7 @@ fn build_main(
         .on_page_load(|w, p| {
             // A new document: the old one's streams end with it, and so does its speech.
             if p.event() == PageLoadEvent::Started {
-                w.state::<Streams>().new_document();
+                w.state::<Streams>().new_document(w.label());
                 w.state::<Arc<speech::Speech>>().stop();
             }
             #[cfg(debug_assertions)]
@@ -324,7 +338,7 @@ fn build_main(
                 w.url().map(|u| u.to_string()).unwrap_or_default()
             ));
         })
-        .title(app_name())
+        .title(title)
         // A file dropped on the window goes to the page (a picture onto the reply box), not to
         // Tauri, which would take it and tell the page nothing.
         .disable_drag_drop_handler()
@@ -492,6 +506,104 @@ fn page_hub(w: &tauri::WebviewWindow) -> Option<String> {
     (url.scheme() == "mc" && url.host_str() == Some(hub.as_str())).then_some(hub)
 }
 
+/// The prefix of a hub's own window's label: `hub-<key>`.
+const OWN_WINDOW: &str = "hub-";
+
+/// The name a hub goes by: the app's name for the local hub, the label for a remote one.
+fn hub_name(app: &AppHandle, hub: &str) -> Option<String> {
+    if hub == hubs::LOCAL {
+        return Some(app_name().to_string());
+    }
+    app.state::<Hubs>().remote(hub).map(|r| r.label)
+}
+
+/// Opens `key` in a window of its own (any hub, the local one too). A hub is shown in one
+/// window at most: the main window's hub brings the main window forward, and a hub that has a
+/// window of its own brings that one forward.
+fn open_hub_window(app: &AppHandle, key: &str) {
+    if app.state::<Hubs>().main() == key {
+        show_window(app);
+        return;
+    }
+    let Some(name) = hub_name(app, key) else {
+        return;
+    };
+    if let Some(label) = app.state::<HubWindows>().label_of(key) {
+        show_hub_window(app, &label);
+        return;
+    }
+    if key != hubs::LOCAL && !own_stores() {
+        refuse_remote(key);
+        return;
+    }
+    let label = format!("{OWN_WINDOW}{key}");
+    app.state::<HubWindows>()
+        .0
+        .lock()
+        .unwrap()
+        .insert(label.clone(), key.to_string());
+    match build_hub_window(app, &label, key, &name, !probing(), None) {
+        Ok(_) => {
+            log(&format!("hub window opened {key}"));
+            #[cfg(debug_assertions)]
+            probe::write(&format!("hub window opened {key}"));
+            menu::refresh(app);
+        }
+        Err(e) => {
+            app.state::<HubWindows>().0.lock().unwrap().remove(&label);
+            log(&format!("hub window for {key}: {e}"));
+            let why = format!("The hub was not opened: {e}.");
+            tauri::async_runtime::spawn_blocking(move || dialog::tell(&why));
+        }
+    }
+}
+
+/// A hub's own window has closed: its hub is quiet again (unless the main window shows it).
+fn hub_window_closed(app: &AppHandle, label: &str) {
+    let Some(hub) = app.state::<HubWindows>().0.lock().unwrap().remove(label) else {
+        return;
+    };
+    app.state::<Streams>().new_document(label);
+    log(&format!("hub window closed {hub}"));
+    #[cfg(debug_assertions)]
+    probe::write(&format!("hub window closed {hub}"));
+    menu::refresh(app);
+}
+
+/// Brings a hub's own window forward. In probe mode it stays hidden.
+fn show_hub_window(app: &AppHandle, label: &str) {
+    #[cfg(debug_assertions)]
+    if probe::on() {
+        probe::write(&format!("show hub window {label} (kept hidden)"));
+        return;
+    }
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// The window showing `hub`: its own window, else the main window if it shows it.
+fn window_for(app: &AppHandle, hub: &str) -> Option<tauri::WebviewWindow> {
+    if let Some(label) = app.state::<HubWindows>().label_of(hub) {
+        return app.get_webview_window(&label);
+    }
+    (app.state::<Hubs>().main() == hub)
+        .then(|| main_window(app))
+        .flatten()
+}
+
+/// Loads the page in `w` again: the main window's hub's page, or the own window's hub's.
+fn reload_window(w: &tauri::WebviewWindow) {
+    let app = w.app_handle();
+    if w.label() == app.state::<MainWindow>().get().0 {
+        reload_main(app);
+    } else if let Some(hub) = hub_of(app, w.label()) {
+        let _ = w.navigate(page_url(&hub));
+    }
+}
+
 /// Whether `hub` is showing: the hub chosen in the main window (whether that window is in
 /// front, behind or closed), or a hub with a window of its own. Every other hub is quiet.
 fn showing(app: &AppHandle, hub: &str) -> bool {
@@ -514,6 +626,13 @@ fn page_showing(w: &tauri::WebviewWindow, what: &str) -> bool {
 fn choose_hub(app: &AppHandle, key: &str) {
     if key != hubs::LOCAL && !own_stores() {
         refuse_remote(key);
+        return;
+    }
+    // A hub with a window of its own is shown there, not in the main window as well.
+    if let Some(label) = app.state::<HubWindows>().label_of(key) {
+        #[cfg(debug_assertions)]
+        probe::write(&format!("hub chosen {key} (its own window)"));
+        show_hub_window(app, &label);
         return;
     }
     let hubs = app.state::<Hubs>();
@@ -633,6 +752,11 @@ fn remove_hub(app: &AppHandle, key: &str) {
         );
         if !ok {
             return;
+        }
+        if let Some(label) = app.state::<HubWindows>().label_of(&r.key)
+            && let Some(w) = app.get_webview_window(&label)
+        {
+            let _ = w.destroy();
         }
         let hubs = app.state::<Hubs>();
         let was_main = hubs.main() == r.key;
@@ -840,18 +964,42 @@ fn error_response(status: u16, why: &str) -> tauri::http::Response<Vec<u8>> {
 #[derive(Default)]
 struct Streams {
     next: AtomicU32,
-    /// Counts page loads: the document a stream belongs to.
-    document: AtomicU64,
-    open: Arc<Mutex<HashMap<u32, tauri::async_runtime::JoinHandle<()>>>>,
+    /// Counts each window's page loads: the document a stream belongs to.
+    documents: Mutex<HashMap<String, u64>>,
+    /// The open streams, each with its window's label.
+    open: Arc<Mutex<HashMap<u32, OpenStream>>>,
 }
 
+/// An open stream's window label and its task.
+type OpenStream = (String, tauri::async_runtime::JoinHandle<()>);
+
 impl Streams {
-    /// A new document started loading: every stream of the old one ends.
-    fn new_document(&self) {
-        self.document.fetch_add(1, Ordering::SeqCst);
-        for (_, t) in self.open.lock().unwrap().drain() {
-            t.abort();
-        }
+    /// The document in the window `label` now.
+    fn document(&self, label: &str) -> u64 {
+        self.documents
+            .lock()
+            .unwrap()
+            .get(label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// A new document started loading in the window `label`: every stream of its old one ends
+    /// (the other windows' streams go on).
+    fn new_document(&self, label: &str) {
+        *self
+            .documents
+            .lock()
+            .unwrap()
+            .entry(label.to_string())
+            .or_default() += 1;
+        self.open.lock().unwrap().retain(|_, (l, t)| {
+            let keep = l != label;
+            if !keep {
+                t.abort();
+            }
+            keep
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -917,7 +1065,8 @@ async fn stream_open(
     let Some(hub) = page_hub(&window) else {
         return Err("not a hub's page".into());
     };
-    let document = streams.document.load(Ordering::SeqCst);
+    let label = window.label().to_string();
+    let document = streams.document(&label);
     let id = streams.next.fetch_add(1, Ordering::Relaxed);
     let (go, ready) = tokio::sync::oneshot::channel::<()>();
     let (head_tx, head) = tokio::sync::oneshot::channel::<std::io::Result<u16>>();
@@ -967,11 +1116,11 @@ async fn stream_open(
     {
         let mut map = streams.open.lock().unwrap();
         // The document that asked has already gone.
-        if streams.document.load(Ordering::SeqCst) != document {
+        if streams.document(&label) != document {
             task.abort();
             return Err("the page has gone".into());
         }
-        map.insert(id, task);
+        map.insert(id, (label.clone(), task));
     }
     let _ = go.send(());
     match head.await {
@@ -979,11 +1128,11 @@ async fn stream_open(
         Ok(Err(e)) => {
             log(&format!("stream: {e}"));
             // Only the document that asked is sent to the hub-down view: a newer one is left be.
-            if streams.document.load(Ordering::SeqCst) == document {
+            if streams.document(&label) == document {
                 if http::is_too_large(&e) {
                     too_large(window.app_handle());
                 } else {
-                    reload_main(window.app_handle());
+                    reload_window(&window);
                 }
             }
             Err(
@@ -1000,8 +1149,12 @@ async fn stream_open(
 }
 
 #[tauri::command]
-fn stream_close(streams: tauri::State<'_, Streams>, id: u32) {
-    if let Some(t) = streams.open.lock().unwrap().remove(&id) {
+fn stream_close(window: tauri::WebviewWindow, streams: tauri::State<'_, Streams>, id: u32) {
+    // Only the asking window's own stream.
+    let mut open = streams.open.lock().unwrap();
+    if open.get(&id).is_some_and(|(l, _)| l == window.label())
+        && let Some((_, t)) = open.remove(&id)
+    {
         t.abort();
     }
 }
@@ -1135,9 +1288,11 @@ fn notify(
         return Ok(());
     };
     let text = alerts::title(&item_id, &title);
+    let hubs = 1 + app.state::<Hubs>().list().remotes.len();
+    let body = alerts::body(hubs, &hub_name(&app, &hub).unwrap_or_default());
     #[cfg(debug_assertions)]
     if probe::on() {
-        probe::write(&format!("notify {id}: {text} | {}", alerts::BODY));
+        probe::write(&format!("notify {id}: {text} | {body}"));
         return Ok(());
     }
     let r = app
@@ -1145,7 +1300,7 @@ fn notify(
         .builder()
         .id(id)
         .title(text)
-        .body(alerts::BODY)
+        .body(body)
         .show();
     log(&format!("notification {id} for {hub} {item_id}: {r:?}"));
     r.map_err(|e| e.to_string())
@@ -1230,9 +1385,10 @@ fn open_item(app: &AppHandle, hub: &str, item: &str) {
         return;
     }
     app.state::<PendingOpen>().set(hub, item);
-    // Another hub's page takes it once it has loaded and has its first state.
+    // Another hub's page takes it once it has loaded and has its first state; a hub with a
+    // window of its own takes it there.
     choose_hub(app, hub);
-    if let Some(w) = main_window(app) {
+    if let Some(w) = window_for(app, hub) {
         // A page that is not ready yet takes it when it is.
         let _ = w.eval("if (typeof window.mcPendingOpen === 'function') window.mcPendingOpen();");
     }
@@ -1594,10 +1750,17 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window hides it; Quit ends the app.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            let own = window.label().starts_with(OWN_WINDOW);
+            match event {
+                // Closing the main window hides it (Quit ends the app); a hub's own window closes.
+                tauri::WindowEvent::CloseRequested { api, .. } if !own => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                tauri::WindowEvent::Destroyed if own => {
+                    hub_window_closed(window.app_handle(), window.label());
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

@@ -774,7 +774,8 @@ grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail
 page "localStorage.setItem('mcw-hub-check', 'local'); ($report)('rs set ' + location.host);"
 wait_for "^rs set localhost" 5
 sleep 0.5
-ticks="$(grep '^menu Window: check hub:' "$log" | tail -2 | tr '\n' '|')"
+# Each entry carries its hub's count after its label (16.2), so the tick is matched around it.
+ticks="$(grep '^menu Window: check hub:' "$log" | tail -2 | sed -E 's/ (Work|Remote) Control( +[0-9!–]+)? (on|off)$/ \1 Control \3/' | tr '\n' '|')"
 [ "$ticks" = "menu Window: check hub:localhost Work Control on|menu Window: check hub:$bkey Remote Control off|" ] || fail "the Window menu's ticks: $ticks"
 loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:$bkey"
@@ -850,6 +851,42 @@ choose "hub:$bkey"
 wait_count "page load Finished" $((loads + 1)) 10
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub B after the refusals: $(grep 'page load Finished' "$log" | tail -1)"
 
+# 21i. Telling the hubs apart (16.2): each hub's count in the menu, a hub in a window of its
+# own (showing while the main window shows another; chosen, it comes forward; closed, it is
+# quiet again), and a notification that names its hub when there are two.
+wait_for "^menu Window: check hub:$bkey Remote Control  1 on\$" 20
+own_page() { # JS in the local hub's own window
+    printf 'hub-localhost\n%s\n' "$1" >"$probe/wcmd.tmp"
+    mv "$probe/wcmd.tmp" "$probe/wcmd"
+}
+loads="$(grep -c 'page load Finished' "$log")"
+choose "hub-window:localhost"
+wait_for "^hub window opened localhost\$" 10
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "the local hub's own window loaded $(grep 'page load Finished' "$log" | tail -1)"
+own_page "(function w() { if (document.querySelector('#list .row')) ($report)('own ready ' + location.host); else setTimeout(w, 100); })();"
+wait_for "^own ready localhost\$" 10
+# The main window still shows hub B, and its hub is not offered a window of its own.
+grep -q '"main":"'"$bkey"'"' "$probe/hubs.json" || fail "the main window's hub after opening another's window: $(cat "$probe/hubs.json")"
+# Showing: its sound is not dropped, and its notification names its hub (two hubs).
+drops="$(grep -c '^sound dropped' "$log" || true)"
+own_page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('own sound asked'));"
+wait_for "^own sound asked" 5
+[ "$(grep -c '^sound dropped' "$log" || true)" = "$drops" ] || fail "the own window's sound was dropped"
+add '{"kind":"question","title":"Asked in its own window","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
+wait_for "^notify [0-9]*: Q-[0-9]* · Asked in its own window | Marked now · Work Control\$" 10
+# Chosen, a hub with its own window comes forward there; the main window keeps hub B.
+choose "hub:localhost"
+wait_for "^hub chosen localhost (its own window)\$" 5
+grep -q '"main":"'"$bkey"'"' "$probe/hubs.json" || fail "choosing a hub with its own window moved the main window: $(cat "$probe/hubs.json")"
+# Closed, the local hub is quiet again: nothing notifies for it.
+printf 'hub-localhost' >"$probe/close"
+wait_for "^hub window closed localhost\$" 5
+notes="$(grep -c '^notify ' "$log")"
+add '{"kind":"question","title":"Asked with its window closed","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
+sleep 3
+[ "$(grep -c '^notify ' "$log")" = "$notes" ] || fail "a quiet hub notified: $(grep '^notify ' "$log" | tail -1)"
+
 # 21g. Remove hub: asked, then the hub and its token are gone and the main window is local.
 echo yes >"$probe/answer"
 loads="$(grep -c 'page load Finished' "$log")"
@@ -864,4 +901,4 @@ l = json.load(open(sys.argv[1]))
 assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
 kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, and Remove forgets it and its token"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, each hub's count is in the menu, a hub opens in a window of its own (showing beside the main window's hub, brought forward when chosen, quiet once closed) and its notification names it, and Remove forgets it and its token"
