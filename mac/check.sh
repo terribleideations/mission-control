@@ -424,9 +424,10 @@ grep -q '^menu [^:]*: predefined Hide ' "$log" || fail "no Hide (⌘H) in the ap
 grep -q '^menu [^:]*: predefined Quit ' "$log" || fail "no Quit (⌘Q) in the app menu: $(grep '^menu ' "$log")"
 grep -qxF 'menu File: predefined Close Window' "$log" || fail "no Close Window (⌘W) in File: $(grep '^menu ' "$log")"
 grep -qxF 'menu Window: predefined Minimize' "$log" || fail "no Minimize (⌘M) in Window: $(grep '^menu ' "$log")"
-edit="$(grep '^menu Edit: ' "$log" | sed 's/^menu Edit: //' | tr '\n' '|')"
+# The menus are built again when a hub's count changes (16.2): the last build is the menu now.
+edit="$(grep '^menu Edit: ' "$log" | tail -7 | sed 's/^menu Edit: //' | tr '\n' '|')"
 [ "$edit" = "own mc-undo Undo CmdOrCtrl+Z|own mc-redo Redo CmdOrCtrl+Shift+Z|predefined |predefined Cut|predefined Copy|predefined Paste|predefined Select All|" ] || fail "the Edit menu: $edit"
-[ "$(grep -c '^menu [^:]*: own ' "$log")" -eq 2 ] || fail "own menu items besides Undo and Redo: $(grep '^menu [^:]*: own ' "$log")"
+[ "$(grep '^menu [^:]*: own ' "$log" | sort -u | wc -l | tr -d ' ')" -eq 2 ] || fail "own menu items besides Undo and Redo: $(grep '^menu [^:]*: own ' "$log")"
 grep -q '^menu [^:]*: other' "$log" && fail "an item that is neither predefined nor own: $(grep '^menu ' "$log")"
 # A Done in the page, then: a ⌘Z keydown alone runs nothing (the window leaves it to the
 # menu, so it is not prevented); choosing Undo runs mcUndo once and the Done is undone; Redo
@@ -767,11 +768,14 @@ until [ "$(grep '^menu bar ' "$log" | tail -1 | tr -cd '0-9')" = "$want" ]; do
 done
 
 # 21e. Choosing hubs: each page has its own origin and storage; the local one keeps its own.
+# A remote hub's data store outlasts the run (it is WebKit's, by the hub's key): the key
+# checked is this run's own.
+run="$$-$(date +%s)"
 loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:localhost"
 wait_count "page load Finished" $((loads + 1)) 10
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "hub:localhost loaded $(grep 'page load Finished' "$log" | tail -1)"
-page "localStorage.setItem('mcw-hub-check', 'local'); ($report)('rs set ' + location.host);"
+page "localStorage.setItem('mcw-hub-check-$run', 'local'); ($report)('rs set ' + location.host);"
 wait_for "^rs set localhost" 5
 sleep 0.5
 # Each entry carries its hub's count after its label (16.2), so the tick is matched around it.
@@ -781,10 +785,10 @@ loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:$bkey"
 wait_count "page load Finished" $((loads + 1)) 10
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub:$bkey loaded $(grep 'page load Finished' "$log" | tail -1)"
-page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs remote " 5
 grep -qx "rs remote $bkey null" "$log" || fail "the remote page shares the local page's storage: $(grep '^rs remote ' "$log")"
-page "localStorage.setItem('mcw-hub-check', 'b'); ($report)('rs set-b ' + location.host);"
+page "localStorage.setItem('mcw-hub-check-$run', 'b'); ($report)('rs set-b ' + location.host);"
 wait_for "^rs set-b $bkey" 5
 # A second remote hub cannot read the first one's storage.
 link_c="$(mcc pair --mac 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin)["url"])')"
@@ -795,20 +799,20 @@ choose hub-add
 wait_for "^hub added $ckey hub-c.test.ts.net Third Control\$" 15
 wait_count "page load Finished" $((loads + 1)) 10
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$ckey/\$" || fail "hub C loaded $(grep 'page load Finished' "$log" | tail -1)"
-page "($report)('rs hub-c ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+page "($report)('rs hub-c ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs hub-c " 5
 grep -qx "rs hub-c $ckey null" "$log" || fail "one remote hub's page reads another's storage: $(grep '^rs hub-c ' "$log")"
 # The switches leave the local page's storage as it was, and hub B keeps its own.
 loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:localhost"
 wait_count "page load Finished" $((loads + 1)) 10
-page "($report)('rs local-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+page "($report)('rs local-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs local-again " 5
 grep -qx "rs local-again localhost local" "$log" || fail "the local page's storage after the switches: $(grep '^rs local-again ' "$log")"
 loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:$bkey"
 wait_count "page load Finished" $((loads + 1)) 10
-page "($report)('rs b-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
+page "($report)('rs b-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs b-again " 5
 grep -qx "rs b-again $bkey b" "$log" || fail "hub B's storage after the switches: $(grep '^rs b-again ' "$log")"
 choose "hub-remove:$ckey"
@@ -833,6 +837,16 @@ grep -q "^rbadcert Hub not verified The connection to hub-a.test.ts.net did not 
 
 # 21h. A Mac that cannot give a remote hub's page a data store of its own (before macOS 14,
 # by the seam): remote hubs are refused and said so, never shown on the shared store.
+# Hub B's front again (21f stopped it).
+: >"$work/front.log"
+"$front" "127.0.0.1:$fport" "$work/srv.pem" "$work/srv.key" tester@example.com "127.0.0.1:$bphone" >"$work/front.log" 2>&1 &
+front_pid=$!
+i=0
+until grep -q '^listening' "$work/front.log"; do
+    i=$((i + 1))
+    [ "$i" -gt 100 ] && fail "hub B's front did not start again: $(cat "$work/front.log")"
+    sleep 0.1
+done
 macos=13
 restart_app "$fport"
 macos=""
@@ -854,7 +868,7 @@ grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hu
 # 21i. Telling the hubs apart (16.2): each hub's count in the menu, a hub in a window of its
 # own (showing while the main window shows another; chosen, it comes forward; closed, it is
 # quiet again), and a notification that names its hub when there are two.
-wait_for "^menu Window: check hub:$bkey Remote Control  1 on\$" 20
+wait_for "^menu Window: check hub:$bkey Remote Control  1!* on\$" 20
 own_page() { # JS in the local hub's own window
     printf 'hub-localhost\n%s\n' "$1" >"$probe/wcmd.tmp"
     mv "$probe/wcmd.tmp" "$probe/wcmd"
@@ -867,7 +881,7 @@ grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail
 own_page "(function w() { if (document.querySelector('#list .row')) ($report)('own ready ' + location.host); else setTimeout(w, 100); })();"
 wait_for "^own ready localhost\$" 10
 # The main window still shows hub B, and its hub is not offered a window of its own.
-grep -q '"main":"'"$bkey"'"' "$probe/hubs.json" || fail "the main window's hub after opening another's window: $(cat "$probe/hubs.json")"
+[ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["main"])' "$probe/hubs.json")" = "$bkey" ] || fail "the main window's hub after opening another's window: $(cat "$probe/hubs.json")"
 # Showing: its sound is not dropped, and its notification names its hub (two hubs).
 drops="$(grep -c '^sound dropped' "$log" || true)"
 own_page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('own sound asked'));"
@@ -878,7 +892,7 @@ wait_for "^notify [0-9]*: Q-[0-9]* · Asked in its own window | Marked now · Wo
 # Chosen, a hub with its own window comes forward there; the main window keeps hub B.
 choose "hub:localhost"
 wait_for "^hub chosen localhost (its own window)\$" 5
-grep -q '"main":"'"$bkey"'"' "$probe/hubs.json" || fail "choosing a hub with its own window moved the main window: $(cat "$probe/hubs.json")"
+[ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["main"])' "$probe/hubs.json")" = "$bkey" ] || fail "choosing a hub with its own window moved the main window: $(cat "$probe/hubs.json")"
 # Closed, the local hub is quiet again: nothing notifies for it.
 printf 'hub-localhost' >"$probe/close"
 wait_for "^hub window closed localhost\$" 5
