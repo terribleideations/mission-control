@@ -14,6 +14,18 @@ use crate::model::{ClientKind, SESSION_COLUMNS, Session};
 
 /// How long a pairing code is valid.
 pub const PAIR_CODE_TTL_SECS: i64 = 60;
+/// How long a code from `mc pair --mac` is valid (slice 16): it is copied from one Mac to the
+/// other, which takes longer than scanning a QR. Still single use, still on the tailnet port.
+pub const MAC_APP_CODE_TTL_SECS: i64 = 300;
+
+/// The label of a session made from an `mc pair --mac` code: another Mac's window app, which
+/// pairs on the tailnet port. The label comes from the code (its life, which only `mc pair
+/// --mac` gives), never from what the client sends: a client that sends it on any other code
+/// gets no label. It names the device its actions are recorded from
+/// (`actions::device_for_session`) and NOTHING may ever grant or widen anything by it. A proper
+/// session kind would need a migration of `sessions` and `pair_codes` (their `client` CHECK);
+/// this label is the shortcut that avoids one.
+pub const MAC_APP_LABEL: &str = "Mac";
 /// `last_seen_at` is written at most this often per session.
 pub const LAST_SEEN_EVERY_SECS: i64 = 60;
 
@@ -77,8 +89,18 @@ pub struct PairCode {
 
 /// Writes a pairing code for a browser (`mac`) or the phone. Call inside a write transaction.
 pub fn create_pair_code(conn: &Connection, now: Timestamp, client: ClientKind) -> Result<PairCode> {
+    create_code(conn, now, client, PAIR_CODE_TTL_SECS)
+}
+
+/// Writes a code for another Mac's window app (`mc pair --mac`): of the tailnet port's kind,
+/// valid [`MAC_APP_CODE_TTL_SECS`]. Its session is labelled [`MAC_APP_LABEL`].
+pub fn create_mac_app_code(conn: &Connection, now: Timestamp) -> Result<PairCode> {
+    create_code(conn, now, ClientKind::Phone, MAC_APP_CODE_TTL_SECS)
+}
+
+fn create_code(conn: &Connection, now: Timestamp, client: ClientKind, ttl: i64) -> Result<PairCode> {
     let code = random_hex(CODE_BYTES);
-    let expires_at = now.plus(Duration::seconds(PAIR_CODE_TTL_SECS));
+    let expires_at = now.plus(Duration::seconds(ttl));
     // Codes long past their expiry are of no use to anyone; keep the table small.
     conn.execute(
         "DELETE FROM pair_codes WHERE expires_at < ?1",
@@ -115,16 +137,25 @@ pub fn redeem_pair_code(
         return Ok(None);
     }
     let hash = sha256_hex(code);
-    let client: Option<ClientKind> = conn
+    let found: Option<(ClientKind, Timestamp, Timestamp)> = conn
         .query_row(
-            "SELECT client FROM pair_codes WHERE code_hash = ?1 AND used_at IS NULL \
-             AND expires_at > ?2 AND client = ?3",
+            "SELECT client, created_at, expires_at FROM pair_codes WHERE code_hash = ?1 \
+             AND used_at IS NULL AND expires_at > ?2 AND client = ?3",
             params![hash, now, client],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some(client) = client else {
+    let Some((client, created, expires)) = found else {
         return Ok(None);
+    };
+    // The window app's label comes from the code (only `mc pair --mac` makes a tailnet code
+    // of that life), never from the client: on any other code it is dropped.
+    let mac_app = client == ClientKind::Phone
+        && expires == created.plus(Duration::seconds(MAC_APP_CODE_TTL_SECS));
+    let label = if mac_app {
+        Some(MAC_APP_LABEL.to_string())
+    } else {
+        label.filter(|l| l != MAC_APP_LABEL)
     };
     let used = conn.execute(
         "UPDATE pair_codes SET used_at = ?1 WHERE code_hash = ?2 AND used_at IS NULL",

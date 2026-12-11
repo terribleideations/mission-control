@@ -33,7 +33,8 @@ use crate::http::{self, Body, Reply};
 /// How long connecting (TCP and the TLS handshake) may take.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The label a pairing sends: the remote hub records this app's actions as the Mac's.
+/// The label a pairing sends. The hub takes its session's label from the `mc pair --mac` code
+/// itself, not from this; it is sent only so the session reads the same either way.
 pub const PAIR_LABEL: &str = "Mac";
 
 /// The open connection to a hub.
@@ -197,7 +198,7 @@ impl std::fmt::Display for PairError {
         match self {
             PairError::Unreachable(e) => write!(f, "the hub could not be reached: {e}"),
             PairError::Refused => f.write_str(
-                "the hub refused the link (it lasts a minute and works once); run mc pair --mac again",
+                "the hub refused the link (it lasts 5 minutes and works once); run mc pair --mac again",
             ),
             PairError::Odd(e) => write!(f, "the hub's answer was not a pairing: {e}"),
         }

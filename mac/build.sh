@@ -52,6 +52,12 @@ app="$here/build/$name.app"
 echo "mac/build.sh: $name, icon $icon"
 
 cargo build --release -j 4 --manifest-path "$here/Cargo.toml"
+# The test seam (MCW_TEST_CA, MCW_TEST_CONNECT) and probe mode are compiled into debug builds
+# only: a release binary that names them is refused.
+if strings "$here/target/release/mc-window" | grep -qE 'MCW_TEST_|MCW_PROBE_DIR'; then
+    echo "the release binary contains the test seam (MCW_TEST_ or MCW_PROBE_DIR)" >&2
+    exit 1
+fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

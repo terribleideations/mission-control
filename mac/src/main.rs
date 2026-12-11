@@ -324,7 +324,7 @@ fn add_hub(app: &AppHandle) {
                 dialog::tell(
                     "The clipboard does not hold a pairing link. On the other Mac, run \
                      mc pair --mac and copy the link it prints, then choose Add hub again \
-                     within a minute.",
+                     within 5 minutes.",
                 );
                 return None;
             };

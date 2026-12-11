@@ -703,10 +703,11 @@ fn open(dir: PathBuf, port: u16, print: bool) -> Result<Output> {
 /// `mc pair --phone`: writes a one-time phone pairing code and prints its URL on the phone
 /// host as JSON on stdout, and as a QR code on stderr (so stdout stays one JSON object).
 ///
-/// `mc pair --mac` (slice 16): the same code and URL, for another Mac's window app to add this
-/// hub as a remote hub; no QR, the link is copied. It reaches the hub as the phone does, on the
-/// tailnet port, so the code is of that kind; the app pairs with the label "Mac", and its
-/// actions are recorded as the Mac's (`actions::device_for_session`).
+/// `mc pair --mac` (slice 16): a code for another Mac's window app to add this hub as a remote
+/// hub, printed with `validSeconds` and no QR (the link is copied). It reaches the hub as the
+/// phone does, on the tailnet port, so the code is of that kind; it lives 5 minutes, and its
+/// session is labelled "Mac" from the code, so its actions are recorded as the Mac's
+/// (`auth::MAC_APP_LABEL`, `actions::device_for_session`).
 fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Result<Output> {
     if !a.phone && !a.mac {
         return Err(Error::other(
@@ -721,13 +722,20 @@ fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Re
         ));
     };
     let mut store = Store::open_for_write(&dir)?;
-    let code = store.write(|tx, now| auth::create_pair_code(tx, now, ClientKind::Phone))?;
+    let code = store.write(|tx, now| {
+        if a.mac {
+            auth::create_mac_app_code(tx, now)
+        } else {
+            auth::create_pair_code(tx, now, ClientKind::Phone)
+        }
+    })?;
     let url = phone.pair_url(&code.code);
     if a.mac {
         let _ = writeln!(
             io.stderr,
             "Copy the url, then on the other Mac choose Add hub from copied link in the window \
-             app's menu-bar menu (valid 60 s, once)."
+             app's menu-bar menu. The link lasts {} minutes and works once.",
+            auth::MAC_APP_CODE_TTL_SECS / 60
         );
     } else {
         let _ = writeln!(
@@ -736,9 +744,11 @@ fn pair_phone(dir: PathBuf, a: PairArgs, settings: &Settings, io: &mut Io) -> Re
             crate::phone::qr_terminal(&url)?
         );
     }
-    Ok(Output::ok(
-        json!({ "url": url, "expiresAt": code.expires_at }),
-    ))
+    let mut out = json!({ "url": url, "expiresAt": code.expires_at });
+    if a.mac {
+        out["validSeconds"] = json!(auth::MAC_APP_CODE_TTL_SECS);
+    }
+    Ok(Output::ok(out))
 }
 
 fn run_item(cmd: ItemCommand, dir: PathBuf, hosts: &[String], io: &mut Io) -> Result<Output> {

@@ -995,23 +995,25 @@ async fn mc_pair_mac_prints_the_link_alone_and_the_app_acts_as_the_mac() {
         .unwrap_or_else(|| panic!("{url}"));
     assert_eq!(pair_code.len(), 32);
     assert!(out["expiresAt"].is_string());
-    // No QR: the link is copied, and stderr says where it goes.
+    // Its life is printed, in the JSON and in words; no QR: the link is copied.
+    assert_eq!(out["validSeconds"], json!(300), "{out}");
+    assert!(hint.contains("lasts 5 minutes"), "{hint}");
     assert!(!hint.contains('▀') && !hint.contains('▄'), "{hint}");
     assert!(hint.contains("Add hub from copied link"), "{hint}");
-    // Both kinds at once is a usage error; neither still refuses.
+    // Both kinds at once is a usage error; without phone access it refuses.
     let (code, _, _) = mc_env(&hub.dir, &["pair", "--mac", "--phone"], PHONE_ENV);
     assert_ne!(code, 0);
     let (code, out, _) = mc_env(&hub.dir, &["pair", "--mac"], &[]);
     assert_ne!(code, 0, "{out}");
 
-    // The app pairs as the window app does: the tailnet port, the label "Mac".
-    let body = json!({ "code": pair_code, "label": "Mac" }).to_string();
+    // The app pairs on the tailnet port. The label comes from the code, whatever it sends.
+    let body = json!({ "code": pair_code, "label": "Anything" }).to_string();
     let r = send(hub.phone_port, hub.phone_req("POST", "/pair").body(&body)).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["session"]["client"], json!("phone"));
     assert_eq!(r.json()["session"]["label"], json!("Mac"));
     let token = r.json()["token"].as_str().unwrap().to_string();
-    // Its token is still only for the tailnet port.
+    // Its token is still only for the tailnet port: the label grants nothing.
     assert_eq!(hub.get("/state", Some(&token)).await.status, 403);
     let ev = json!({ "id": "7a2d4e5f-0000-4000-8000-0000000000a1", "type": "message",
                      "itemId": "D-1", "payload": { "text": "from the other Mac" } });
@@ -1019,8 +1021,12 @@ async fn mc_pair_mac_prints_the_link_alone_and_the_app_acts_as_the_mac() {
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["event"]["device"], json!("mac"), "{}", r.body);
 
-    // The phone, paired the phone's way, is still the phone.
-    let (phone, _) = hub.pair_as(ClientKind::Phone).await;
+    // A phone code whose client claims "Mac" is still the phone, with no label.
+    let body = json!({ "code": phone_code(&hub), "label": "Mac" }).to_string();
+    let r = send(hub.phone_port, hub.phone_req("POST", "/pair").body(&body)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.json()["session"].get("label").is_none(), "{}", r.body);
+    let phone = r.json()["token"].as_str().unwrap().to_string();
     let ev = json!({ "id": "7a2d4e5f-0000-4000-8000-0000000000a2", "type": "message",
                      "itemId": "D-1", "payload": { "text": "from the phone" } });
     let r = hub.phone_post("/events", &phone, &ev).await;
@@ -1033,4 +1039,32 @@ async fn mc_pair_mac_prints_the_link_alone_and_the_app_acts_as_the_mac() {
         .map(|e| &e["device"])
         .collect();
     assert_eq!(devices, [&json!("mac"), &json!("phone")], "{inbox}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mac_app_code_lives_five_minutes_and_a_phone_code_one() {
+    let hub = phone_hub().await;
+    let mac_code = |hub: &TestHub| {
+        hub.store()
+            .write(|tx, now| mc::auth::create_mac_app_code(tx, now))
+            .unwrap()
+            .code
+    };
+    let pair = |code: String| {
+        let body = json!({ "code": code }).to_string();
+        send(hub.phone_port, hub.phone_req("POST", "/pair").body(&body))
+    };
+    // The codes are written at real time; the hub's clock moves on.
+    let (phone, mac, mac_mid, mac_late) =
+        (phone_code(&hub), mac_code(&hub), mac_code(&hub), mac_code(&hub));
+    hub.advance(Duration::from_secs(61));
+    assert_eq!(pair(phone).await.status, 401, "a phone code after 61 s");
+    let r = pair(mac.clone()).await;
+    assert_eq!(r.status, 200, "a --mac code after 61 s: {}", r.body);
+    assert_eq!(r.json()["session"]["label"], json!("Mac"));
+    assert_eq!(pair(mac).await.status, 401, "a --mac code works once");
+    hub.advance(Duration::from_secs(237));
+    assert_eq!(pair(mac_mid).await.status, 200, "a --mac code after 298 s");
+    hub.advance(Duration::from_secs(3));
+    assert_eq!(pair(mac_late).await.status, 401, "a --mac code after 301 s");
 }

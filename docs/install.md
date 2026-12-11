@@ -179,11 +179,11 @@ On this Mac:
 
 4. Install the new `mc` and rebuild and reinstall the window app (step 5), then start it.
 
-Then, within one minute:
+Then, within five minutes:
 
 5. On the other Mac: `mc pair --mac`. It prints `{"url": "https://<phone_host>/#pair=...",
-   ...}`. Copy the URL alone. The link works once and lasts 60 s. To get it to this Mac, use
-   Universal Clipboard (both Macs signed in to the same Apple account, with Handoff on), or
+   ...}`. Copy the URL alone. The link works once and lasts 5 minutes. To get it to this Mac,
+   use Universal Clipboard (both Macs signed in to the same Apple account, with Handoff on), or
    any way you trust. If it expires, run `mc pair --mac` again.
 6. On this Mac: menu-bar menu, **Add hub from copied link…**. The app reads the link from the
    clipboard, shows the host it is about to pair with, and asks. Check the host is the other
@@ -197,7 +197,8 @@ Check:
   other under its own name, with a tick on the one shown. Choosing one shows it in the main
   window.
 - The menu-bar count is the total of urgent items on both hubs.
-- On the other Mac, `mc auth list` shows a session with client `phone` and label `Mac`. An
+- On the other Mac, `mc auth list` shows a session with client `phone` and label `Mac` (the
+  hub takes the label from the `--mac` link, not from the app). An
   action from the app is recorded there with device `mac`.
 - Only the hub in the main window makes sounds, speaks and notifies. The other hub is quiet,
   but its urgent items still count in the menu bar.
