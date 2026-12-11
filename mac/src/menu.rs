@@ -8,7 +8,7 @@
 //! `mc:` the page's keydown leaves ⌘Z and ⇧⌘Z to these items, so nothing runs twice.
 //!
 //! The hubs (slice 16): the Window menu ends with one check item per hub, the local hub (the
-//! app's name) first and then each remote hub by its label, the one in the main window ticked;
+//! app's name) first and then each remote hub by its label, the open ones ticked;
 //! choosing one shows it there. The menu-bar menu ([`tray`]) has the same items, then "Add hub
 //! from copied link…" and "Remove hub". No key is added for any of them.
 
@@ -23,9 +23,6 @@ pub const ADD_TITLE: &str = "Add hub from copied link…";
 /// One of "Remove hub"'s items: this and the hub's key.
 pub const REMOVE: &str = "hub-remove:";
 pub const REMOVE_TITLE: &str = "Remove hub";
-/// "Open in a window of its own" and its items' id prefix (`hub-window:<key>`).
-pub const WINDOW: &str = "hub-window:";
-pub const WINDOW_TITLE: &str = "Open in a window of its own";
 
 /// One of the Edit menu's own items.
 pub struct Item {
@@ -66,9 +63,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             for item in hub_items(app)? {
                 edit.append(&item)?;
             }
-            if let Some(sub) = window_submenu(app)? {
-                edit.append(&sub)?;
-            }
             continue;
         }
         if edit.text()? != "Edit" {
@@ -90,12 +84,16 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 }
 
 /// The hubs as check items: the local hub first, under the app's name, then each remote hub
-/// by its label; the main window's hub ticked.
+/// by its label; the open hubs (each a tab) ticked.
 fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
     let Some(hubs) = app.try_state::<crate::Hubs>() else {
         return Ok(Vec::new());
     };
     let list = hubs.list();
+    let open = app
+        .try_state::<crate::HubWindows>()
+        .map(|w| w.hubs())
+        .unwrap_or_default();
     let counts = app
         .try_state::<crate::CountTexts>()
         .map(|c| c.0.lock().unwrap().clone())
@@ -108,7 +106,7 @@ fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
         format!("{HUB}{}", crate::hubs::LOCAL),
         entry(crate::hubs::LOCAL, crate::app_name()),
         true,
-        list.main == crate::hubs::LOCAL,
+        open.iter().any(|k| k == crate::hubs::LOCAL),
         None::<&str>,
     )?];
     for r in &list.remotes {
@@ -117,47 +115,34 @@ fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
             format!("{HUB}{}", r.key),
             entry(&r.key, &r.label),
             true,
-            list.main == r.key,
+            open.contains(&r.key),
             None::<&str>,
         )?);
     }
     Ok(items)
 }
 
-/// "Open in a window of its own": every hub but the main window's (a hub is shown in one
-/// window at most), the local one first; none when there is no other hub.
-fn window_submenu(app: &AppHandle) -> tauri::Result<Option<Submenu<Wry>>> {
-    let Some(hubs) = app.try_state::<crate::Hubs>() else {
-        return Ok(None);
-    };
-    let list = hubs.list();
-    let mut entries = vec![(
-        crate::hubs::LOCAL.to_string(),
-        crate::app_name().to_string(),
-    )];
-    entries.extend(
-        list.remotes
-            .iter()
-            .map(|r| (r.key.clone(), r.label.clone())),
-    );
-    entries.retain(|(key, _)| *key != list.main);
-    if entries.is_empty() {
-        return Ok(None);
-    }
-    let sub = Submenu::with_id(app, "hub-window", WINDOW_TITLE, true)?;
-    for (key, label) in entries {
-        sub.append(&MenuItem::with_id(
+/// The tab bar's "+" menu: the hubs that are not open (`closed`: key and name), then "Add hub
+/// from copied link…". Its items reach [`chosen`] like the menus' own.
+pub fn plus(app: &AppHandle, closed: &[(String, String)]) -> tauri::Result<Menu<Wry>> {
+    let menu = Menu::new(app)?;
+    for (key, name) in closed {
+        menu.append(&MenuItem::with_id(
             app,
-            format!("{WINDOW}{key}"),
-            label,
+            format!("{HUB}{key}"),
+            name,
             true,
             None::<&str>,
         )?)?;
     }
-    Ok(Some(sub))
+    if !closed.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    menu.append(&MenuItem::with_id(app, ADD, ADD_TITLE, true, None::<&str>)?)?;
+    Ok(menu)
 }
 
-/// The menu-bar menu: the shortcut's failure (if it could not be had), Show, the hubs, "Open in a window of its own", "Add hub
+/// The menu-bar menu: the shortcut's failure (if it could not be had), Show, the hubs, "Add hub
 /// from copied link…", "Remove hub" (when there is a remote hub), "Sound for messages", Quit.
 pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let parts = app.state::<crate::TrayParts>();
@@ -175,7 +160,6 @@ pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         accel,
     )?;
     let hubs = hub_items(app)?;
-    let windows = window_submenu(app)?;
     let add = MenuItem::with_id(app, ADD, ADD_TITLE, true, None::<&str>)?;
     let remotes = app
         .try_state::<crate::Hubs>()
@@ -219,9 +203,6 @@ pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for h in &hubs {
         items.push(h);
     }
-    if let Some(w) = &windows {
-        items.push(w);
-    }
     items.push(&add);
     if let Some(r) = &remove {
         items.push(r);
@@ -260,7 +241,7 @@ pub fn refresh(app: &AppHandle) {
 
 /// A menu item was chosen: Undo or Redo runs its script in the page; the menu-bar menu's "Sound
 /// for messages" flips the sound (menu events from the menu-bar menu come here too); a hub's
-/// item shows it in the main window; "Add hub…" and "Remove hub"'s items do that; anything else
+/// item opens its tab (or brings it forward); "Add hub…" and "Remove hub"'s items do that; anything else
 /// is not ours.
 pub fn chosen(app: &AppHandle, id: &str) {
     if id == crate::sound::MENU_ID {
@@ -270,12 +251,8 @@ pub fn chosen(app: &AppHandle, id: &str) {
     if let Some(key) = id.strip_prefix(HUB) {
         crate::choose_hub(app, key);
         // A click flips a check item's tick by itself: the menus are built again, so the tick
-        // is on the main window's hub whichever was clicked.
+        // is on the open hubs whichever was clicked.
         refresh(app);
-        return;
-    }
-    if let Some(key) = id.strip_prefix(WINDOW) {
-        crate::open_hub_window(app, key);
         return;
     }
     if id == ADD {

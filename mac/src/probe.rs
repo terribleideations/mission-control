@@ -8,6 +8,10 @@
 //!   window; then deleted);
 //! - `<dir>/close` holds a window's label: the window is closed as by its close button (then
 //!   deleted);
+//! - `<dir>/plus` presses the tab bar's "+" as AppKit would (then deleted; the menu it would
+//!   show is logged);
+//! - `<dir>/tabs` logs each hub window: its tab group's size, its tab's title, whether the tab
+//!   bar shows and whether it is visible (then deleted);
 //! - `<dir>/hide` hides the window (then is deleted);
 //! - `<dir>/show` really shows the window (then is deleted; only with the user expecting it);
 //! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
@@ -93,6 +97,31 @@ pub fn start(app: AppHandle) {
                     write(&format!("closing {}", label.trim()));
                     let _ = w.close();
                 }
+            }
+            if std::fs::remove_file(dir.join("plus")).is_ok() {
+                let _ = app.run_on_main_thread(|| {
+                    if let Some(mtm) = objc2::MainThreadMarker::new() {
+                        crate::tabs::press_plus(mtm);
+                    }
+                });
+            }
+            if std::fs::remove_file(dir.join("tabs")).is_ok() {
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let hubs = h.state::<crate::HubWindows>().hubs();
+                    for hub in hubs {
+                        if let Some(w) = crate::window_for(&h, &hub) {
+                            write(&format!(
+                                "tabs {hub} group {} title {:?} bar {} visible {}",
+                                crate::tabs::group_size(&w),
+                                crate::tabs::title(&w),
+                                crate::tabs::bar_visible(&w),
+                                w.is_visible().unwrap_or(false)
+                            ));
+                        }
+                    }
+                    write("tabs end");
+                });
             }
             if std::fs::remove_file(dir.join("hide")).is_ok()
                 && let Some(w) = crate::main_window(&app)
