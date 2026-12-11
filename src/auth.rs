@@ -98,7 +98,12 @@ pub fn create_mac_app_code(conn: &Connection, now: Timestamp) -> Result<PairCode
     create_code(conn, now, ClientKind::Phone, MAC_APP_CODE_TTL_SECS)
 }
 
-fn create_code(conn: &Connection, now: Timestamp, client: ClientKind, ttl: i64) -> Result<PairCode> {
+fn create_code(
+    conn: &Connection,
+    now: Timestamp,
+    client: ClientKind,
+    ttl: i64,
+) -> Result<PairCode> {
     let code = random_hex(CODE_BYTES);
     let expires_at = now.plus(Duration::seconds(ttl));
     // Codes long past their expiry are of no use to anyone; keep the table small.

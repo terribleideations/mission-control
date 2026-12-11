@@ -12,9 +12,7 @@
 //! choosing one shows it there. The menu-bar menu ([`tray`]) has the same items, then "Add hub
 //! from copied link…" and "Remove hub". No key is added for any of them.
 
-use tauri::menu::{
-    CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu,
-};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Manager, Runtime, Wry};
 
 /// A hub's check item's id: this and the hub's key.
@@ -185,7 +183,7 @@ pub fn tray(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 }
 
 /// Builds the menu bar and the menu-bar menu again, after the hubs changed (or a hub's tick
-/// moved).
+/// moved). Probe mode logs the menu bar each time (`menu …` lines).
 pub fn refresh(app: &AppHandle) {
     match build(app) {
         Ok(m) => {
@@ -221,6 +219,9 @@ pub fn chosen(app: &AppHandle, id: &str) {
     }
     if let Some(key) = id.strip_prefix(HUB) {
         crate::choose_hub(app, key);
+        // A click flips a check item's tick by itself: the menus are built again, so the tick
+        // is on the main window's hub whichever was clicked.
+        refresh(app);
         return;
     }
     if id == ADD {
@@ -232,7 +233,7 @@ pub fn chosen(app: &AppHandle, id: &str) {
         return;
     }
     if let Some(item) = ITEMS.iter().find(|i| i.id == id)
-        && let Some(w) = app.get_webview_window("main")
+        && let Some(w) = crate::main_window(app)
     {
         let _ = w.eval(item.script);
     }

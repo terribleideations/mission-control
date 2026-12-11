@@ -126,7 +126,10 @@ pub async fn speak(
 
 /// Stops the speech at once (the page's Stop, typing, sending, another thread, Voice off).
 #[tauri::command]
-pub fn stop_speaking(speech: tauri::State<'_, std::sync::Arc<Speech>>, window: tauri::WebviewWindow) {
+pub fn stop_speaking(
+    speech: tauri::State<'_, std::sync::Arc<Speech>>,
+    window: tauri::WebviewWindow,
+) {
     if !crate::page_showing(&window, "speak stop") {
         return;
     }

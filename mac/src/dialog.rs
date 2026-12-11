@@ -71,9 +71,7 @@ pub fn confirm(text: &str, ok: &str) -> bool {
         let a = std::fs::read_to_string(dir.join("answer")).unwrap_or_default();
         return a.trim() == "yes";
     }
-    command(text, ok, true)
-        .status()
-        .is_ok_and(|s| s.success())
+    command(text, ok, true).status().is_ok_and(|s| s.success())
 }
 
 /// Says `text`, with OK. Blocks until it is closed: call it off the main thread.

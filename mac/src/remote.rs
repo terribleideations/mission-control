@@ -60,12 +60,9 @@ fn make_config() -> io::Result<rustls::ClientConfig> {
         .map_err(io::Error::other)?;
     #[cfg(debug_assertions)]
     if let Some(roots) = test_roots()? {
-        return Ok(builder
-            .with_root_certificates(roots)
-            .with_no_client_auth());
+        return Ok(builder.with_root_certificates(roots).with_no_client_auth());
     }
-    let verifier =
-        rustls_platform_verifier::Verifier::new(provider).map_err(io::Error::other)?;
+    let verifier = rustls_platform_verifier::Verifier::new(provider).map_err(io::Error::other)?;
     Ok(builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
@@ -96,7 +93,9 @@ fn test_roots() -> io::Result<Option<rustls::RootCertStore>> {
 fn address(host: &str) -> String {
     #[cfg(debug_assertions)]
     if crate::probe::on()
-        && let Some(a) = std::env::var("MCW_TEST_CONNECT").ok().filter(|a| !a.is_empty())
+        && let Some(a) = std::env::var("MCW_TEST_CONNECT")
+            .ok()
+            .filter(|a| !a.is_empty())
     {
         return a;
     }
@@ -118,7 +117,12 @@ pub async fn connect(host: &str) -> io::Result<Stream> {
     };
     tokio::time::timeout(CONNECT_DEADLINE, go)
         .await
-        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "no connection in time")))
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no connection in time",
+            ))
+        })
 }
 
 /// Whether `e` is a certificate that did not verify for the hub's name.
@@ -220,8 +224,8 @@ pub async fn pair(host: &str, code: &str) -> Result<String, PairError> {
     .map_err(|e| PairError::Unreachable(e.to_string()))?;
     match r.status {
         200 => {
-            let v: serde_json::Value = serde_json::from_slice(&r.body)
-                .map_err(|_| PairError::Odd("not JSON".into()))?;
+            let v: serde_json::Value =
+                serde_json::from_slice(&r.body).map_err(|_| PairError::Odd("not JSON".into()))?;
             match v["token"].as_str() {
                 Some(t) if is_token(t) => Ok(t.to_string()),
                 _ => Err(PairError::Odd("no token".into())),
@@ -241,7 +245,7 @@ pub struct Shell {
 }
 
 /// The content of `<meta name="<name>" content="...">` in `html`, unescaped.
-fn meta<'a>(html: &'a str, name: &str) -> Option<String> {
+fn meta(html: &str, name: &str) -> Option<String> {
     let start = format!("<meta name=\"{name}\" content=\"");
     let i = html.find(&start)? + start.len();
     let end = html[i..].find('"')?;
@@ -286,7 +290,10 @@ pub fn read_shell(html: &str) -> Shell {
 pub async fn shell(host: &str) -> io::Result<Shell> {
     let r = request(host, None, "GET", "/", None, &[]).await?;
     if r.status != 200 {
-        return Err(io::Error::other(format!("the hub's page: status {}", r.status)));
+        return Err(io::Error::other(format!(
+            "the hub's page: status {}",
+            r.status
+        )));
     }
     Ok(read_shell(&String::from_utf8_lossy(&r.body)))
 }
@@ -349,7 +356,10 @@ manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
             headers(o, Some("Bearer t"), "POST"),
             vec![("Authorization", "Bearer t"), ("Origin", o)]
         );
-        assert_eq!(headers(o, Some("Bearer t"), "GET"), vec![("Authorization", "Bearer t")]);
+        assert_eq!(
+            headers(o, Some("Bearer t"), "GET"),
+            vec![("Authorization", "Bearer t")]
+        );
         assert_eq!(headers(o, None, "GET"), Vec::<(&str, &str)>::new());
         assert_eq!(headers(o, None, "POST"), vec![("Origin", o)]);
     }

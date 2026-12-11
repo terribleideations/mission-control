@@ -160,11 +160,131 @@ fn too_large(app: &AppHandle) {
     reload_main(app);
 }
 
-/// The main window loads its hub's page again (the views above reload until it answers).
+/// The main window loads its hub's page again (the views above reload until it answers). If
+/// the hub chosen for it is not the one it was built for, it is built again for that hub: each
+/// remote hub's page has a WebKit data store of its own ([`profile_for`]), and a webview's
+/// store cannot change.
 fn reload_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.navigate(page_url(&app.state::<Hubs>().main()));
+    let want = app.state::<Hubs>().main();
+    let (label, built_for) = app.state::<MainWindow>().get();
+    if built_for == want {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.navigate(page_url(&want));
+        }
+        return;
     }
+    if let Err(e) = rebuild_main(app, &want) {
+        log(&format!("the main window for {want}: {e}"));
+    }
+}
+
+/// The main window as it is now: its label (`main`, then `main-1`, `main-2`... each time it is
+/// built again for another hub) and the hub it was built for.
+#[derive(Default)]
+struct MainWindow(Mutex<(String, String)>, AtomicU32);
+
+impl MainWindow {
+    fn get(&self) -> (String, String) {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The main window, whichever label it has now.
+fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window(&app.state::<MainWindow>().get().0)
+}
+
+/// The WebKit data store a hub's page keeps its storage in: the default one for the local hub
+/// (so its read marks, drafts and speed are kept as they were), and one of its own for each
+/// remote hub, from its key. WebKit keys a custom scheme's storage by the scheme, not the host,
+/// so `mc://<key>/` alone would share the local page's storage.
+fn profile_for(key: &str) -> Option<[u8; 16]> {
+    if key == hubs::LOCAL {
+        return None;
+    }
+    let mut id = *b"mc-hub\0\0\0\0\0\0\0\0\0\0";
+    let hex = key.strip_prefix('h')?;
+    for (i, b) in id[8..].iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+/// Builds the main window for `hub` under `label`, hidden or shown, at `place` (position and
+/// size, logical) or the default size.
+fn build_main(
+    app: &AppHandle,
+    label: &str,
+    hub: &str,
+    visible: bool,
+    place: Option<(f64, f64, f64, f64)>,
+) -> tauri::Result<tauri::WebviewWindow> {
+    *app.state::<MainWindow>().0.lock().unwrap() = (label.to_string(), hub.to_string());
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::CustomProtocol(page_url(hub)));
+    let window = match profile_for(hub) {
+        Some(id) => window.profile_identifier(id),
+        None => window,
+    };
+    let nav = app.clone();
+    let own = label.to_string();
+    let window = window
+        // The window only ever shows its hub's page: no other origin, another hub's included,
+        // whatever a link, a script or a redirect asks.
+        .on_navigation(move |url| {
+            url.scheme() == "mc" && url.host_str() == hub_of(&nav, &own).as_deref()
+        })
+        .on_page_load(|w, p| {
+            // A new document: the old one's streams end with it, and so does its speech.
+            if p.event() == PageLoadEvent::Started {
+                w.state::<Streams>().new_document();
+                w.state::<Arc<speech::Speech>>().stop();
+            }
+            #[cfg(debug_assertions)]
+            probe::write(&format!(
+                "[{}] page load {:?} {}",
+                probe::now_ms(),
+                p.event(),
+                w.url().map(|u| u.to_string()).unwrap_or_default()
+            ));
+        })
+        .title(app_name())
+        // A file dropped on the window goes to the page (a picture onto the reply box), not to
+        // Tauri, which would take it and tell the page nothing.
+        .disable_drag_drop_handler()
+        .visible(visible)
+        .focused(visible)
+        // The page must keep up with the stream while the window is hidden, or alerts would
+        // wait until it is shown (WebKit suspends hidden views after ~5 minutes).
+        .background_throttling(BackgroundThrottlingPolicy::Disabled);
+    let window = match place {
+        Some((x, y, w, h)) => window.position(x, y).inner_size(w, h),
+        None => window.inner_size(1100.0, 800.0),
+    };
+    window.build()
+}
+
+/// The main window again, for `hub`: a new one where the old one was (shown or hidden as it
+/// was), then the old one closed.
+fn rebuild_main(app: &AppHandle, hub: &str) -> tauri::Result<()> {
+    let old = main_window(app);
+    let mut visible = !probing();
+    let mut place = None;
+    if let Some(o) = &old {
+        visible = visible && o.is_visible().unwrap_or(true);
+        let scale = o.scale_factor().unwrap_or(1.0);
+        if let (Ok(p), Ok(s)) = (o.outer_position(), o.inner_size()) {
+            let (p, s) = (p.to_logical::<f64>(scale), s.to_logical::<f64>(scale));
+            place = Some((p.x, p.y, s.width, s.height));
+        }
+    }
+    let n = app.state::<MainWindow>().1.fetch_add(1, Ordering::SeqCst) + 1;
+    build_main(app, &format!("main-{n}"), hub, visible, place)?;
+    #[cfg(debug_assertions)]
+    probe::write(&format!("main window rebuilt for {hub}"));
+    if let Some(o) = old {
+        let _ = o.destroy();
+    }
+    Ok(())
 }
 
 fn html_page(page: &str) -> tauri::http::Response<Vec<u8>> {
@@ -240,7 +360,10 @@ impl Hubs {
             return Some(t.clone());
         }
         let t = keychain::token(key)?;
-        self.tokens.lock().unwrap().insert(key.to_string(), t.clone());
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), t.clone());
         Some(t)
     }
 
@@ -255,9 +378,10 @@ impl Hubs {
 }
 
 /// The hub a webview belongs to, by its label (never by anything its page says): the main
-/// window's is the hub chosen for it.
+/// window's is the hub it was built for; a main window being replaced has none.
 fn hub_of(app: &AppHandle, label: &str) -> Option<String> {
-    (label == "main").then(|| app.state::<Hubs>().main())
+    let (main, built_for) = app.state::<MainWindow>().get();
+    (label == main).then_some(built_for)
 }
 
 /// The hub of the page in `w`: its webview's hub, and only while the document in it is that
@@ -370,7 +494,10 @@ async fn pair_hub(app: &AppHandle, link: &hubs::PairLink) -> Result<(), String> 
     let label = shell
         .name
         .unwrap_or_else(|| link.host.split('.').next().unwrap_or("Hub").to_string());
-    hubs.links.lock().unwrap().insert(key.clone(), shell.link_hosts);
+    hubs.links
+        .lock()
+        .unwrap()
+        .insert(key.clone(), shell.link_hosts);
     hubs.change(|l| l.add(&link.host, &label));
     log(&format!("hub added {key} {} {label:?}", link.host));
     #[cfg(debug_assertions)]
@@ -436,7 +563,9 @@ async fn forward(
     let method = req.method().as_str().to_string();
     let shown: String = path.chars().take(80).collect();
     let Some(hub) = hub_of(app, label).filter(|h| req.uri().host() == Some(h.as_str())) else {
-        log(&format!("refused {method} {shown:?}: not this webview's hub"));
+        log(&format!(
+            "refused {method} {shown:?}: not this webview's hub"
+        ));
         return error_response(403, "not this window's hub");
     };
     let local = hub == hubs::LOCAL;
@@ -543,7 +672,9 @@ async fn forward_remote(
     };
     let page = method == "GET" && path == "/";
     let Some(token) = hubs.token(key) else {
-        log(&format!("{method} {path} for {key}: no pairing in the Keychain"));
+        log(&format!(
+            "{method} {path} for {key}: no pairing in the Keychain"
+        ));
         return if page {
             html_page(&named_for(NO_PAIRING, &hub.label))
         } else {
@@ -633,7 +764,7 @@ const STREAM_HEAD_DEADLINE: Duration = Duration::from_secs(15);
 /// An open stream: from the local hub's socket, or from a remote hub over HTTPS.
 enum Frames {
     Local(http::Body),
-    Remote(http::Body<remote::Stream>),
+    Remote(Box<http::Body<remote::Stream>>),
 }
 
 impl Frames {
@@ -659,7 +790,7 @@ async fn open_frames(app: &AppHandle, hub: &str) -> std::io::Result<(u16, Frames
         .token(hub)
         .ok_or_else(|| std::io::Error::other("not paired"))?;
     let (status, b) = remote::open_stream(&r.host, &token).await?;
-    Ok((status, Frames::Remote(b)))
+    Ok((status, Frames::Remote(Box::new(b))))
 }
 
 /// Opens `POST /stream` on the page's hub and pushes its text to `on_frame`, whole SSE frames at a
@@ -747,11 +878,13 @@ async fn stream_open(
                     reload_main(window.app_handle());
                 }
             }
-            Err(if http::is_not_verified(&e) || remote::is_not_verified(&e) {
-                "hub not verified".into()
-            } else {
-                "hub down".into()
-            })
+            Err(
+                if http::is_not_verified(&e) || remote::is_not_verified(&e) {
+                    "hub not verified".into()
+                } else {
+                    "hub down".into()
+                },
+            )
         }
         // Ended by a page load (or stream_close) before the head came.
         Err(_) => Err("the page has gone".into()),
@@ -789,7 +922,11 @@ fn open_command(url: &str) -> std::process::Command {
 /// only https to a host on that hub's own list ([`route::remote_link_allowed`]), whatever the
 /// page says the link is.
 #[tauri::command]
-fn open_link(window: tauri::WebviewWindow, url: String, message: Option<bool>) -> Result<(), String> {
+fn open_link(
+    window: tauri::WebviewWindow,
+    url: String,
+    message: Option<bool>,
+) -> Result<(), String> {
     let Some(hub) = page_hub(&window) else {
         return Err("not a hub's page".into());
     };
@@ -987,7 +1124,7 @@ fn open_item(app: &AppHandle, hub: &str, item: &str) {
     app.state::<PendingOpen>().set(hub, item);
     // Another hub's page takes it once it has loaded and has its first state.
     choose_hub(app, hub);
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = main_window(app) {
         // A page that is not ready yet takes it when it is.
         let _ = w.eval("if (typeof window.mcPendingOpen === 'function') window.mcPendingOpen();");
     }
@@ -1098,7 +1235,7 @@ fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
                 if let Some(tray) = &tray {
                     let _ = tray.set_title(Some(title.as_str()));
                 }
-                if let Some(w) = app.get_webview_window("main") {
+                if let Some(w) = main_window(&app) {
                     let _ = w.set_badge_count(badge);
                 }
                 last = Some(title);
@@ -1121,7 +1258,7 @@ fn show_window(app: &AppHandle) {
 }
 
 fn really_show(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = main_window(app) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
@@ -1175,6 +1312,7 @@ fn main() {
         .manage(PendingOpen::default())
         .manage(Arc::new(speech::Speech::default()))
         .manage(TrayHold::default())
+        .manage(MainWindow::default())
         .manage(RemoteCounts::default())
         .register_asynchronous_uri_scheme_protocol("mc", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
@@ -1225,47 +1363,11 @@ fn main() {
             if probing {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
-            let window =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::CustomProtocol(page_url(&first)));
-            let nav = handle.clone();
-            let window = window
-                // The window only ever shows its hub's page: no other origin, another hub's
-                // included, whatever a link, a script or a redirect asks. The app switches hubs
-                // by choosing the hub first (choose_hub), then loading its page.
-                .on_navigation(move |url| {
-                    url.scheme() == "mc"
-                        && url.host_str() == hub_of(&nav, "main").as_deref()
-                })
-                .on_page_load(|w, p| {
-                    // A new document: the old one's streams end with it, and so does its speech.
-                    if p.event() == PageLoadEvent::Started {
-                        w.state::<Streams>().new_document();
-                        w.state::<Arc<speech::Speech>>().stop();
-                    }
-                    #[cfg(debug_assertions)]
-                    probe::write(&format!(
-                        "[{}] page load {:?} {}",
-                        probe::now_ms(),
-                        p.event(),
-                        w.url().map(|u| u.to_string()).unwrap_or_default()
-                    ));
-                });
-            window
-                .title(app_name())
-                // A file dropped on the window goes to the page (a picture onto the reply box),
-                // not to Tauri, which would take it and tell the page nothing.
-                .disable_drag_drop_handler()
-                .inner_size(1100.0, 800.0)
-                .visible(!probing)
-                .focused(!probing)
-                // The page must keep up with the stream while the window is hidden, or alerts
-                // would wait until it is shown (WebKit suspends hidden views after ~5 minutes).
-                .background_throttling(BackgroundThrottlingPolicy::Disabled)
-                .build()?;
+            build_main(&handle, "main", &first, !probing, None)?;
             #[cfg(debug_assertions)]
             probe::write(&format!(
                 "window title {:?}",
-                app.get_webview_window("main")
+                main_window(&handle)
                     .and_then(|w| w.title().ok())
                     .unwrap_or_default()
             ));
@@ -1280,12 +1382,6 @@ fn main() {
             log(&format!("tauri dev mode: {}", tauri::is_dev()));
             #[cfg(debug_assertions)]
             probe::write(&format!("tauri dev mode: {}", tauri::is_dev()));
-            #[cfg(debug_assertions)]
-            if let Some(m) = app.menu() {
-                for line in menu::describe(&m) {
-                    probe::write(&line);
-                }
-            }
             #[cfg(debug_assertions)]
             probe::write(&format!("shortcut {}: {registered:?}", shortcut::SHOW));
 
@@ -1400,7 +1496,10 @@ mod tests {
         assert_eq!(total(&[c(0, true)]), ("!".into(), None));
         assert_eq!(total(&[None]), ("–".into(), None));
         // A quiet hub's urgent items count too; a hub that is down adds nothing.
-        assert_eq!(total(&[c(1, false), c(3, false), None]), ("4".into(), Some(4)));
+        assert_eq!(
+            total(&[c(1, false), c(3, false), None]),
+            ("4".into(), Some(4))
+        );
         assert_eq!(total(&[None, c(1, true)]), ("1!".into(), Some(1)));
         assert_eq!(total(&[None, None]), ("–".into(), None));
     }
@@ -1408,11 +1507,40 @@ mod tests {
     #[test]
     fn a_count_is_read_from_a_state() {
         let s = br#"{"header":{"urgent":3},"stuck":[],"channel":{"state":"live"}}"#;
-        assert_eq!(read_count(s), Count { urgent: 3, problem: false });
+        assert_eq!(
+            read_count(s),
+            Count {
+                urgent: 3,
+                problem: false
+            }
+        );
         let s = br#"{"header":{"urgent":0},"stuck":[{"id":1}],"channel":null}"#;
-        assert_eq!(read_count(s), Count { urgent: 0, problem: true });
+        assert_eq!(
+            read_count(s),
+            Count {
+                urgent: 0,
+                problem: true
+            }
+        );
         let s = br#"{"header":{"urgent":1},"channel":{"state":"off"}}"#;
-        assert_eq!(read_count(s), Count { urgent: 1, problem: true });
+        assert_eq!(
+            read_count(s),
+            Count {
+                urgent: 1,
+                problem: true
+            }
+        );
+    }
+
+    #[test]
+    fn each_remote_hub_has_a_data_store_of_its_own_and_the_local_one_the_default() {
+        assert_eq!(profile_for(hubs::LOCAL), None);
+        let a = profile_for(&hubs::key_for("a.tail1.ts.net")).unwrap();
+        let b = profile_for(&hubs::key_for("b.tail1.ts.net")).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a, profile_for(&hubs::key_for("a.tail1.ts.net")).unwrap());
+        assert_eq!(&a[..8], b"mc-hub\0\0");
+        assert_eq!(profile_for("hzz"), None);
     }
 
     #[test]

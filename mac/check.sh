@@ -716,10 +716,18 @@ page "(function w(n) { const r = Array.from(document.querySelectorAll('#list .ro
 wait_for "^rpath links " 10
 grep -qx "rpath links 0" "$log" || fail "a remote hub's path became a link: $(grep '^rpath links ' "$log")"
 # Requests for another hub's origin, or for routes the page never makes, go nowhere.
-page "Promise.all([fetch('mc://localhost/events', { method: 'POST', mode: 'no-cors', body: '{}' }).catch(() => 0), fetch('/healthz').then((r) => r.status), fetch('/adapter').then((r) => r.status), fetch('/pair', { method: 'POST', body: '{}' }).then((r) => r.status), fetch('/stream', { method: 'POST', body: '{}' }).then((r) => r.status)]).then((x) => ($report)('rq ' + x.slice(1).join(' ')));"
+local_msgs() { "$mc" item show D-1 | python3 -c 'import json, sys; print(sum(1 for e in json.load(sys.stdin)["events"] if e["type"] == "message"))'; }
+before_msgs="$(local_msgs)"
+page "Promise.all([fetch('mc://localhost/events', { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ id: crypto.randomUUID(), type: 'message', itemId: 'D-1', payload: { text: 'from the remote page' } }) }).catch(() => 0), fetch('/healthz').then((r) => r.status), fetch('/adapter').then((r) => r.status), fetch('/pair', { method: 'POST', body: '{}' }).then((r) => r.status), fetch('/stream', { method: 'POST', body: '{}' }).then((r) => r.status)]).then((x) => ($report)('rq ' + x.slice(1).join(' ')));"
 wait_for "^rq " 10
 grep -qx "rq 403 403 403 403" "$log" || fail "the remote page's other requests: $(grep '^rq ' "$log")"
-grep -q 'refused POST "/events": not this webview.s hub' "$work/app.log" || fail "a request for the local hub's origin from the remote page was not refused"
+# WebKit may not send it at all; if it does, the app refuses it. Either way the local hub saves
+# nothing.
+sleep 1
+[ "$(local_msgs)" = "$before_msgs" ] || fail "a remote page's request reached the local hub"
+if grep -q 'POST "/events"' "$work/app.log"; then
+    grep -q 'refused POST "/events": not this webview.s hub' "$work/app.log" || fail "a request for the local hub's origin was not refused: $(grep '/events' "$work/app.log")"
+fi
 # It cannot navigate to another hub's page.
 loads="$(grep -c 'page load Started' "$log")"
 page "location.href = 'mc://localhost/';"
@@ -736,14 +744,19 @@ until [ "$(grep '^menu bar ' "$log" | tail -1 | tr -cd '0-9')" = "$want" ]; do
 done
 
 # 21e. Choosing hubs: each page has its own origin and storage; the local one keeps its own.
+loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:localhost"
-wait_for "^hub chosen localhost\$" 5
-wait_for "page load Finished mc://localhost/" 10
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "hub:localhost loaded $(grep 'page load Finished' "$log" | tail -1)"
 page "localStorage.setItem('mcw-hub-check', 'local'); ($report)('rs set ' + location.host);"
 wait_for "^rs set localhost" 5
-grep -q "^check hub:localhost .* on\$" "$log" || fail "the menu does not tick the local hub: $(grep '^check hub:' "$log" | tail -2)"
+sleep 0.5
+ticks="$(grep '^menu Window: check hub:' "$log" | tail -2 | tr '\n' '|')"
+[ "$ticks" = "menu Window: check hub:localhost Work Control on|menu Window: check hub:$bkey Remote Control off|" ] || fail "the Window menu's ticks: $ticks"
+loads="$(grep -c 'page load Finished' "$log")"
 choose "hub:$bkey"
-wait_for "page load Finished mc://$bkey/" 10
+wait_count "page load Finished" $((loads + 1)) 10
+grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub:$bkey loaded $(grep 'page load Finished' "$log" | tail -1)"
 page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check'));"
 wait_for "^rs remote " 5
 grep -qx "rs remote $bkey null" "$log" || fail "the remote page shares the local page's storage: $(grep '^rs remote ' "$log")"
@@ -778,4 +791,4 @@ l = json.load(open(sys.argv[1]))
 assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
 kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own, the chosen hub survives a restart, down and unverified are said, and Remove forgets it and its token"

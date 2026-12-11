@@ -1055,8 +1055,12 @@ async fn a_mac_app_code_lives_five_minutes_and_a_phone_code_one() {
         send(hub.phone_port, hub.phone_req("POST", "/pair").body(&body))
     };
     // The codes are written at real time; the hub's clock moves on.
-    let (phone, mac, mac_mid, mac_late) =
-        (phone_code(&hub), mac_code(&hub), mac_code(&hub), mac_code(&hub));
+    let (phone, mac, mac_mid, mac_late) = (
+        phone_code(&hub),
+        mac_code(&hub),
+        mac_code(&hub),
+        mac_code(&hub),
+    );
     hub.advance(Duration::from_secs(61));
     assert_eq!(pair(phone).await.status, 401, "a phone code after 61 s");
     let r = pair(mac.clone()).await;

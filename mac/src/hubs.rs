@@ -30,7 +30,7 @@ pub struct Remote {
 }
 
 /// The list, as kept on disk.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
     /// The hub the main window shows: [`LOCAL`] or a remote hub's key.
@@ -44,6 +44,16 @@ fn local() -> String {
     LOCAL.to_string()
 }
 
+/// The local hub alone, shown in the main window.
+impl Default for List {
+    fn default() -> List {
+        List {
+            main: local(),
+            remotes: Vec::new(),
+        }
+    }
+}
+
 impl List {
     /// The list in the file at `path`. A missing file is the local hub alone; a file that
     /// cannot be read or is not a list is logged and taken as the local hub alone too (the
@@ -51,17 +61,24 @@ impl List {
     pub fn load(path: &Path) -> List {
         let mut l = match std::fs::read(path) {
             Ok(b) => serde_json::from_slice::<List>(&b).unwrap_or_else(|e| {
-                crate::log(&format!("{}: {e}; showing the local hub only", path.display()));
+                crate::log(&format!(
+                    "{}: {e}; showing the local hub only",
+                    path.display()
+                ));
                 List::default()
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => List::default(),
             Err(e) => {
-                crate::log(&format!("{}: {e}; showing the local hub only", path.display()));
+                crate::log(&format!(
+                    "{}: {e}; showing the local hub only",
+                    path.display()
+                ));
                 List::default()
             }
         };
-        l.remotes
-            .retain(|r| is_tailnet_name(&r.host) && r.key == key_for(&r.host) && label_ok(&r.label));
+        l.remotes.retain(|r| {
+            is_tailnet_name(&r.host) && r.key == key_for(&r.host) && label_ok(&r.label)
+        });
         let mut seen = std::collections::HashSet::new();
         l.remotes.retain(|r| seen.insert(r.key.clone()));
         if l.main.is_empty() || l.key(&l.main).is_none() {
@@ -140,15 +157,6 @@ pub fn key_for(host: &str) -> String {
     format!("h{h:016x}")
 }
 
-/// Whether `key` has a remote hub key's shape.
-pub fn is_remote_key(key: &str) -> bool {
-    key.len() == 17
-        && key.starts_with('h')
-        && key[1..]
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// A label the menu may show: 1 to 40 characters, no control characters (as `mc`'s
 /// `app_name`).
 pub fn label_ok(label: &str) -> bool {
@@ -193,8 +201,10 @@ pub fn parse_pair_link(text: &str) -> Option<PairLink> {
     let rest = t.strip_prefix("https://")?;
     let (host, fragment) = rest.split_once("/#pair=")?;
     let host = host.to_ascii_lowercase();
-    let code_ok =
-        fragment.len() == 32 && fragment.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let code_ok = fragment.len() == 32
+        && fragment
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     (is_tailnet_name(&host) && code_ok).then(|| PairLink {
         host,
         code: fragment.to_string(),
@@ -216,7 +226,9 @@ mod tests {
     fn a_pairing_link_is_read_only_when_it_is_exactly_one() {
         let code = "0123456789abcdef0123456789abcdef";
         assert_eq!(
-            parse_pair_link(&format!("  https://Work-Mac.tail1234.ts.net/#pair={code}\n")),
+            parse_pair_link(&format!(
+                "  https://Work-Mac.tail1234.ts.net/#pair={code}\n"
+            )),
             Some(PairLink {
                 host: "work-mac.tail1234.ts.net".into(),
                 code: code.into()
@@ -250,7 +262,9 @@ mod tests {
         let src = include_str!("../../src/phone.rs");
         let mine = include_str!("hubs.rs");
         let body = |s: &str| {
-            let i = s.find("pub fn is_tailnet_name(host: &str) -> bool {").unwrap();
+            let i = s
+                .find("pub fn is_tailnet_name(host: &str) -> bool {")
+                .unwrap();
             let j = i + s[i..].find("\n}\n").unwrap();
             s[i..j].to_string()
         };
@@ -263,12 +277,16 @@ mod tests {
     #[test]
     fn keys_come_from_the_address_and_never_name_the_local_hub() {
         let k = key_for("work.tail1234.ts.net");
-        assert!(is_remote_key(&k), "{k}");
+        assert!(k.len() == 17 && k.starts_with('h'), "{k}");
         assert_eq!(k, key_for("work.tail1234.ts.net"));
         assert_ne!(k, key_for("home.tail1234.ts.net"));
-        assert!(!is_remote_key(LOCAL));
-        assert!(!is_remote_key("h0123"));
-        assert!(!is_remote_key("H0123456789abcdef"));
+        assert!(
+            k[1..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{k}"
+        );
+        assert_ne!(k, LOCAL);
     }
 
     #[test]
