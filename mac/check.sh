@@ -595,8 +595,8 @@ grep -qx "sound beep" "$log" || fail "on with no message_sound: $(grep '^sound '
 front="$here/target/debug/examples/tls_front"
 [ -x "$front" ] || fail "build the TLS front first: cargo build --example tls_front"
 ossl=/usr/bin/openssl
-mkcert() { # $1 name, $2 CA name, $3 host
-    "$ossl" req -x509 -newkey rsa:2048 -nodes -keyout "$work/$2.key" -out "$work/$2.pem" -days 2 -subj "/CN=$2" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" >/dev/null 2>&1
+mkcert() { # $1 name, $2 CA name (made once), $3 host
+    [ -f "$work/$2.pem" ] || "$ossl" req -x509 -newkey rsa:2048 -nodes -keyout "$work/$2.key" -out "$work/$2.pem" -days 2 -subj "/CN=$2" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" >/dev/null 2>&1
     "$ossl" req -newkey rsa:2048 -nodes -keyout "$work/$1.key" -out "$work/$1.csr" -subj "/CN=$3" >/dev/null 2>&1
     printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' "$3" >"$work/$1.ext"
     "$ossl" x509 -req -in "$work/$1.csr" -CA "$work/$2.pem" -CAkey "$work/$2.key" -CAcreateserial -out "$work/$1.pem" -days 2 -extfile "$work/$1.ext" >/dev/null 2>&1
