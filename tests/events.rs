@@ -744,6 +744,83 @@ async fn an_empty_decide_closes_the_question_with_no_words() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Voice (slice 15)
+
+/// A message or decide sent with Voice on carries `voice: true`: saved on the event, passed to
+/// the agent, and not on the message itself. `voice: false` or any other value is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voice_rides_on_a_message_and_a_decide_to_the_agent() {
+    let (hub, token) = hub_with(&[
+        ("Q-1", Kind::Question, State::Open),
+        ("D-2", Kind::Do, State::Open),
+    ])
+    .await;
+    for bad in [json!(false), json!("yes"), json!(1)] {
+        let r = hub
+            .post(
+                "/events",
+                &token,
+                &ev(
+                    &uuid(9),
+                    "message",
+                    Some("D-2"),
+                    json!({ "text": "hi", "voice": bad }),
+                ),
+            )
+            .await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+    }
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &ev(
+                &uuid(1),
+                "message",
+                Some("D-2"),
+                json!({ "text": "Read it to me", "voice": true }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = hub
+        .post(
+            "/events",
+            &token,
+            &ev(
+                &uuid(2),
+                "decide",
+                Some("Q-1"),
+                json!({ "text": "Ship it", "voice": true }),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let rows = event_rows(&hub.dir);
+    for (id, want) in [
+        (
+            uuid(1),
+            r#"{"type":"message","item":"D-2","text":"Read it to me","voice":true}"#,
+        ),
+        (
+            uuid(2),
+            r#"{"type":"decide","item":"Q-1","text":"Ship it","voice":true}"#,
+        ),
+    ] {
+        let row = rows.iter().find(|e| e["id"] == json!(id)).unwrap().clone();
+        let ev: mc::model::Event = serde_json::from_value(row).unwrap();
+        assert_eq!(mc::channel::channel_message(&ev, &hub.dir).0, want);
+    }
+    // The messages are as any other: nothing about the voice on them.
+    for m in mc_show_thread(&hub.dir, "D-2")
+        .into_iter()
+        .chain(mc_show_thread(&hub.dir, "Q-1"))
+    {
+        assert!(m.get("voice").is_none(), "{m}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Token, Host and Origin on POST /events
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

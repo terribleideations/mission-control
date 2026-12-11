@@ -391,6 +391,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 0.78rem; flex-wrap: wrap; color: var(--muted); }
 .msg-from { font-weight: 600; color: var(--ink); }
 .msg-text { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); line-height: 1.5; }
+/* Play on a message: quiet, beside the time; the accent while it is read (Stop). */
+.msg-play { background: none; border: 0; padding: 0; color: var(--muted); font: inherit; cursor: pointer; }
+.msg-play:hover { color: var(--ink); text-decoration: underline; }
+.msg-play.is-reading { color: var(--accent); font-weight: 600; }
 .delivery { margin-left: auto; font-size: 0.75rem; color: var(--muted); }
 .delivery-delivered { color: var(--body); }
 .delivery-answered { color: var(--accent); font-weight: 600; }
@@ -421,6 +425,10 @@ hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
   body.doc-open .layout > .card { visibility: hidden; }
 }
 .docs-btn { margin-left: 12px; white-space: nowrap; }
+/* Voice (slice 15): the header's switch, a pill while on. */
+.voice-btn { margin-left: 12px; white-space: nowrap; border-radius: 999px; padding: 2px 10px; }
+.voice-btn[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+.voice-btn[aria-pressed="true"]:hover { text-decoration: none; }
 .docs-btn[aria-expanded="true"] { text-decoration: underline; }
 .docs { border: 1px solid var(--edge); border-radius: 4px; background: var(--card); display: flex; flex-direction: column; overflow: clip; }
 .docs-headbox { flex: none; border-bottom: 1px solid var(--line); }
@@ -598,6 +606,7 @@ body.gated { overflow: hidden; }
 
   /* A doc, or the Docs list: a screen over everything, as the card is. */
   .docs-btn { margin-left: 0; min-height: 44px; padding: 0 6px; }
+  .voice-btn { margin-left: 0; min-height: 44px; padding: 0 10px; }
   .layout > .docs { position: fixed; z-index: 35; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vv-h, 100dvh); border: none; border-radius: 0; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   .docs-head { padding: 4px 12px 6px 4px; }
   .docs-title { font-size: 1.1rem; }

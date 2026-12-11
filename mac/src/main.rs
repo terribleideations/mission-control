@@ -19,6 +19,9 @@
 //! The sound for a message from the agent: the page decides when and calls
 //! [`sound::play_sound`]; "Sound for messages" in the menu-bar menu turns it off ([`sound`]).
 //!
+//! Voice (slice 15): the page reads a message aloud through [`speech::speak`] (the Mac's `say`,
+//! the text on stdin) and stops it with [`speech::stop_speaking`] ([`speech`]).
+//!
 //! Notifications: the page applies its alert rule and, in the window, calls [`notify`] rather
 //! than a browser notification. A click on one shows the window with that item's card open
 //! ([`open_item`]).
@@ -37,6 +40,7 @@ mod route;
 mod settings;
 mod shortcut;
 mod sound;
+mod speech;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -665,6 +669,7 @@ fn main() {
         .manage(Streams::default())
         .manage(alerts::Registry::default())
         .manage(PendingOpen::default())
+        .manage(Arc::new(speech::Speech::default()))
         .register_asynchronous_uri_scheme_protocol("mc", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -681,6 +686,8 @@ fn main() {
         open_link,
         open_path,
         sound::play_sound,
+        speech::speak,
+        speech::stop_speaking,
         probe::probe,
         probe_streams
     ]);
@@ -693,7 +700,9 @@ fn main() {
         ack_pending_open,
         open_link,
         open_path,
-        sound::play_sound
+        sound::play_sound,
+        speech::speak,
+        speech::stop_speaking
     ]);
     let app = builder
         .setup(|app| {
@@ -712,9 +721,10 @@ fn main() {
                 // a script or a redirect asks.
                 .on_navigation(|url| url.scheme() == "mc" && url.host_str() == Some("localhost"))
                 .on_page_load(|w, p| {
-                    // A new document: the old one's streams end with it.
+                    // A new document: the old one's streams end with it, and so does its speech.
                     if p.event() == PageLoadEvent::Started {
                         w.state::<Streams>().new_document();
+                        w.state::<Arc<speech::Speech>>().stop();
                     }
                     #[cfg(debug_assertions)]
                     probe::write(&format!(
@@ -838,6 +848,10 @@ fn main() {
         // A click on the Dock icon with the window hidden shows it again.
         if let tauri::RunEvent::Reopen { .. } = event {
             show_window(app);
+        }
+        // Quit: nothing goes on speaking after the app.
+        if let tauri::RunEvent::Exit = event {
+            app.state::<Arc<speech::Speech>>().stop();
         }
     });
 }

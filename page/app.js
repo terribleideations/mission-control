@@ -1157,7 +1157,9 @@
       for (const t of state.threads || []) {
         const at = (t.agentAts || [])[0];
         if (!at) continue;
-        if (sound.last !== null && at > sound.last && (t.itemId === null ? GENERAL : t.itemId) !== shown) fresh = true;
+        const key = t.itemId === null ? GENERAL : t.itemId;
+        // A message Voice reads aloud plays no chirp (slice 15).
+        if (sound.last !== null && at > sound.last && key !== shown && !voice.reads(key)) fresh = true;
         if (newest === null || at > newest) newest = at;
       }
       const first = sound.last === null;
@@ -1181,6 +1183,191 @@
       } else if (typeof window.__mcSoundProbe === 'function') {
         // The browser check's stand-in for the window (scripts/browser-check).
         window.__mcSoundProbe();
+      }
+    },
+  };
+
+  // Voice (slice 15): reading messages aloud.
+  // - The header's Voice switch belongs to this device and this load (memory only: off after
+  //   every load). Pressing it is also the tap a browser needs before it will speak.
+  // - With it on, a message from the agent that arrives in the thread open here (General or an
+  //   item, the window in front or not) is read by itself: newer than the newest message from
+  //   the agent the page knew when Voice went on or the thread opened, so neither history nor
+  //   older pages are. One at a time, in the order they came. One that arrives while the
+  //   thread's reply box holds unsent text is not read: it waits for Play.
+  // - Every message has Play, in any thread, Voice on or off; it is Stop while that message is
+  //   read. Stop is at once, on: Stop, typing in a reply box, sending, opening another thread,
+  //   Voice off, and Play on another message.
+  // - What is spoken: spokenText. The engine: speech.
+  // A Stop also drops the messages waiting to be read next; they wait for Play. (The design's
+  // choice; false keeps them, and the next is read after a Stop.)
+  const VOICE_STOP_DROPS_QUEUE = true;
+
+  // The words of a message, for reading aloud: outside code blocks, with links (https, codex,
+  // /docs/ and local paths) left out and inline code read as words. Pictures are not text.
+  function spokenText(text) {
+    const words = messageParts(text).filter((p) => !p.code).map((p) => p.text).join('\n');
+    const lines = words.split('\n').map((line) =>
+      line
+        .split(/(\s+)/)
+        .map((tok) => {
+          if (/^\s*$/.test(tok)) return tok;
+          const u = URL_START.exec(tok);
+          if (u) {
+            const start = u.index + u[1].length;
+            return tok.slice(0, start) + tok.slice(start + trimTail(tok.slice(start)).length);
+          }
+          const d = /\/docs\/[A-Za-z0-9._-]+?\.md/.exec(tok);
+          if (d) return tok.slice(0, d.index) + tok.slice(d.index + d[0].length);
+          const lead = /^[(\["'<`]*/.exec(tok)[0].length;
+          const path = trimTail(tok.slice(lead));
+          if (localPathOk(path)) return tok.slice(0, lead) + tok.slice(lead + path.length);
+          return tok;
+        })
+        .join('')
+        .replace(/`/g, '')
+        .replace(/[ \t]+/g, ' ')
+        .trim()
+    );
+    return lines.filter((l) => /[A-Za-z0-9]/.test(l)).join('\n');
+  }
+
+  // The voice, chosen in one place: the Mac window's say (its speak call ends when the speech
+  // does), the browser check's stand-in, or the browser's own speech synthesis with the
+  // device's default voice. speak(text) settles when the speech ends or is stopped.
+  const speech = {
+    engine() {
+      if (inWindow()) return 'window';
+      if (window.__mcSpeechProbe) return 'probe';
+      return 'speechSynthesis' in window ? 'browser' : null;
+    },
+    speak(text) {
+      const e = speech.engine();
+      if (e === 'window') return window.__TAURI_INTERNALS__.invoke('speak', { text: text }).catch(() => false);
+      // The browser check's stand-in for the voice (scripts/browser-check).
+      if (e === 'probe') return Promise.resolve(window.__mcSpeechProbe.speak(text)).catch(() => false);
+      if (e !== 'browser') return Promise.resolve(false);
+      return new Promise((done) => {
+        const u = new SpeechSynthesisUtterance(text);
+        u.onend = () => done(true);
+        u.onerror = () => done(false);
+        window.speechSynthesis.speak(u);
+      });
+    },
+    stop() {
+      const e = speech.engine();
+      if (e === 'window') window.__TAURI_INTERNALS__.invoke('stop_speaking').catch(() => {});
+      else if (e === 'probe') window.__mcSpeechProbe.stop();
+      else if (e === 'browser') window.speechSynthesis.cancel();
+    },
+    // Inside the tap on Voice: a browser that speaks only after a tap (the phone's) is let.
+    prime() {
+      if (speech.engine() === 'browser') window.speechSynthesis.speak(new SpeechSynthesisUtterance(''));
+    },
+  };
+
+  const voice = {
+    on: false,
+    key: null, // the thread open here (null: none), followed for opening another thread
+    base: '', // with Voice on: the newest message from the agent known in it; newer ones are read
+    queue: [], // ids of messages to read next, in the order they came
+    now: null, // { id, key, token }: the message being read
+    token: 0,
+    // The thread open on this device, in front or not.
+    openKey() {
+      const k = screenKey();
+      if (k === 'chat') return GENERAL;
+      return k.startsWith('card:') && k.length > 5 ? k.slice(5) : null;
+    },
+    // The thread's reply box holds unsent text.
+    held(key) {
+      const c = composers[key];
+      return !!(c ? c.ta.value : stored('draft:' + key) || '').trim();
+    },
+    // A new message from the agent in this thread is read aloud now (so it plays no chirp).
+    reads(key) {
+      return voice.on && key === voice.openKey() && !voice.held(key);
+    },
+    newestKnown(key) {
+      const t = summary(key);
+      let n = (t && (t.agentAts || [])[0]) || '';
+      for (const m of app.threads[key] || []) if (m.from !== 'user' && m.at > n) n = m.at;
+      return n;
+    },
+    toggle() {
+      voice.on = !voice.on;
+      if (voice.on) {
+        speech.prime();
+        // Read from now on: what the open thread has is history. A message being read stays.
+        voice.key = voice.openKey();
+        voice.base = voice.key === null ? '' : voice.newestKnown(voice.key);
+      } else voice.stop();
+      voice.sync();
+    },
+    // After each render: another thread open stops the voice; with Voice on, the agent's new
+    // messages in the open thread are read, or wait for Play while the box holds text.
+    sync() {
+      const k = voice.openKey();
+      if (k !== voice.key) {
+        if (voice.key !== null || voice.now) voice.stop();
+        voice.queue = [];
+        voice.key = k;
+        voice.base = k === null ? '' : voice.newestKnown(k);
+      }
+      if (voice.on && k !== null) {
+        const fresh = (app.threads[k] || []).filter((m) => m.from !== 'user' && m.at > voice.base);
+        fresh.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+        for (const m of fresh) {
+          voice.base = m.at > voice.base ? m.at : voice.base;
+          if (!voice.held(k) && spokenText(m.text)) voice.queue.push(m.id);
+        }
+        voice.next();
+      }
+      voice.paint();
+    },
+    next() {
+      if (voice.now || !voice.queue.length || voice.key === null) return;
+      voice.play(voice.key, voice.queue.shift());
+    },
+    play(key, id) {
+      const m = (app.threads[key] || []).find((x) => x.id === id);
+      const text = m ? spokenText(m.text) : '';
+      if (!text) return voice.next();
+      if (voice.now) speech.stop();
+      const token = ++voice.token;
+      voice.now = { id: id, key: key, token: token };
+      voice.paint();
+      speech.speak(text).then(() => {
+        if (!voice.now || voice.now.token !== token) return;
+        voice.now = null;
+        voice.paint();
+        voice.next();
+      });
+    },
+    // Play or Stop on a message.
+    press(key, id) {
+      if (voice.now && voice.now.id === id) return voice.stop();
+      if (VOICE_STOP_DROPS_QUEUE) voice.queue = [];
+      voice.play(key, id);
+    },
+    // Stops the voice at once.
+    stop() {
+      if (VOICE_STOP_DROPS_QUEUE) voice.queue = [];
+      if (voice.now) {
+        voice.now = null;
+        speech.stop();
+      }
+      voice.paint();
+      if (!VOICE_STOP_DROPS_QUEUE) voice.next();
+    },
+    paint() {
+      const b = byId('voice-btn');
+      b.setAttribute('aria-pressed', voice.on ? 'true' : 'false');
+      for (const p of document.querySelectorAll('.msg-play')) {
+        const reading = !!voice.now && p.dataset.play === voice.now.id;
+        p.textContent = reading ? 'Stop' : 'Play';
+        p.setAttribute('aria-label', (reading ? 'Stop reading' : 'Read aloud') + ' this message');
+        p.classList.toggle('is-reading', reading);
       }
     },
   };
@@ -1566,6 +1753,7 @@
       const ta = el('textarea', { cls: 'reply', attrs: { rows: '3', 'aria-label': 'Reply' } });
       ta.value = stored('draft:' + key) || '';
       ta.addEventListener('input', () => {
+        voice.stop();
         store('draft:' + key, ta.value);
         keepDraftRev(key, ta.value);
       });
@@ -1916,8 +2104,9 @@
     return u ? u.note : null;
   }
 
-  function messageNode(m) {
+  function messageNode(m, key) {
     const mine = m.from === 'user';
+    const words = !!spokenText(m.text);
     return el('div', { cls: 'msg ' + (mine ? 'from-user' : 'from-agent'), attrs: { 'data-msg': m.id } }, [
       mine ? null : el('img', { cls: 'avatar', attrs: { src: '/img/avatar', width: '26', height: '26', alt: '' } }),
       el('div', { cls: 'bubble' }, [
@@ -1925,6 +2114,16 @@
         el('span', { cls: 'msg-from', text: mine ? 'You' : AGENT }),
         m.relayedFrom ? el('span', { cls: 'muted', text: 'from ' + m.relayedFrom }) : null,
         el('span', { cls: 'muted', text: when(m.at) }),
+        // Voice (slice 15): Play on every message with words to read; Stop while it is read.
+        words
+          ? el('button', {
+              cls: 'msg-play',
+              text: voice.now && voice.now.id === m.id ? 'Stop' : 'Play',
+              // data-play, not data-msg: [data-msg] marks the message nodes themselves.
+              attrs: { type: 'button', 'data-play': m.id, 'aria-label': 'Read aloud this message' },
+              on: { click: () => voice.press(key, m.id) },
+            })
+          : null,
         mine && m.delivery
           ? el('span', { cls: 'delivery delivery-' + m.delivery, text: DELIVERY[m.delivery] || m.delivery })
           : null,
@@ -2140,10 +2339,10 @@
       const sig = messageSig(m);
       let rec = p.nodes.get(m.id);
       if (!rec) {
-        rec = { node: messageNode(m), sig: sig };
+        rec = { node: messageNode(m, key), sig: sig };
         p.nodes.set(m.id, rec);
       } else if (rec.sig !== sig) {
-        const n = messageNode(m);
+        const n = messageNode(m, key);
         rec.node.replaceWith(n);
         rec.node = n;
         rec.sig = sig;
@@ -2627,6 +2826,11 @@
     let body = opts.body;
     if (!body) {
       body = { id: newEventId(), type: type, payload: payload || {} };
+      if (type === 'message' || type === 'decide') {
+        // Sending stops the voice; with Voice on the agent is told to answer for the ear.
+        voice.stop();
+        if (voice.on) body.payload = Object.assign({}, body.payload, { voice: true });
+      }
       if (it) body.itemId = it.id;
       // Decide binds to the question as the user read it; a state action to the item as shown.
       if (type === 'decide') body.seenVersion = seenRev(it);
@@ -4138,6 +4342,7 @@
     byId('pair-phone-btn').hidden = !phone.available();
     if (!phone.available() && !byId('pair-phone').hidden) phone.close();
     fitToViewport();
+    voice.sync();
     sendPresence();
   }
 
@@ -5594,6 +5799,7 @@
       if (!docView.popstate(e)) narrowView.popstate(e);
     });
     byId('docs-btn').addEventListener('click', () => docView.toggleList());
+    byId('voice-btn').addEventListener('click', () => voice.toggle());
     // Widening the window shows both panes again; narrowing it starts from the list.
     NARROW.addEventListener('change', () => render());
     byId('face-btn').addEventListener('click', () => {

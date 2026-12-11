@@ -114,7 +114,10 @@ pub fn escape_markup(json: &str) -> String {
 /// - rank: `from`, `to`, `above`, `below` (positions and ids only), and when the user set the
 ///   level with it (slice 7) `level`, `levelFrom` and `change`, the change in words ("the user
 ///   moved R-4 from whenever to today": the id and level names only);
-/// - ping: only `type`.
+/// - ping: only `type`;
+/// - `voice: true` after those (before a reply's `context`), on a message or decide the user
+///   sent with the device's Voice switch on (slice 15): answer in a spoken style. Absent when
+///   off.
 ///
 /// Never an item's title, why, links or option labels.
 fn content_fields(ev: &Event, state: &Path) -> Vec<(&'static str, String)> {
@@ -166,6 +169,11 @@ fn content_fields(ev: &Event, state: &Path) -> Vec<(&'static str, String)> {
             }
         }
         _ => {}
+    }
+    if matches!(ev.event_type, EventType::Message | EventType::Decide)
+        && ev.payload.get("voice") == Some(&Value::Bool(true))
+    {
+        f.push(("voice", "true".to_string()));
     }
     f
 }
@@ -1009,6 +1017,46 @@ mod tests {
             stuck: false,
             started_at: None,
             closed_at: None,
+        }
+    }
+
+    /// Voice (slice 15): a message or decide sent with Voice on says `"voice":true` after the
+    /// user's fields; without the flag, or on another event, nothing.
+    #[test]
+    fn voice_is_passed_on_for_a_message_or_decide() {
+        use EventType as T;
+        let dir = std::path::Path::new("/state");
+        for (e, want) in [
+            (
+                ev(
+                    T::Message,
+                    Some("D-1"),
+                    json!({ "text": "hi", "voice": true }),
+                ),
+                r#"{"type":"message","item":"D-1","text":"hi","voice":true}"#,
+            ),
+            (
+                ev(
+                    T::Decide,
+                    Some("Q-1"),
+                    json!({ "optionId": "yes", "voice": true }),
+                ),
+                r#"{"type":"decide","item":"Q-1","option":"yes","voice":true}"#,
+            ),
+            (
+                ev(T::Decide, Some("Q-1"), json!({ "voice": true })),
+                r#"{"type":"decide","item":"Q-1","voice":true}"#,
+            ),
+            (
+                ev(T::Message, None, json!({ "text": "hi" })),
+                r#"{"type":"message","item":null,"text":"hi"}"#,
+            ),
+            (
+                ev(T::Start, Some("D-1"), json!({ "voice": true })),
+                r#"{"type":"start","item":"D-1"}"#,
+            ),
+        ] {
+            assert_eq!(channel_message(&e, dir).0, want);
         }
     }
 
