@@ -458,7 +458,30 @@ impl Hubs {
 /// window's is the hub it was built for; a main window being replaced has none.
 fn hub_of(app: &AppHandle, label: &str) -> Option<String> {
     let (main, built_for) = app.state::<MainWindow>().get();
-    (label == main).then_some(built_for)
+    if label == main {
+        return Some(built_for);
+    }
+    app.state::<HubWindows>().hub(label)
+}
+
+/// The hubs open in windows of their own: each window's label and the hub it was built for.
+#[derive(Default)]
+struct HubWindows(Mutex<HashMap<String, String>>);
+
+impl HubWindows {
+    fn hub(&self, label: &str) -> Option<String> {
+        self.0.lock().unwrap().get(label).cloned()
+    }
+
+    /// The label of `hub`'s own window, if it has one.
+    fn label_of(&self, hub: &str) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, h)| *h == hub)
+            .map(|(l, _)| l.clone())
+    }
 }
 
 /// The hub of the page in `w`: its webview's hub, and only while the document in it is that
@@ -469,10 +492,10 @@ fn page_hub(w: &tauri::WebviewWindow) -> Option<String> {
     (url.scheme() == "mc" && url.host_str() == Some(hub.as_str())).then_some(hub)
 }
 
-/// Whether `hub` is showing: the hub chosen in the main window, whether that window is in
-/// front, behind or closed. Every other hub is quiet.
+/// Whether `hub` is showing: the hub chosen in the main window (whether that window is in
+/// front, behind or closed), or a hub with a window of its own. Every other hub is quiet.
 fn showing(app: &AppHandle, hub: &str) -> bool {
-    app.state::<Hubs>().main() == hub
+    app.state::<Hubs>().main() == hub || app.state::<HubWindows>().label_of(hub).is_some()
 }
 
 /// Whether the page in `w` may make a sound, speak or notify: its hub is showing. A call from
@@ -1257,6 +1280,38 @@ fn total(counts: &[Option<Count>]) -> (String, Option<i64>) {
     (t, (urgent > 0).then_some(urgent))
 }
 
+/// One hub's count as its menu entry shows it, after its label: its urgent items ("" at
+/// zero), "!" when its channel is off or an event is stuck, "–" when it did not answer.
+fn count_text(count: Option<Count>) -> String {
+    match count {
+        None => "–".to_string(),
+        Some(c) => {
+            let mut t = if c.urgent > 0 {
+                c.urgent.to_string()
+            } else {
+                String::new()
+            };
+            if c.problem {
+                t.push('!');
+            }
+            t
+        }
+    }
+}
+
+/// A hub's menu entry: its label, then its count when there is one to show.
+pub(crate) fn hub_entry(label: &str, count: &str) -> String {
+    if count.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}  {count}")
+    }
+}
+
+/// Every hub's count text as the menus last showed it, by key (the local hub's too).
+#[derive(Default)]
+pub(crate) struct CountTexts(pub(crate) Mutex<HashMap<String, String>>);
+
 /// How often a remote hub's `/state` is read for the counts: often enough for a count, far
 /// less than the local hub's 2 s (each read is an HTTPS request across the tailnet).
 const REMOTE_COUNT_EVERY: Duration = Duration::from_secs(10);
@@ -1302,15 +1357,28 @@ fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
                 _ => None,
             };
             let mut counts = vec![local];
+            let mut texts = HashMap::from([(hubs::LOCAL.to_string(), count_text(local))]);
             {
                 let remotes = app.state::<RemoteCounts>();
                 let remotes = remotes.0.lock().unwrap();
                 let list = app.state::<Hubs>().list();
-                counts.extend(
-                    list.remotes
-                        .iter()
-                        .map(|r| remotes.get(&r.key).copied().flatten()),
-                );
+                for r in &list.remotes {
+                    let c = remotes.get(&r.key).copied().flatten();
+                    counts.push(c);
+                    texts.insert(r.key.clone(), count_text(c));
+                }
+            }
+            // Each hub's count is in the menus: build them again when one of them changes.
+            let changed = {
+                let shown = app.state::<CountTexts>();
+                let mut shown = shown.0.lock().unwrap();
+                let changed = *shown != texts;
+                *shown = texts;
+                changed
+            };
+            if changed {
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || menu::refresh(&h));
             }
             let (title, badge) = total(&counts);
             if last.as_deref() != Some(title.as_str()) {
@@ -1398,7 +1466,9 @@ fn main() {
         .manage(Arc::new(speech::Speech::default()))
         .manage(TrayHold::default())
         .manage(MainWindow::default())
+        .manage(HubWindows::default())
         .manage(RemoteCounts::default())
+        .manage(CountTexts::default())
         .register_asynchronous_uri_scheme_protocol("mc", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             // Which webview asked: its hub decides where the request may go.
@@ -1596,6 +1666,18 @@ mod tests {
         );
         assert_eq!(total(&[None, c(1, true)]), ("1!".into(), Some(1)));
         assert_eq!(total(&[None, None]), ("–".into(), None));
+    }
+
+    #[test]
+    fn each_hubs_menu_entry_carries_its_own_count() {
+        let c = |urgent, problem| Some(Count { urgent, problem });
+        assert_eq!(count_text(c(2, false)), "2");
+        assert_eq!(count_text(c(2, true)), "2!");
+        assert_eq!(count_text(c(0, true)), "!");
+        assert_eq!(count_text(c(0, false)), "");
+        assert_eq!(count_text(None), "–");
+        assert_eq!(hub_entry("Work Control", "2!"), "Work Control  2!");
+        assert_eq!(hub_entry("Work Control", ""), "Work Control");
     }
 
     #[test]

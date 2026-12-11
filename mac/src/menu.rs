@@ -90,10 +90,17 @@ fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
         return Ok(Vec::new());
     };
     let list = hubs.list();
+    let counts = app
+        .try_state::<crate::CountTexts>()
+        .map(|c| c.0.lock().unwrap().clone())
+        .unwrap_or_default();
+    let entry = |key: &str, label: &str| {
+        crate::hub_entry(label, counts.get(key).map(String::as_str).unwrap_or(""))
+    };
     let mut items = vec![CheckMenuItem::with_id(
         app,
         format!("{HUB}{}", crate::hubs::LOCAL),
-        crate::app_name(),
+        entry(crate::hubs::LOCAL, crate::app_name()),
         true,
         list.main == crate::hubs::LOCAL,
         None::<&str>,
@@ -102,7 +109,7 @@ fn hub_items(app: &AppHandle) -> tauri::Result<Vec<CheckMenuItem<Wry>>> {
         items.push(CheckMenuItem::with_id(
             app,
             format!("{HUB}{}", r.key),
-            &r.label,
+            entry(&r.key, &r.label),
             true,
             list.main == r.key,
             None::<&str>,
