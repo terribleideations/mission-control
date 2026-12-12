@@ -1853,6 +1853,15 @@ fn main() {
             if probing {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
+            // The tab bar's "+", before any hub window: AppKit gives a tab bar its "+" (or not)
+            // when the bar is made.
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let h = handle.clone();
+                let plus = tabs::install_plus(mtm, move || plus_pressed(&h));
+                log(&format!("the tab bar's +: {plus}"));
+                #[cfg(debug_assertions)]
+                probe::write(&format!("plus installed {plus}"));
+            }
             // The hubs open when the app last ran come back as tabs, the one in front selected
             // (a remote hub on a Mac that cannot keep its page apart is refused). None left:
             // the local hub.
@@ -1871,14 +1880,6 @@ fn main() {
                         set_front(&handle, first);
                     }
                 }
-            }
-            // The tab bar's "+".
-            if let Some(mtm) = objc2::MainThreadMarker::new() {
-                let h = handle.clone();
-                let plus = tabs::install_plus(mtm, move || plus_pressed(&h));
-                log(&format!("the tab bar's +: {plus}"));
-                #[cfg(debug_assertions)]
-                probe::write(&format!("plus installed {plus}"));
             }
 
             // The global shortcut; if it cannot be had, the menu says so on its first line.

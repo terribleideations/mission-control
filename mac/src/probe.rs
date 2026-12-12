@@ -11,7 +11,8 @@
 //! - `<dir>/plus` presses the tab bar's "+" as AppKit would (then deleted; the menu it would
 //!   show is logged);
 //! - `<dir>/tabs` logs each hub window: its tab group's size, its tab's title, whether the tab
-//!   bar shows and whether it is visible (then deleted);
+//!   bar shows and whether it is visible, then whether its tab bar has its "+" (`newtab`)
+//!   (then deleted);
 //! - `<dir>/tear` (a window's label) moves that hub's tab out into a window of its own, as the
 //!   tab's menu does (then deleted);
 //! - `<dir>/hide` hides the window (then is deleted);
@@ -127,6 +128,11 @@ pub fn start(app: AppHandle) {
                                 crate::tabs::bar_visible(&w),
                                 w.is_visible().unwrap_or(false)
                             ));
+                        }
+                    }
+                    for hub in h.state::<crate::HubWindows>().hubs() {
+                        if let Some(w) = crate::window_for(&h, &hub) {
+                            write(&format!("newtab {hub} {}", crate::tabs::has_plus(&w)));
                         }
                     }
                     write("tabs end");

@@ -951,6 +951,8 @@ offscreen=""
 come_forward "$bkey"
 touch "$probe/tabs"
 wait_count "^tabs end\$" 2 5
+# The tab bar has its "+" (AppKit's new-tab button, in the selected tab's window: hub B's).
+grep -qx "newtab $bkey true" "$log" || fail "no + on the tab bar: $(grep '^newtab ' "$log" | tail -2)"
 for h in localhost "$bkey"; do
     grep -qE "^tabs $h group 2 title \"[A-Za-z ]+( ● [0-9]+)?\" bar true visible true\$" "$log" || fail "the tabs: $(grep '^tabs ' "$log" | tail -3)"
 done

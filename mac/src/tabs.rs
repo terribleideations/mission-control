@@ -125,6 +125,25 @@ pub fn bar_visible(window: &tauri::WebviewWindow) -> bool {
         .is_some_and(|g| g.isTabBarVisible())
 }
 
+/// Whether `window`'s tab bar has its "+" (AppKit's new-tab button, found by class name in the
+/// window's frame view).
+#[cfg(debug_assertions)]
+pub fn has_plus(window: &tauri::WebviewWindow) -> bool {
+    use objc2_app_kit::NSView;
+    fn find(v: &NSView, depth: usize) -> bool {
+        let object: &AnyObject = v.as_ref();
+        if object.class().name().to_bytes().ends_with(b"NewTabButton") {
+            return true;
+        }
+        depth < 12 && v.subviews().iter().any(|s| find(&s, depth + 1))
+    }
+    ns(window)
+        .and_then(|w| w.contentView())
+        // SAFETY: the content view's superview is the window's frame view, alive with it.
+        .and_then(|c| unsafe { c.superview() })
+        .is_some_and(|frame| find(&frame, 0))
+}
+
 /// What the "+" calls, once installed.
 static PLUS: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -135,7 +154,8 @@ extern "C-unwind" fn new_window_for_tab(_this: &AnyObject, _cmd: Sel, _sender: *
 }
 
 /// Gives the tab bar its "+": `newWindowForTab:` on the app delegate's class, calling `f`.
-/// Returns whether the app delegate now answers it.
+/// Returns whether the app delegate now answers it. Call it before any tab bar is made: AppKit
+/// decides a bar's "+" when it makes the bar (found at the user's look).
 pub fn install_plus(mtm: MainThreadMarker, f: impl Fn() + Send + Sync + 'static) -> bool {
     let _ = PLUS.set(Box::new(f));
     let app = NSApplication::sharedApplication(mtm);
