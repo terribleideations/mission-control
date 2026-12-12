@@ -62,7 +62,9 @@ pub fn write(text: &str) {
             .append(true)
             .open(dir.join("probe.log"))
     {
-        let _ = writeln!(f, "{text}");
+        // One write per line: the app writes from several threads, and `writeln!` makes two
+        // writes (the text, then the newline), so lines could run together.
+        let _ = f.write_all(format!("{text}\n").as_bytes());
     }
 }
 

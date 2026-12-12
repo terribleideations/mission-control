@@ -997,10 +997,13 @@ grep '^tabs ' "$log" | tail -2 | grep -qE "^tabs $bkey group 1 title .* bar fals
 # 21g. Remove hub: asked, then the hub, its tab and its token are gone and the local hub is in
 # front.
 echo yes >"$probe/answer"
+opened="$(grep -c '^hub opened localhost$' "$log")"
 choose "hub-remove:$bkey"
 wait_for "^ask Remove Remote Control (hub-a.test.ts.net)?" 5
 wait_for "^hub removed $bkey token true\$" 5
 wait_for "^hub closed $bkey\$" 5
+# With no hub left open, the local hub's opens.
+wait_count "^hub opened localhost\$" $((opened + 1)) 10
 open_is localhost || fail "the open hubs after Remove: $(cat "$probe/open.json")"
 python3 -c '
 import json, sys
