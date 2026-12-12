@@ -5460,7 +5460,8 @@
   // lead slot is a hollow ring (Later) or a check or dash (Closed), and the time ends the
   // meta line. They open the card in focus; dragging stays Up next only.
   function quietRow(it, opts) {
-    const cur = current();
+    // On General no item row is the current one: the General row is (as in renderList).
+    const cur = app.screen === 'next' ? current() : null;
     return el(
       'button',
       {

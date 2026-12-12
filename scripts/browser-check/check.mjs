@@ -5460,6 +5460,40 @@ try {
     await sleep(300);
   }
 
+  // --- GS: one selected row at a time. General selected leaves no item row drawn as selected
+  // (an Up next row, or a muted Later, Waiting or Recently closed row), and the reverse. -----
+  {
+    const gsQ = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'GS an Up next row', why: 'selection', urgency: { level: 'today' }, position: 1 })).item.id;
+    const gsC = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'GS a closed row', why: 'selection', urgency: { level: 'whenever' } })).item.id;
+    run(['item', 'close', gsC], JSON.stringify({ state: 'done', receipt: 'selection check' }));
+    await toNext();
+    await click('#filters [data-filter=all]');
+    const selected = () => js(`[...document.querySelectorAll('.row.current, .general-row.current')].map((r) => r.id === 'general-row' ? 'General' : (r.dataset.closedRow || r.dataset.item || (r.closest('[data-item]') || {}).dataset?.item || (r.querySelector('.row-id') || {}).innerText))`);
+    const openClosed = (id) => js(`(() => { const b = document.querySelector('#closed [data-closed-row="${id}"]'); if (!b) return false; b.click(); return true; })()`);
+    await waitFor('the closed row', async () => openClosed(gsC), 6000);
+    await waitFor('card ' + gsC, async () => (await card()) === gsC);
+    const onClosed = await selected();
+    await toGeneral();
+    await sleep(300);
+    const thenGeneral = await selected();
+    ok('GS a Recently closed row, then General: only General is drawn as selected', onClosed.length === 1 && onClosed[0] === gsC && thenGeneral.length === 1 && thenGeneral[0] === 'General', { onClosed, thenGeneral });
+    await waitFor('the closed row from General', async () => openClosed(gsC), 6000);
+    await waitFor('card ' + gsC + ' from General', async () => (await card()) === gsC && js(`document.getElementById('general').hidden`));
+    await sleep(300);
+    const back = await selected();
+    ok('GS from General, a Recently closed row: only that row is drawn as selected', back.length === 1 && back[0] === gsC, back);
+    await waitFor('row ' + gsQ, async () => rowClick(gsQ));
+    await waitFor('card ' + gsQ, async () => (await card()) === gsQ);
+    const onQueue = await selected();
+    await toGeneral();
+    await sleep(300);
+    const queueThenGeneral = await selected();
+    ok('GS an Up next row, then General: only General is drawn as selected', onQueue.length === 1 && queueThenGeneral.length === 1 && queueThenGeneral[0] === 'General', { onQueue, queueThenGeneral });
+    run(['item', 'close', gsQ], JSON.stringify({ state: 'done', receipt: 'selection check' }));
+    await toNext();
+    await sleep(300);
+  }
+
   // --- BN: an action asked for while the last one saves is not taken, and the note says so,
   // once per save: "Still saving the last action. Try again." The save's own note, when it
   // ends well, says so again after its progress; a refusal shows only the refusal. Enter in a
