@@ -608,6 +608,7 @@ fn open_hub(app: &AppHandle, key: &str, forward: bool) {
             probe::write(&format!("hub opened {key}"));
             keep_open(app);
             retitle_windows(app);
+            keep_bars(app);
             menu::refresh(app);
             if forward {
                 bring_forward(app, &w);
@@ -651,6 +652,22 @@ fn bring_forward(app: &AppHandle, w: &tauri::WebviewWindow) {
     let _ = w.set_focus();
 }
 
+/// Every hub window shows its tab bar while two or more hubs are open (so a window torn out of
+/// the group still has a tab to drag back onto it), and hides it with one hub, as AppKit does.
+/// Only the app's own windows; the system's tab setting is left alone.
+fn keep_bars(app: &AppHandle) {
+    if !tabbing() {
+        return;
+    }
+    let windows = app.state::<HubWindows>();
+    let show = windows.len() >= 2;
+    for hub in windows.hubs() {
+        if let Some(w) = window_for(app, &hub) {
+            tabs::show_bar(&w, show);
+        }
+    }
+}
+
 /// A hub's close button (or ⌘W, or the tab's Close Tab): the last hub window only hides, as
 /// the window did before slice 16, and its hub goes on; any other closes, and its hub is quiet.
 fn close_requested(w: &tauri::Window, api: &tauri::CloseRequestApi) {
@@ -680,6 +697,7 @@ fn hub_window_gone(app: &AppHandle, label: &str) {
     probe::write(&format!("hub closed {hub}"));
     keep_open(app);
     retitle_windows(app);
+    keep_bars(app);
     if app.state::<Hubs>().main() == hub
         && let Some(next) = windows.hubs().first()
     {
@@ -1683,6 +1701,9 @@ fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
                 let h = app.clone();
                 let _ = app.run_on_main_thread(move || retitle_tabs(&h));
             }
+            // A tab torn out since the last tick shows its bar (there is no event for it).
+            let h = app.clone();
+            let _ = app.run_on_main_thread(move || keep_bars(&h));
             // Each hub's count is in the menus: build them again when one of them changes.
             let changed = {
                 let shown = app.state::<CountTexts>();
@@ -1925,6 +1946,7 @@ fn main() {
                 if let Some(hub) = hub_of(window.app_handle(), window.label()) {
                     set_front(window.app_handle(), &hub);
                 }
+                keep_bars(window.app_handle());
             }
             _ => {}
         })

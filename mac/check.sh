@@ -944,6 +944,7 @@ grep '^window title ' "$log" | tail -1 | grep -qxF 'window title "Work Control"'
 # hubs are in one tab group with the bar showing and one tab behind the other. The hub behind
 # gets a message from the agent and an urgent item: its chirp plays and its notification is
 # posted. CHECK_SOAK_SECONDS (unset: none) waits that long first, the tab behind all the while.
+# Then a tab torn out shows its bar (it can be dragged back), and with one hub left it hides.
 offscreen=1
 restart_app "$fport" 2
 offscreen=""
@@ -965,6 +966,31 @@ wait_for "^notify [0-9]*: Q-[0-9]* · Asked in the tab behind | Marked now · Wo
 local_page "($report)('still behind ' + document.visibilityState);"
 wait_for "^still behind " 5
 grep -qx "still behind hidden" "$log" || fail "the local hub's tab came forward: $(grep '^still behind ' "$log")"
+# A tab torn out (as the tab's own menu does) keeps its page and shows its tab bar while two
+# hubs are open, so it can be dragged back onto the other's; with one hub open the bar hides.
+local_page "if (!window.__tear) window.__tear = Math.random().toString(36).slice(2, 8); ($report)('tear id ' + window.__tear);"
+wait_for "^tear id " 5
+tear_id="$(grep '^tear id ' "$log" | tail -1)"
+printf 'hub-localhost' >"$probe/tear"
+wait_for "^tore out hub-localhost\$" 5
+sleep 3
+ends="$(grep -c '^tabs end$' "$log")"
+touch "$probe/tabs"
+wait_count "^tabs end\$" $((ends + 1)) 5
+for h in localhost "$bkey"; do
+    grep '^tabs ' "$log" | tail -3 | grep -qE "^tabs $h group 1 title .* bar true visible true\$" || fail "after the tear-out: $(grep '^tabs ' "$log" | tail -3)"
+done
+local_page "($report)('tear id ' + window.__tear);"
+wait_count "^tear id " 2 5
+[ "$(grep '^tear id ' "$log" | tail -1)" = "$tear_id" ] || fail "the torn-out tab's page changed: $(grep '^tear id ' "$log")"
+closed="$(grep -c '^hub closed localhost$' "$log")"
+printf 'hub-localhost' >"$probe/close"
+wait_count "^hub closed localhost\$" $((closed + 1)) 5
+sleep 3
+ends="$(grep -c '^tabs end$' "$log")"
+touch "$probe/tabs"
+wait_count "^tabs end\$" $((ends + 1)) 5
+grep '^tabs ' "$log" | tail -2 | grep -qE "^tabs $bkey group 1 title .* bar false visible true\$" || fail "one hub open, its bar: $(grep '^tabs ' "$log" | tail -2)"
 
 # 21g. Remove hub: asked, then the hub, its tab and its token are gone and the local hub is in
 # front.

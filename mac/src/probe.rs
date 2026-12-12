@@ -12,6 +12,8 @@
 //!   show is logged);
 //! - `<dir>/tabs` logs each hub window: its tab group's size, its tab's title, whether the tab
 //!   bar shows and whether it is visible (then deleted);
+//! - `<dir>/tear` (a window's label) moves that hub's tab out into a window of its own, as the
+//!   tab's menu does (then deleted);
 //! - `<dir>/hide` hides the window (then is deleted);
 //! - `<dir>/show` really shows the window (then is deleted; only with the user expecting it);
 //! - `<dir>/click` holds a notification id: the app acts as if it were clicked (the window
@@ -104,6 +106,13 @@ pub fn start(app: AppHandle) {
                         crate::tabs::press_plus(mtm);
                     }
                 });
+            }
+            if let Ok(label) = std::fs::read_to_string(dir.join("tear")) {
+                let _ = std::fs::remove_file(dir.join("tear"));
+                if let Some(w) = app.get_webview_window(label.trim()) {
+                    crate::tabs::tear_out(&w);
+                    write(&format!("tore out {}", label.trim()));
+                }
             }
             if std::fs::remove_file(dir.join("tabs")).is_ok() {
                 let h = app.clone();

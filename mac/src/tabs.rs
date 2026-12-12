@@ -6,6 +6,7 @@
 //! - [`join`]: a window joins another's tab group (`setTabbingMode:`, `addTabbedWindow:ordered:`).
 //! - [`set_title`]: a tab's own title (`NSWindowTab.title`); the window keeps its title.
 //! - [`select`]: a window's tab comes to the front of its group (`NSWindowTabGroup.selectedWindow`).
+//! - [`show_bar`]: a window's tab bar shown or hidden (`toggleTabBar:`).
 //! - [`group_size`]: how many windows share a window's tab group (`NSWindowTabGroup.windows`).
 //! - [`install_plus`]: the tab bar's "+" (AppKit shows it when the responder chain answers
 //!   `newWindowForTab:`); the method is added to the app delegate's class, and calls back.
@@ -77,6 +78,32 @@ pub fn select(window: &tauri::WebviewWindow) {
             && let Some(g) = n.tabGroup()
         {
             g.setSelectedWindow(Some(n));
+        }
+    });
+}
+
+/// Shows or hides `window`'s tab bar (`toggleTabBar:` when it is not as asked). A window torn
+/// out of the group, alone, has no tab bar of its own, so nothing to drag back onto the
+/// group's bar: while two or more hubs are open every hub window shows its bar.
+pub fn show_bar(window: &tauri::WebviewWindow, show: bool) {
+    let w = window.clone();
+    on_main(window, move || {
+        if let Some(n) = ns(&w)
+            && let Some(g) = n.tabGroup()
+            && g.isTabBarVisible() != show
+        {
+            n.toggleTabBar(None);
+        }
+    });
+}
+
+/// Moves `window`'s tab out into a window of its own, as the tab's own menu does (probe mode).
+#[cfg(debug_assertions)]
+pub fn tear_out(window: &tauri::WebviewWindow) {
+    let w = window.clone();
+    on_main(window, move || {
+        if let Some(n) = ns(&w) {
+            n.moveTabToNewWindow(None);
         }
     });
 }
