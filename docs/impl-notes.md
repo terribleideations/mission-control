@@ -1067,6 +1067,7 @@ Each was a fault in the page, found from CI logs; each fix has a case that faile
 
 - **UN, a redo refused as changed.** A frame read just before an action's write committed could arrive after its answer (only a move's answer has a seq), so the item went back and the next ⇧⌘Z was refused as changed. Case: "UN a frame older than an undo's answer" (`__injectFrame` sends the pre-undo `/state`).
 - The page keeps each action's answered item in memory only (`app.answered`, gone on reload); a frame showing it at a strictly lower contentRev keeps the answer's item, an equal or higher one is taken and forgets it, and the rest of the frame is always taken.
+- **Known, not fixed: RS flakes in CI.** "RS Recent under All… one flat list" failed twice on PR 15's run 48893671364 (slice 17), and the browser check failed once in slice 16's BN busy-note cases (run 48836541933); each passed on rerun, with no `page/` or `src/` change on either branch. Not looked into yet.
 
 ## The Recent sort (page only)
 
