@@ -5,8 +5,8 @@ the menu bar and on the Dock icon. It talks to the hub only over the hub's Unix 
 (`<state>/hub.sock`). The socket checks that the caller is the same Mac user, so the window needs
 no token and no pairing.
 
-- **Window.** The same page as the browser, loaded through the app's `mc://` scheme. The live
-  stream comes through the app over IPC. Closing the window hides it; Quit, in the menu bar
+- **Window.** The same page as the browser, loaded through the app's `mc://` scheme, titled
+  with the hub's name (with two or more hubs open, this Mac's `app_name`). The live stream comes through the app over IPC. Closing the window hides it; Quit, in the menu bar
   menu, ends the app.
 - **Menu bar and Dock.** The urgent count, refreshed every 2 s, with `!` when the channel is off
   or an event is stuck, and `–` when the hub is down.
@@ -25,12 +25,14 @@ no token and no pairing.
   `prefs.json` in the app's app-support folder (`src/sound.rs`).
 - **Several hubs.** Besides this Mac's own hub (over the socket, always there), the app can show
   other Macs' hubs, reached over HTTPS inside the tailnet with a device token kept in the
-  Keychain. The main window shows one hub at a time, chosen from the menu-bar menu or the
-  Window menu. "Add hub from copied link…" pairs with a link from `mc pair --mac` on the other
+  Keychain. Each open hub is a tab in one window (the system's own tabs; with one hub there is
+  no tab bar), chosen from the menu-bar menu or the Window menu, or with the tab bar's "+".
+  "Add hub from copied link…" pairs with a link from `mc pair --mac` on the other
   Mac, after asking with the host shown; "Remove hub" forgets one and deletes its token. Each
-  hub's page has its own origin (`mc://<key>/`; this Mac's stays `mc://localhost/`). "Open in
-  a window of its own" shows a hub in a second window. Only the hub in the main window and hubs
-  in windows of their own make sounds, speak or notify (naming their hub when there are two or
+  hub's page has its own origin (`mc://<key>/`; this Mac's stays `mc://localhost/`). Each tab
+  shows its hub's name and urgent count ("Work ● 3"); the open tabs come back after a restart.
+  Closing a tab makes its hub quiet (it stays in the list); closing the last one hides the
+  window. Only open hubs make sounds, speak or notify (naming their hub when there are two or
   more); the menu-bar count is the total of every hub, and the menu shows each hub's count. A remote hub's page cannot open local paths and opens links only to its own link
   hosts. See `docs/install.md` step 7 (`src/hubs.rs`, `src/remote.rs`, `src/keychain.rs`).
 - **Hub down.** The window says "Hub down" and tries again every 2 s. The app never starts or

@@ -45,8 +45,9 @@ mod settings;
 mod shortcut;
 mod sound;
 mod speech;
+mod tabs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,49 +154,13 @@ seconds.</p></body></html>",
 /// (once), rather than loading the page into the same failure again and again.
 static TOO_LARGE_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// An answer was over the limit: the window goes to the [`TOO_LARGE`] view.
+/// An answer was over the limit: the window in front goes to the [`TOO_LARGE`] view.
 fn too_large(app: &AppHandle) {
     log("an answer from the hub was too large");
     TOO_LARGE_SEEN.store(true, Ordering::SeqCst);
-    reload_main(app);
-}
-
-/// The main window loads its hub's page again (the views above reload until it answers). If
-/// the hub chosen for it is not the one it was built for, it is built again for that hub: each
-/// remote hub's page has a WebKit data store of its own ([`profile_for`]), and a webview's
-/// store cannot change.
-fn reload_main(app: &AppHandle) {
-    let want = app.state::<Hubs>().main();
-    let (label, built_for) = app.state::<MainWindow>().get();
-    if built_for == want {
-        if let Some(w) = app.get_webview_window(&label) {
-            let _ = w.navigate(page_url(&want));
-        }
-        return;
+    if let Some(w) = main_window(app) {
+        reload_window(&w);
     }
-    if let Err(e) = rebuild_main(app, &want) {
-        log(&format!("the main window for {want}: {e}"));
-        #[cfg(debug_assertions)]
-        probe::write(&format!("hub refused {want}"));
-        let why = format!("The hub was not opened: {e}.");
-        tauri::async_runtime::spawn_blocking(move || dialog::tell(&why));
-    }
-}
-
-/// The main window as it is now: its label (`main`, then `main-1`, `main-2`... each time it is
-/// built again for another hub) and the hub it was built for.
-#[derive(Default)]
-struct MainWindow(Mutex<(String, String)>, AtomicU32);
-
-impl MainWindow {
-    fn get(&self) -> (String, String) {
-        self.0.lock().unwrap().clone()
-    }
-}
-
-/// The main window, whichever label it has now.
-fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
-    app.get_webview_window(&app.state::<MainWindow>().get().0)
 }
 
 /// The WebKit data store a hub's page keeps its storage in: the default one for the local hub
@@ -286,29 +251,63 @@ fn store_for(hub: &str, own: impl FnOnce() -> bool) -> Result<Option<[u8; 16]>, 
     Ok(Some(id))
 }
 
-/// Builds the main window for `hub` under `label`, hidden or shown, at `place` (position and
-/// size, logical) or the default size.
-fn build_main(
-    app: &AppHandle,
-    label: &str,
-    hub: &str,
-    visible: bool,
-    place: Option<(f64, f64, f64, f64)>,
-) -> Result<tauri::WebviewWindow, String> {
-    store_for(hub, own_stores)?;
-    *app.state::<MainWindow>().0.lock().unwrap() = (label.to_string(), hub.to_string());
-    build_hub_window(app, label, hub, app_name(), visible, place)
+/// The windows' title (design ruling): with one hub open, that hub's name, as before slice 16;
+/// with two or more, the local hub's name (`app_name`), and each tab carries its hub's name and
+/// count ([`tab_title`]).
+fn title_for(open: &[String], name_of: impl Fn(&str) -> Option<String>, local: &str) -> String {
+    match open {
+        [one] => name_of(one).unwrap_or_else(|| local.to_string()),
+        _ => local.to_string(),
+    }
 }
 
-/// Builds a window showing `hub`'s page under `label` (the main window, or a hub's own), on the
-/// hub's data store ([`store_for`]: a remote hub's own, or none at all).
+fn window_title(app: &AppHandle) -> String {
+    title_for(
+        &app.state::<HubWindows>().hubs(),
+        |k| hub_name(app, k),
+        app_name(),
+    )
+}
+
+/// Sets every hub window's title by [`window_title`] (the open hubs changed).
+fn retitle_windows(app: &AppHandle) {
+    let title = window_title(app);
+    for hub in app.state::<HubWindows>().hubs() {
+        if let Some(w) = window_for(app, &hub) {
+            let _ = w.set_title(&title);
+        }
+    }
+    #[cfg(debug_assertions)]
+    probe::write(&format!("window title {title:?}"));
+}
+
+/// Probe mode with `MCW_PROBE_OFFSCREEN=1` (debug builds only): the hub windows are shown, but
+/// off every screen, so a test has real tabs (one in front, the others behind) without showing
+/// anything.
+fn offscreen() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        probe::on() && std::env::var("MCW_PROBE_OFFSCREEN").as_deref() == Ok("1")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+/// Whether the hub windows go in one tab group: always, except in probe mode with hidden
+/// windows (a tab group shows its windows).
+fn tabbing() -> bool {
+    !probing() || offscreen()
+}
+
+/// Builds a window showing `hub`'s page under `label`, on the hub's data store ([`store_for`]:
+/// a remote hub's own, or none at all), in the hubs' tab group.
 fn build_hub_window(
     app: &AppHandle,
     label: &str,
     hub: &str,
-    title: &str,
     visible: bool,
-    place: Option<(f64, f64, f64, f64)>,
 ) -> Result<tauri::WebviewWindow, String> {
     let profile = store_for(hub, own_stores)?;
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::CustomProtocol(page_url(hub)));
@@ -338,44 +337,23 @@ fn build_hub_window(
                 w.url().map(|u| u.to_string()).unwrap_or_default()
             ));
         })
-        .title(title)
+        .title(window_title(app))
+        .tabbing_identifier(tabs::GROUP)
         // A file dropped on the window goes to the page (a picture onto the reply box), not to
         // Tauri, which would take it and tell the page nothing.
         .disable_drag_drop_handler()
         .visible(visible)
-        .focused(visible)
-        // The page must keep up with the stream while the window is hidden, or alerts would
-        // wait until it is shown (WebKit suspends hidden views after ~5 minutes).
+        .focused(visible && !offscreen())
+        // The page must keep up with the stream while the window is hidden or its tab is
+        // behind another, or alerts would wait until it is shown (WebKit suspends hidden
+        // views after ~5 minutes).
         .background_throttling(BackgroundThrottlingPolicy::Disabled);
-    let window = match place {
-        Some((x, y, w, h)) => window.position(x, y).inner_size(w, h),
-        None => window.inner_size(1100.0, 800.0),
+    let window = if offscreen() {
+        window.position(-4000.0, -3000.0).inner_size(1100.0, 800.0)
+    } else {
+        window.inner_size(1100.0, 800.0)
     };
     window.build().map_err(|e| e.to_string())
-}
-
-/// The main window again, for `hub`: a new one where the old one was (shown or hidden as it
-/// was), then the old one closed.
-fn rebuild_main(app: &AppHandle, hub: &str) -> Result<(), String> {
-    let old = main_window(app);
-    let mut visible = !probing();
-    let mut place = None;
-    if let Some(o) = &old {
-        visible = visible && o.is_visible().unwrap_or(true);
-        let scale = o.scale_factor().unwrap_or(1.0);
-        if let (Ok(p), Ok(s)) = (o.outer_position(), o.inner_size()) {
-            let (p, s) = (p.to_logical::<f64>(scale), s.to_logical::<f64>(scale));
-            place = Some((p.x, p.y, s.width, s.height));
-        }
-    }
-    let n = app.state::<MainWindow>().1.fetch_add(1, Ordering::SeqCst) + 1;
-    build_main(app, &format!("main-{n}"), hub, visible, place)?;
-    #[cfg(debug_assertions)]
-    probe::write(&format!("main window rebuilt for {hub}"));
-    if let Some(o) = old {
-        let _ = o.destroy();
-    }
-    Ok(())
 }
 
 fn html_page(page: &str) -> tauri::http::Response<Vec<u8>> {
@@ -405,6 +383,8 @@ fn log(msg: &str) {
 struct Hubs {
     list: Mutex<hubs::List>,
     path: Option<PathBuf>,
+    /// The open hubs' file (`open.json`, beside the list).
+    open_path: Option<PathBuf>,
     links: Mutex<HashMap<String, Vec<String>>>,
     tokens: Mutex<HashMap<String, String>>,
 }
@@ -414,12 +394,13 @@ impl Hubs {
         let list = path.as_deref().map(hubs::List::load).unwrap_or_default();
         Hubs {
             list: Mutex::new(list),
+            open_path: path.as_deref().map(hubs::open_path),
             path,
             ..Hubs::default()
         }
     }
 
-    /// The hub the main window shows.
+    /// The hub in front.
     fn main(&self) -> String {
         self.list.lock().unwrap().main.clone()
     }
@@ -458,6 +439,24 @@ impl Hubs {
         Some(t)
     }
 
+    /// The hubs open when the app last kept them (the hub in front alone at first).
+    fn open(&self) -> Vec<String> {
+        let list = self.list();
+        match &self.open_path {
+            Some(p) => hubs::Open::load(p, &list).open,
+            None => vec![list.main],
+        }
+    }
+
+    /// Keeps `open` as the open hubs. A failure to write is logged.
+    fn keep_open(&self, open: Vec<String>) {
+        if let Some(p) = &self.open_path
+            && let Err(e) = (hubs::Open { open }).save(p)
+        {
+            log(&format!("{}: {e}", p.display()));
+        }
+    }
+
     fn links(&self, key: &str) -> Vec<String> {
         self.links
             .lock()
@@ -468,46 +467,80 @@ impl Hubs {
     }
 }
 
-/// The hub a webview belongs to, by its label (never by anything its page says): the main
-/// window's is the hub it was built for; a main window being replaced has none.
+/// The hub a webview belongs to, by its label (never by anything its page says).
 fn hub_of(app: &AppHandle, label: &str) -> Option<String> {
-    let (main, built_for) = app.state::<MainWindow>().get();
-    if label == main {
-        return Some(built_for);
-    }
     app.state::<HubWindows>().hub(label)
 }
 
-/// The hubs open in windows of their own: each window's label and the hub it was built for.
+/// The open hubs' windows (slice 17): each window's label and its hub, in the order they were
+/// opened, and the windows the user is closing (so a window that goes when the app quits leaves
+/// the open hubs as they were).
 #[derive(Default)]
-struct HubWindows(Mutex<HashMap<String, String>>);
+pub(crate) struct HubWindows(Mutex<Vec<(String, String)>>, Mutex<HashSet<String>>);
 
 impl HubWindows {
     fn hub(&self, label: &str) -> Option<String> {
-        self.0.lock().unwrap().get(label).cloned()
+        let w = self.0.lock().unwrap();
+        w.iter().find(|(l, _)| l == label).map(|(_, h)| h.clone())
     }
 
-    /// The label of `hub`'s own window, if it has one.
+    /// The label of `hub`'s window, if it is open.
     fn label_of(&self, hub: &str) -> Option<String> {
+        let w = self.0.lock().unwrap();
+        w.iter().find(|(_, h)| h == hub).map(|(l, _)| l.clone())
+    }
+
+    /// The open hubs, in order.
+    pub(crate) fn hubs(&self) -> Vec<String> {
         self.0
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, h)| *h == hub)
-            .map(|(l, _)| l.clone())
+            .map(|(_, h)| h.clone())
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn add(&self, label: &str, hub: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((label.to_string(), hub.to_string()));
+    }
+
+    fn remove(&self, label: &str) -> Option<String> {
+        let mut w = self.0.lock().unwrap();
+        let at = w.iter().position(|(l, _)| l == label)?;
+        Some(w.remove(at).1)
+    }
+
+    /// The user is closing `label` (or removing its hub): when it goes, the open hubs change.
+    fn closing(&self, label: &str) {
+        self.1.lock().unwrap().insert(label.to_string());
+    }
+
+    fn was_closing(&self, label: &str) -> bool {
+        self.1.lock().unwrap().remove(label)
     }
 }
 
 /// The hub of the page in `w`: its webview's hub, and only while the document in it is that
-/// hub's page (a page left over from before a switch has none).
+/// hub's page.
 fn page_hub(w: &tauri::WebviewWindow) -> Option<String> {
     let hub = hub_of(w.app_handle(), w.label())?;
     let url = w.url().ok()?;
     (url.scheme() == "mc" && url.host_str() == Some(hub.as_str())).then_some(hub)
 }
 
-/// The prefix of a hub's own window's label: `hub-<key>`.
-const OWN_WINDOW: &str = "hub-";
+/// The prefix of a hub window's label: `hub-<key>`.
+const HUB_WINDOW: &str = "hub-";
+
+fn label_for(hub: &str) -> String {
+    format!("{HUB_WINDOW}{hub}")
+}
 
 /// The name a hub goes by: the app's name for the local hub, the label for a remote one.
 fn hub_name(app: &AppHandle, hub: &str) -> Option<String> {
@@ -517,97 +550,173 @@ fn hub_name(app: &AppHandle, hub: &str) -> Option<String> {
     app.state::<Hubs>().remote(hub).map(|r| r.label)
 }
 
-/// Opens `key` in a window of its own (any hub, the local one too). A hub is shown in one
-/// window at most: the main window's hub brings the main window forward, and a hub that has a
-/// window of its own brings that one forward.
-fn open_hub_window(app: &AppHandle, key: &str) {
-    if app.state::<Hubs>().main() == key {
-        show_window(app);
+/// The window of the hub in front, else the first open hub's.
+fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let windows = app.state::<HubWindows>();
+    let label = windows
+        .label_of(&app.state::<Hubs>().main())
+        .or_else(|| windows.0.lock().unwrap().first().map(|(l, _)| l.clone()))?;
+    app.get_webview_window(&label)
+}
+
+/// The window showing `hub`, if it is open.
+fn window_for(app: &AppHandle, hub: &str) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window(&app.state::<HubWindows>().label_of(hub)?)
+}
+
+/// Keeps the open hubs as they are now.
+fn keep_open(app: &AppHandle) {
+    app.state::<Hubs>()
+        .keep_open(app.state::<HubWindows>().hubs());
+}
+
+/// Opens `key` as a tab in the hubs' window (any hub, the local one too), and brings it
+/// forward if `forward`. An open hub is only brought forward: each hub has one window.
+fn open_hub(app: &AppHandle, key: &str, forward: bool) {
+    if let Some(w) = window_for(app, key) {
+        if forward {
+            bring_forward(app, &w);
+        }
         return;
     }
     let Some(name) = hub_name(app, key) else {
         return;
     };
-    if let Some(label) = app.state::<HubWindows>().label_of(key) {
-        show_hub_window(app, &label);
-        return;
-    }
     if key != hubs::LOCAL && !own_stores() {
         refuse_remote(key);
         return;
     }
-    let label = format!("{OWN_WINDOW}{key}");
-    app.state::<HubWindows>()
-        .0
-        .lock()
-        .unwrap()
-        .insert(label.clone(), key.to_string());
-    match build_hub_window(app, &label, key, &name, !probing(), None) {
-        Ok(_) => {
-            log(&format!("hub window opened {key}"));
+    let label = label_for(key);
+    let anchor = main_window(app);
+    // A new tab is shown with its group (or alone); hidden in probe mode, unless offscreen.
+    let visible = (!probing() || offscreen())
+        && (forward
+            || anchor
+                .as_ref()
+                .is_none_or(|a| a.is_visible().unwrap_or(true)));
+    app.state::<HubWindows>().add(&label, key);
+    match build_hub_window(app, &label, key, visible) {
+        Ok(w) => {
+            tabs::set_title(&w, &app.state::<TabTitles>().get(key, &name));
+            if tabbing()
+                && let Some(a) = &anchor
+            {
+                tabs::join(a, &w);
+            }
+            log(&format!("hub opened {key}"));
             #[cfg(debug_assertions)]
-            probe::write(&format!("hub window opened {key}"));
+            probe::write(&format!("hub opened {key}"));
+            keep_open(app);
+            retitle_windows(app);
+            keep_bars(app);
             menu::refresh(app);
+            if forward {
+                bring_forward(app, &w);
+            }
         }
         Err(e) => {
-            app.state::<HubWindows>().0.lock().unwrap().remove(&label);
+            app.state::<HubWindows>().remove(&label);
             log(&format!("hub window for {key}: {e}"));
+            #[cfg(debug_assertions)]
+            probe::write(&format!("hub refused {key}"));
             let why = format!("The hub was not opened: {e}.");
             tauri::async_runtime::spawn_blocking(move || dialog::tell(&why));
         }
     }
 }
 
-/// A hub's own window has closed: its hub is quiet again (unless the main window shows it).
-fn hub_window_closed(app: &AppHandle, label: &str) {
-    let Some(hub) = app.state::<HubWindows>().0.lock().unwrap().remove(label) else {
+/// `hub` is the hub in front (kept in the list, so it is in front after a restart).
+fn set_front(app: &AppHandle, hub: &str) {
+    let hubs = app.state::<Hubs>();
+    if hubs.main() != hub {
+        hubs.change(|l| l.main = hub.to_string());
+    }
+}
+
+/// Brings `w`'s tab forward and its window to the front. In probe mode it stays hidden.
+fn bring_forward(app: &AppHandle, w: &tauri::WebviewWindow) {
+    if let Some(hub) = hub_of(app, w.label()) {
+        set_front(app, &hub);
+        #[cfg(debug_assertions)]
+        probe::write(&format!("hub forward {hub}"));
+    }
+    if tabbing() {
+        tabs::select(w);
+    }
+    #[cfg(debug_assertions)]
+    if probe::on() {
+        return;
+    }
+    let _ = w.show();
+    let _ = w.unminimize();
+    let _ = w.set_focus();
+}
+
+/// Every hub window shows its tab bar while two or more hubs are open (so a window torn out of
+/// the group still has a tab to drag back onto it), and hides it with one hub, as AppKit does.
+/// Only the app's own windows; the system's tab setting is left alone.
+fn keep_bars(app: &AppHandle) {
+    if !tabbing() {
+        return;
+    }
+    let windows = app.state::<HubWindows>();
+    let show = windows.len() >= 2;
+    for hub in windows.hubs() {
+        if let Some(w) = window_for(app, &hub) {
+            tabs::show_bar(&w, show);
+        }
+    }
+}
+
+/// A hub's close button (or ⌘W, or the tab's Close Tab): the last hub window only hides, as
+/// the window did before slice 16, and its hub goes on; any other closes, and its hub is quiet.
+fn close_requested(w: &tauri::Window, api: &tauri::CloseRequestApi) {
+    let app = w.app_handle();
+    let windows = app.state::<HubWindows>();
+    if windows.len() <= 1 || windows.hub(w.label()).is_none() {
+        api.prevent_close();
+        let _ = w.hide();
+        return;
+    }
+    windows.closing(w.label());
+}
+
+/// A hub window has gone: its hub is quiet. If the user closed it (or removed its hub), it is
+/// no longer open; a window that goes as the app quits leaves the open hubs as they were.
+fn hub_window_gone(app: &AppHandle, label: &str) {
+    let windows = app.state::<HubWindows>();
+    let Some(hub) = windows.remove(label) else {
         return;
     };
     app.state::<Streams>().new_document(label);
-    log(&format!("hub window closed {hub}"));
+    if !windows.was_closing(label) {
+        return;
+    }
+    log(&format!("hub closed {hub}"));
     #[cfg(debug_assertions)]
-    probe::write(&format!("hub window closed {hub}"));
+    probe::write(&format!("hub closed {hub}"));
+    keep_open(app);
+    retitle_windows(app);
+    keep_bars(app);
+    if app.state::<Hubs>().main() == hub
+        && let Some(next) = windows.hubs().first()
+    {
+        set_front(app, next);
+    }
     menu::refresh(app);
 }
 
-/// Brings a hub's own window forward. In probe mode it stays hidden.
-fn show_hub_window(app: &AppHandle, label: &str) {
-    #[cfg(debug_assertions)]
-    if probe::on() {
-        probe::write(&format!("show hub window {label} (kept hidden)"));
-        return;
-    }
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-}
-
-/// The window showing `hub`: its own window, else the main window if it shows it.
-fn window_for(app: &AppHandle, hub: &str) -> Option<tauri::WebviewWindow> {
-    if let Some(label) = app.state::<HubWindows>().label_of(hub) {
-        return app.get_webview_window(&label);
-    }
-    (app.state::<Hubs>().main() == hub)
-        .then(|| main_window(app))
-        .flatten()
-}
-
-/// Loads the page in `w` again: the main window's hub's page, or the own window's hub's.
+/// Loads `w`'s hub's page again.
 fn reload_window(w: &tauri::WebviewWindow) {
-    let app = w.app_handle();
-    if w.label() == app.state::<MainWindow>().get().0 {
-        reload_main(app);
-    } else if let Some(hub) = hub_of(app, w.label()) {
+    if let Some(hub) = hub_of(w.app_handle(), w.label()) {
         let _ = w.navigate(page_url(&hub));
     }
 }
 
-/// Whether `hub` is showing: the hub chosen in the main window (whether that window is in
-/// front, behind or closed), or a hub with a window of its own. Every other hub is quiet.
+/// Whether `hub` is showing: it is open, in a tab or a window (in front, behind, or the last
+/// window hidden). Every other hub is quiet.
 fn showing(app: &AppHandle, hub: &str) -> bool {
-    app.state::<Hubs>().main() == hub || app.state::<HubWindows>().label_of(hub).is_some()
+    app.state::<HubWindows>().label_of(hub).is_some()
 }
 
 /// Whether the page in `w` may make a sound, speak or notify: its hub is showing. A call from
@@ -622,35 +731,75 @@ fn page_showing(w: &tauri::WebviewWindow, what: &str) -> bool {
     ok
 }
 
-/// The main window shows `key`'s page (already showing it: it is only brought forward).
+/// A hub chosen in a menu: its tab, opened if it was closed, comes forward.
 fn choose_hub(app: &AppHandle, key: &str) {
-    if key != hubs::LOCAL && !own_stores() {
-        refuse_remote(key);
-        return;
-    }
-    // A hub with a window of its own is shown there, not in the main window as well.
-    if let Some(label) = app.state::<HubWindows>().label_of(key) {
-        #[cfg(debug_assertions)]
-        probe::write(&format!("hub chosen {key} (its own window)"));
-        show_hub_window(app, &label);
-        return;
-    }
-    let hubs = app.state::<Hubs>();
-    let changed = hubs.change(|l| {
-        if l.key(key).is_none() || l.main == key {
-            return false;
-        }
-        l.main = key.to_string();
-        true
-    });
-    log(&format!("hub chosen {key} (changed {changed})"));
     #[cfg(debug_assertions)]
     probe::write(&format!("hub chosen {key}"));
-    if changed {
-        reload_main(app);
-        menu::refresh(app);
+    open_hub(app, key, true);
+}
+
+/// The tab bar's "+": a menu of the hubs that are not open and "Add hub from copied link…".
+fn plus_pressed(app: &AppHandle) {
+    let closed: Vec<(String, String)> = {
+        let list = app.state::<Hubs>().list();
+        let open = app.state::<HubWindows>().hubs();
+        std::iter::once(hubs::LOCAL.to_string())
+            .chain(list.remotes.iter().map(|r| r.key.clone()))
+            .filter(|k| !open.contains(k))
+            .filter_map(|k| hub_name(app, &k).map(|n| (k, n)))
+            .collect()
+    };
+    #[cfg(debug_assertions)]
+    if probe::on() {
+        let items: Vec<String> = closed.iter().map(|(k, _)| format!("hub:{k}")).collect();
+        probe::write(&format!("plus menu: {} | {}", items.join(" "), menu::ADD));
+        return;
     }
-    show_window(app);
+    match menu::plus(app, &closed) {
+        Ok(m) => {
+            if let Some(w) = main_window(app) {
+                let _ = w.popup_menu(&m);
+            }
+        }
+        Err(e) => log(&format!("the + menu: {e}")),
+    }
+}
+
+/// Sets each open hub's tab title from [`TabTitles`].
+fn retitle_tabs(app: &AppHandle) {
+    let titles = app.state::<TabTitles>();
+    for hub in app.state::<HubWindows>().hubs() {
+        if let (Some(w), Some(name)) = (window_for(app, &hub), hub_name(app, &hub)) {
+            let title = titles.get(&hub, &name);
+            tabs::set_title(&w, &title);
+            #[cfg(debug_assertions)]
+            probe::write(&format!("tab {hub} {title:?}"));
+        }
+    }
+}
+
+/// Each open hub's tab title as last set, by key.
+#[derive(Default)]
+struct TabTitles(Mutex<HashMap<String, String>>);
+
+impl TabTitles {
+    fn get(&self, key: &str, name: &str) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+}
+
+/// A hub's tab: its name, then " ● N" while it has urgent items (the name alone at zero, or
+/// when it did not answer).
+fn tab_title(name: &str, count: Option<Count>) -> String {
+    match count {
+        Some(c) if c.urgent > 0 => format!("{name} ● {}", c.urgent),
+        _ => name.to_string(),
+    }
 }
 
 /// Only one "Add hub" at a time.
@@ -753,11 +902,6 @@ fn remove_hub(app: &AppHandle, key: &str) {
         if !ok {
             return;
         }
-        if let Some(label) = app.state::<HubWindows>().label_of(&r.key)
-            && let Some(w) = app.get_webview_window(&label)
-        {
-            let _ = w.destroy();
-        }
         let hubs = app.state::<Hubs>();
         let was_main = hubs.main() == r.key;
         hubs.change(|l| l.remove(&r.key));
@@ -767,10 +911,28 @@ fn remove_hub(app: &AppHandle, key: &str) {
         log(&format!("hub removed {} (token deleted {forgot})", r.key));
         #[cfg(debug_assertions)]
         probe::write(&format!("hub removed {} token {forgot}", r.key));
-        menu::refresh(&app);
-        if was_main {
-            reload_main(&app);
-        }
+        // Its window goes too; with no hub left open, the local hub's opens.
+        let gone = app.state::<HubWindows>().label_of(&r.key);
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(label) = gone
+                && let Some(w) = h.get_webview_window(&label)
+            {
+                h.state::<HubWindows>().closing(&label);
+                let _ = w.destroy();
+                hub_window_gone(&h, &label);
+            }
+            if h.state::<HubWindows>().len() == 0 {
+                open_hub(&h, hubs::LOCAL, was_main);
+            }
+            // The hub in front is an open one.
+            if window_for(&h, &h.state::<Hubs>().main()).is_none()
+                && let Some(first) = h.state::<HubWindows>().hubs().first()
+            {
+                set_front(&h, first);
+            }
+            menu::refresh(&h);
+        });
     });
 }
 
@@ -1385,9 +1547,9 @@ fn open_item(app: &AppHandle, hub: &str, item: &str) {
         return;
     }
     app.state::<PendingOpen>().set(hub, item);
-    // Another hub's page takes it once it has loaded and has its first state; a hub with a
-    // window of its own takes it there.
-    choose_hub(app, hub);
+    // Its tab comes forward (opened if it was closed); a page that has just loaded takes it
+    // once it has its first state.
+    open_hub(app, hub, true);
     if let Some(w) = window_for(app, hub) {
         // A page that is not ready yet takes it when it is.
         let _ = w.eval("if (typeof window.mcPendingOpen === 'function') window.mcPendingOpen();");
@@ -1514,6 +1676,8 @@ fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
             };
             let mut counts = vec![local];
             let mut texts = HashMap::from([(hubs::LOCAL.to_string(), count_text(local))]);
+            let mut titles =
+                HashMap::from([(hubs::LOCAL.to_string(), tab_title(app_name(), local))]);
             {
                 let remotes = app.state::<RemoteCounts>();
                 let remotes = remotes.0.lock().unwrap();
@@ -1522,8 +1686,24 @@ fn counts_loop(app: AppHandle, tray: Option<TrayIcon>) {
                     let c = remotes.get(&r.key).copied().flatten();
                     counts.push(c);
                     texts.insert(r.key.clone(), count_text(c));
+                    titles.insert(r.key.clone(), tab_title(&r.label, c));
                 }
             }
+            // Each open hub's tab carries its count: set again when one changes.
+            let retitle = {
+                let shown = app.state::<TabTitles>();
+                let mut shown = shown.0.lock().unwrap();
+                let changed = *shown != titles;
+                *shown = titles;
+                changed
+            };
+            if retitle {
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || retitle_tabs(&h));
+            }
+            // A tab torn out since the last tick shows its bar (there is no event for it).
+            let h = app.clone();
+            let _ = app.run_on_main_thread(move || keep_bars(&h));
             // Each hub's count is in the menus: build them again when one of them changes.
             let changed = {
                 let shown = app.state::<CountTexts>();
@@ -1621,8 +1801,8 @@ fn main() {
         .manage(PendingOpen::default())
         .manage(Arc::new(speech::Speech::default()))
         .manage(TrayHold::default())
-        .manage(MainWindow::default())
         .manage(HubWindows::default())
+        .manage(TabTitles::default())
         .manage(RemoteCounts::default())
         .manage(CountTexts::default())
         .register_asynchronous_uri_scheme_protocol("mc", |ctx, req, responder| {
@@ -1669,28 +1849,38 @@ fn main() {
             app.manage(sound::Sound::load(sound::prefs_path(&handle)));
             // The hubs, as the list has them (the local hub alone at first).
             app.manage(Hubs::load(hubs::path(&handle)));
-            // A remote hub chosen on a Mac that cannot keep its page apart: the local hub instead.
-            let chosen = app.state::<Hubs>().main();
-            if chosen != hubs::LOCAL && !own_stores() {
-                app.state::<Hubs>().change(|l| {
-                    l.main = hubs::LOCAL.to_string();
-                    true
-                });
-                refuse_remote(&chosen);
-            }
-            let first = app.state::<Hubs>().main();
-            // Probe mode (tests) shows nothing: no Dock icon, no menu bar item, a hidden window.
+            // Probe mode (tests) shows nothing: no Dock icon, no menu bar item, hidden windows.
             if probing {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
-            build_main(&handle, "main", &first, !probing, None)?;
-            #[cfg(debug_assertions)]
-            probe::write(&format!(
-                "window title {:?}",
-                main_window(&handle)
-                    .and_then(|w| w.title().ok())
-                    .unwrap_or_default()
-            ));
+            // The tab bar's "+", before any hub window: AppKit gives a tab bar its "+" (or not)
+            // when the bar is made.
+            if let Some(mtm) = objc2::MainThreadMarker::new() {
+                let h = handle.clone();
+                let plus = tabs::install_plus(mtm, move || plus_pressed(&h));
+                log(&format!("the tab bar's +: {plus}"));
+                #[cfg(debug_assertions)]
+                probe::write(&format!("plus installed {plus}"));
+            }
+            // The hubs open when the app last ran come back as tabs, the one in front selected
+            // (a remote hub on a Mac that cannot keep its page apart is refused). None left:
+            // the local hub.
+            let front = app.state::<Hubs>().main();
+            for key in app.state::<Hubs>().open() {
+                open_hub(&handle, &key, false);
+            }
+            if app.state::<HubWindows>().len() == 0 {
+                open_hub(&handle, hubs::LOCAL, false);
+            }
+            match window_for(&handle, &front) {
+                Some(w) if tabbing() => tabs::select(&w),
+                Some(_) => {}
+                None => {
+                    if let Some(first) = app.state::<HubWindows>().hubs().first() {
+                        set_front(&handle, first);
+                    }
+                }
+            }
 
             // The global shortcut; if it cannot be had, the menu says so on its first line.
             let registered = app
@@ -1749,19 +1939,17 @@ fn main() {
             probe::start(handle);
             Ok(())
         })
-        .on_window_event(|window, event| {
-            let own = window.label().starts_with(OWN_WINDOW);
-            match event {
-                // Closing the main window hides it (Quit ends the app); a hub's own window closes.
-                tauri::WindowEvent::CloseRequested { api, .. } if !own => {
-                    api.prevent_close();
-                    let _ = window.hide();
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => close_requested(window, api),
+            tauri::WindowEvent::Destroyed => hub_window_gone(window.app_handle(), window.label()),
+            // The tab or window the user is in is the hub in front.
+            tauri::WindowEvent::Focused(true) => {
+                if let Some(hub) = hub_of(window.app_handle(), window.label()) {
+                    set_front(window.app_handle(), &hub);
                 }
-                tauri::WindowEvent::Destroyed if own => {
-                    hub_window_closed(window.app_handle(), window.label());
-                }
-                _ => {}
+                keep_bars(window.app_handle());
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("the window app builds");
@@ -1841,6 +2029,66 @@ mod tests {
         assert_eq!(count_text(None), "–");
         assert_eq!(hub_entry("Work Control", "2!"), "Work Control  2!");
         assert_eq!(hub_entry("Work Control", ""), "Work Control");
+    }
+
+    #[test]
+    fn the_window_is_titled_by_its_hub_alone_else_by_the_local_hub() {
+        let name = |k: &str| match k {
+            "localhost" => Some("Work Control".to_string()),
+            "h1" => Some("Home Control".to_string()),
+            _ => None,
+        };
+        let open = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            title_for(&open(&["h1"]), name, "Work Control"),
+            "Home Control"
+        );
+        assert_eq!(
+            title_for(&open(&["localhost"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h1", "localhost"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h1", "h2"]), name, "Work Control"),
+            "Work Control"
+        );
+        assert_eq!(
+            title_for(&open(&["h9"]), name, "Work Control"),
+            "Work Control"
+        );
+    }
+
+    #[test]
+    fn each_hubs_tab_carries_its_name_and_urgent_count() {
+        let c = |urgent, problem| Some(Count { urgent, problem });
+        assert_eq!(tab_title("Work", c(3, false)), "Work ● 3");
+        assert_eq!(tab_title("Work", c(3, true)), "Work ● 3");
+        assert_eq!(tab_title("Work", c(0, true)), "Work");
+        assert_eq!(tab_title("Work", c(0, false)), "Work");
+        assert_eq!(tab_title("Work", None), "Work");
+    }
+
+    #[test]
+    fn the_hub_windows_know_their_hubs_and_who_is_closing() {
+        let w = HubWindows::default();
+        w.add("hub-localhost", "localhost");
+        w.add("hub-h1", "h1");
+        assert_eq!(w.hub("hub-h1").as_deref(), Some("h1"));
+        assert_eq!(w.label_of("localhost").as_deref(), Some("hub-localhost"));
+        assert_eq!(w.hubs(), vec!["localhost", "h1"]);
+        assert_eq!(w.len(), 2);
+        // A window that goes without the user closing it (the app quitting) was not closing.
+        assert_eq!(w.remove("hub-localhost").as_deref(), Some("localhost"));
+        assert!(!w.was_closing("hub-localhost"));
+        w.closing("hub-h1");
+        assert_eq!(w.remove("hub-h1").as_deref(), Some("h1"));
+        assert!(w.was_closing("hub-h1"));
+        assert!(!w.was_closing("hub-h1"));
+        assert_eq!(w.len(), 0);
+        assert_eq!(label_for("h1"), "hub-h1");
     }
 
     #[test]

@@ -35,8 +35,8 @@
 #      markdown file in the text editor, a PNG in its viewer, a folder in Finder, shows a
 #      .command file in Finder and never runs it, and says when a file is missing; http, a
 #      user name in the URL and markdown link syntax stay text;
-#  17. the settings file (MC_CONFIG, written here): the window takes its title from app_name
-#      and an item link's hosts from link_hosts (one of the defaults outside them is refused);
+#  17. the settings file (MC_CONFIG, written here): the window and its tab take their title
+#      from app_name and an item link's hosts from link_hosts (one of the defaults outside them is refused);
 #  18. ⌘N opens Add with the cursor in its title, from the reply box (the draft stays); with
 #      Add open it puts the cursor back in the title; Esc and adding put it back in the box; in
 #      a doc it does nothing.
@@ -54,8 +54,12 @@
 #      action work through the app; it cannot open local paths, opens only its own link hosts,
 #      shows paths as text, cannot reach another hub's origin or the never-forwarded routes, and
 #      cannot navigate away; the menu bar is the total; each hub's page has its own storage; the
-#      chosen hub is kept across a restart; hub down and an unverified certificate are said;
-#      Remove hub forgets it and its token.
+#      open hubs and the one in front are kept across a restart; hub down and an unverified
+#      certificate are said; Remove hub forgets it and its token. Slice 17: the hubs are tabs;
+#      choosing an open one brings it forward with no reload; one behind another is showing;
+#      closing one of two makes it quiet, the last only hides; the "+" offers the closed hubs
+#      and Add hub; each tab carries its count; and with the windows shown off every screen
+#      (real tabs, the bar showing), the hub in the tab behind chirps and notifies.
 #
 #   mac/check.sh            (from the repo, after `cargo build` of both crates)
 #
@@ -117,6 +121,8 @@ fail() {
     echo "FAIL: $*"
     echo "--- probe.log"
     cat "$log"
+    echo "--- app.log (last 40 lines)"
+    tail -40 "$work/app.log" 2>/dev/null
     exit 1
 }
 
@@ -391,9 +397,10 @@ page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link',
 wait_for "^link rules " 5
 grep -qxF "link rules item refused, user refused, http refused, relative not a local path" "$log" || fail "the window's link rules: $(grep '^link rules ' "$log")"
 
-# 17. The settings file: the window's title is app_name, and an item link goes by link_hosts
-# (example.org is in them; linear.app, a default, is not).
+# 17. The settings file: with one hub open the window's title is its app_name, and so is its
+# tab's; an item link goes by link_hosts (example.org is in them; linear.app, a default, is not).
 grep -qxF 'window title "Work Control"' "$log" || fail "the window's title: $(grep '^window title ' "$log")"
+grep -qE '^tab localhost "Work Control( ● [0-9]+)?"$' "$log" || fail "the tab's title: $(grep '^tab localhost ' "$log")"
 page "{ const i = window.__TAURI_INTERNALS__; Promise.all([i.invoke('open_link', { url: 'https://docs.example.org/a' }).then(() => 'example.org ok', () => 'example.org refused'), i.invoke('open_link', { url: 'https://linear.app/x' }).then(() => 'linear.app ok', () => 'linear.app refused')]).then((a) => ($report)('host rules ' + a.join(', '))); }"
 wait_for "^host rules " 5
 grep -qxF "host rules example.org ok, linear.app refused" "$log" || fail "the window's link hosts: $(grep '^host rules ' "$log")"
@@ -657,13 +664,29 @@ for b in sys.argv[1].encode():
     h = (h * 0x100000001b3) % (1 << 64)
 print("h%016x" % h)' hub-c.test.ts.net)"
 macos="" # the macOS major version the app is told it runs on (the seam), if set
-restart_app() { # the app again, hub A's front at $1 (hub C's is fixed)
+restart_app() { # the app again, hub A's front at $1 (hub C's is fixed); $2 pages load (one each open hub)
     kill "$app_pid"
     wait "$app_pid" 2>/dev/null || true
     loads="$(grep -c 'page load Finished' "$log")"
-    MCW_TEST_MACOS="$macos" MCW_TEST_CA="$work/testca.pem" MCW_TEST_CONNECT="hub-a.test.ts.net=127.0.0.1:$1,hub-c.test.ts.net=127.0.0.1:$cfport" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
+    MCW_PROBE_OFFSCREEN="$offscreen" MCW_TEST_MACOS="$macos" MCW_TEST_CA="$work/testca.pem" MCW_TEST_CONNECT="hub-a.test.ts.net=127.0.0.1:$1,hub-c.test.ts.net=127.0.0.1:$cfport" MCW_PROBE_DIR="$probe" "$app" >>"$work/app.log" 2>&1 &
     app_pid=$!
-    wait_count "page load Finished" $((loads + 1)) 20
+    wait_count "page load Finished" $((loads + ${2:-1})) 20
+}
+offscreen=""
+front_is() { # the hub in front, as hubs.json keeps it
+    [ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["main"])' "$probe/hubs.json")" = "$1" ]
+}
+open_is() { # the open hubs, as open.json keeps them (keys, space-separated, in order)
+    [ "$(python3 -c 'import json, sys; print(" ".join(json.load(open(sys.argv[1]))["open"]))' "$probe/open.json")" = "$1" ]
+}
+come_forward() { # chooses the open hub $1 in the menu: it comes forward, and nothing loads again
+    starts="$(grep -c 'page load Started' "$log")"
+    fwd="$(grep -c "^hub forward $1\$" "$log" || true)"
+    choose "hub:$1"
+    wait_count "^hub forward $1\$" $((fwd + 1)) 5
+    sleep 0.5
+    [ "$(grep -c 'page load Started' "$log")" = "$starts" ] || fail "choosing the open hub $1 loaded a page"
+    front_is "$1" || fail "after choosing $1 the hub in front is $(cat "$probe/hubs.json")"
 }
 restart_app "$fport"
 # The local count alone, before the remote hub is added.
@@ -686,7 +709,7 @@ wait_for "^ask Pair with the hub at hub-a.test.ts.net?" 10
 sleep 2
 grep -q '^hub added' "$log" && fail "paired after the user said no"
 [ "$(mcb auth list | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["sessions"]))')" = 0 ] || fail "a session on hub B after no"
-# Yes: paired, kept, and shown in the main window.
+# Yes: paired, kept, and opened as a tab in front (the local hub stays open behind it).
 echo yes >"$probe/answer"
 choose hub-add
 wait_for "^hub added $bkey hub-a.test.ts.net Remote Control\$" 15
@@ -767,24 +790,21 @@ until [ "$(grep '^menu bar ' "$log" | tail -1 | tr -cd '0-9')" = "$want" ]; do
     sleep 0.1
 done
 
-# 21e. Choosing hubs: each page has its own origin and storage; the local one keeps its own.
+# 21e. Choosing hubs (slice 17: each open hub is a tab, and choosing one brings it forward with
+# no rebuild): each page has its own origin and storage; the local one keeps its own.
 # A remote hub's data store outlasts the run (it is WebKit's, by the hub's key): the key
 # checked is this run's own.
 run="$$-$(date +%s)"
-loads="$(grep -c 'page load Finished' "$log")"
-choose "hub:localhost"
-wait_count "page load Finished" $((loads + 1)) 10
-grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "hub:localhost loaded $(grep 'page load Finished' "$log" | tail -1)"
+open_is "localhost $bkey" || fail "the open hubs after adding B: $(cat "$probe/open.json")"
+come_forward localhost
 page "localStorage.setItem('mcw-hub-check-$run', 'local'); ($report)('rs set ' + location.host);"
 wait_for "^rs set localhost" 5
 sleep 0.5
 # Each entry carries its hub's count after its label (16.2), so the tick is matched around it.
+# Both hubs are open, so both are ticked.
 ticks="$(grep '^menu Window: check hub:' "$log" | tail -2 | sed -E 's/ (Work|Remote) Control( +[0-9!–]+)? (on|off)$/ \1 Control \3/' | tr '\n' '|')"
-[ "$ticks" = "menu Window: check hub:localhost Work Control on|menu Window: check hub:$bkey Remote Control off|" ] || fail "the Window menu's ticks: $ticks"
-loads="$(grep -c 'page load Finished' "$log")"
-choose "hub:$bkey"
-wait_count "page load Finished" $((loads + 1)) 10
-grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub:$bkey loaded $(grep 'page load Finished' "$log" | tail -1)"
+[ "$ticks" = "menu Window: check hub:localhost Work Control on|menu Window: check hub:$bkey Remote Control on|" ] || fail "the Window menu's ticks: $ticks"
+come_forward "$bkey"
 page "($report)('rs remote ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs remote " 5
 grep -qx "rs remote $bkey null" "$log" || fail "the remote page shares the local page's storage: $(grep '^rs remote ' "$log")"
@@ -803,24 +823,25 @@ page "($report)('rs hub-c ' + location.host + ' ' + localStorage.getItem('mcw-hu
 wait_for "^rs hub-c " 5
 grep -qx "rs hub-c $ckey null" "$log" || fail "one remote hub's page reads another's storage: $(grep '^rs hub-c ' "$log")"
 # The switches leave the local page's storage as it was, and hub B keeps its own.
-loads="$(grep -c 'page load Finished' "$log")"
-choose "hub:localhost"
-wait_count "page load Finished" $((loads + 1)) 10
+come_forward localhost
 page "($report)('rs local-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs local-again " 5
 grep -qx "rs local-again localhost local" "$log" || fail "the local page's storage after the switches: $(grep '^rs local-again ' "$log")"
-loads="$(grep -c 'page load Finished' "$log")"
-choose "hub:$bkey"
-wait_count "page load Finished" $((loads + 1)) 10
+come_forward "$bkey"
 page "($report)('rs b-again ' + location.host + ' ' + localStorage.getItem('mcw-hub-check-$run'));"
 wait_for "^rs b-again " 5
 grep -qx "rs b-again $bkey b" "$log" || fail "hub B's storage after the switches: $(grep '^rs b-again ' "$log")"
 choose "hub-remove:$ckey"
 wait_for "^hub removed $ckey token true\$" 5
+wait_for "^hub closed $ckey\$" 5
 kill "$hubc_pid" "$frontc_pid" 2>/dev/null || true
-# The main window's hub is kept across a restart.
-restart_app "$fport"
-grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/" || fail "after a restart the main window is not the remote hub: $(grep 'page load Finished' "$log" | tail -1)"
+open_is "localhost $bkey" || fail "the open hubs after removing C: $(cat "$probe/open.json")"
+# The open hubs come back after a restart, as tabs, with the one in front kept.
+restart_app "$fport" 2
+front_is "$bkey" || fail "after a restart the hub in front is $(cat "$probe/hubs.json")"
+for h in localhost "$bkey"; do
+    grep 'page load Finished' "$log" | tail -2 | grep -q "mc://$h/" || fail "after a restart $h did not open: $(grep 'page load Finished' "$log" | tail -2)"
+done
 
 # 21f. Hub down, and a certificate that does not verify: the window says so and names it.
 kill "$front_pid"
@@ -830,7 +851,7 @@ sleep 3
 page "($report)('rdown ' + document.body.innerText.replace(/\s+/g, ' '));"
 wait_for "^rdown " 5
 grep -q "^rdown Hub down The Remote Control hub is not answering" "$log" || fail "remote hub down: $(grep '^rdown ' "$log")"
-restart_app "$oport"
+restart_app "$oport" 2
 page "($report)('rbadcert ' + document.body.innerText.replace(/\s+/g, ' '));"
 wait_for "^rbadcert " 5
 grep -q "^rbadcert Hub not verified The connection to hub-a.test.ts.net did not verify" "$log" || fail "a certificate from another CA: $(grep '^rbadcert ' "$log")"
@@ -853,6 +874,7 @@ macos=""
 wait_for "^hub refused $bkey\$" 5
 wait_for "^tell Remote hubs need macOS 14 or later" 5
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "with no store of its own the window showed $(grep 'page load Finished' "$log" | tail -1)"
+front_is localhost || fail "with B refused the hub in front is $(cat "$probe/hubs.json")"
 refused="$(grep -c "^hub refused $bkey\$" "$log")"
 choose "hub:$bkey"
 wait_count "^hub refused $bkey\$" $((refused + 1)) 5
@@ -865,54 +887,128 @@ choose "hub:$bkey"
 wait_count "page load Finished" $((loads + 1)) 10
 grep 'page load Finished' "$log" | tail -1 | grep -q "mc://$bkey/\$" || fail "hub B after the refusals: $(grep 'page load Finished' "$log" | tail -1)"
 
-# 21i. Telling the hubs apart (16.2): each hub's count in the menu, a hub in a window of its
-# own (showing while the main window shows another; chosen, it comes forward; closed, it is
-# quiet again), and a notification that names its hub when there are two.
+# 21i. Telling the hubs apart (16.2, as tabs in slice 17): each hub's count in the menu and on
+# its tab; a hub behind another is showing (its sound and its notification, which names its
+# hub with two); closing one of two tabs makes its hub quiet and leaves it in the list, the
+# last one only hides; the tab bar's "+" offers the closed hubs and Add hub.
+open_is "localhost $bkey" || fail "the open hubs: $(cat "$probe/open.json")"
 wait_for "^menu Window: check hub:$bkey Remote Control  1!* on\$" 20
-own_page() { # JS in the local hub's own window
+wait_for "^tab $bkey \"Remote Control ● 1\"\$" 10
+local_page() { # JS in the local hub's tab
     printf 'hub-localhost\n%s\n' "$1" >"$probe/wcmd.tmp"
     mv "$probe/wcmd.tmp" "$probe/wcmd"
 }
-loads="$(grep -c 'page load Finished' "$log")"
-choose "hub-window:localhost"
-wait_for "^hub window opened localhost\$" 10
-wait_count "page load Finished" $((loads + 1)) 10
-grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/\$" || fail "the local hub's own window loaded $(grep 'page load Finished' "$log" | tail -1)"
-own_page "(function w() { if (document.querySelector('#list .row')) ($report)('own ready ' + location.host); else setTimeout(w, 100); })();"
-wait_for "^own ready localhost\$" 10
-# The main window still shows hub B, and its hub is not offered a window of its own.
-[ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["main"])' "$probe/hubs.json")" = "$bkey" ] || fail "the main window's hub after opening another's window: $(cat "$probe/hubs.json")"
-# Showing: its sound is not dropped, and its notification names its hub (two hubs).
+front_is "$bkey" || fail "the hub in front: $(cat "$probe/hubs.json")"
+local_page "(function w() { if (document.querySelector('#list .row')) ($report)('behind ready ' + location.host); else setTimeout(w, 100); })();"
+wait_for "^behind ready localhost\$" 10
+# Behind hub B, the local hub is showing: its sound is not dropped, and its notification names
+# its hub (two hubs).
 drops="$(grep -c '^sound dropped' "$log" || true)"
-own_page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('own sound asked'));"
-wait_for "^own sound asked" 5
-[ "$(grep -c '^sound dropped' "$log" || true)" = "$drops" ] || fail "the own window's sound was dropped"
-add '{"kind":"question","title":"Asked in its own window","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
-wait_for "^notify [0-9]*: Q-[0-9]* · Asked in its own window | Marked now · Work Control\$" 10
-# Chosen, a hub with its own window comes forward there; the main window keeps hub B.
-choose "hub:localhost"
-wait_for "^hub chosen localhost (its own window)\$" 5
-[ "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["main"])' "$probe/hubs.json")" = "$bkey" ] || fail "choosing a hub with its own window moved the main window: $(cat "$probe/hubs.json")"
-# Closed, the local hub is quiet again: nothing notifies for it.
+local_page "window.__TAURI_INTERNALS__.invoke('play_sound').then(() => ($report)('behind sound asked'));"
+wait_for "^behind sound asked" 5
+[ "$(grep -c '^sound dropped' "$log" || true)" = "$drops" ] || fail "the sound of the hub behind was dropped"
+add '{"kind":"question","title":"Asked behind","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
+wait_for "^notify [0-9]*: Q-[0-9]* · Asked behind | Marked now · Work Control\$" 10
+front_is "$bkey" || fail "a notification moved the hub in front: $(cat "$probe/hubs.json")"
+# Closing the local hub's tab (one of two): it is quiet, still in the list, no longer open.
 printf 'hub-localhost' >"$probe/close"
-wait_for "^hub window closed localhost\$" 5
+wait_for "^hub closed localhost\$" 5
+open_is "$bkey" || fail "the open hubs after closing one: $(cat "$probe/open.json")"
+# One hub open: the window takes its name.
+grep '^window title ' "$log" | tail -1 | grep -qxF 'window title "Remote Control"' || fail "the title with hub B alone: $(grep '^window title ' "$log" | tail -1)"
 notes="$(grep -c '^notify ' "$log")"
-add '{"kind":"question","title":"Asked with its window closed","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
+add '{"kind":"question","title":"Asked with its tab closed","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
 sleep 3
 [ "$(grep -c '^notify ' "$log")" = "$notes" ] || fail "a quiet hub notified: $(grep '^notify ' "$log" | tail -1)"
-
-# 21g. Remove hub: asked, then the hub and its token are gone and the main window is local.
-echo yes >"$probe/answer"
+wait_for "^menu Window: check hub:localhost Work Control .*off\$" 5
+# The "+": the closed local hub, then Add hub.
+touch "$probe/plus"
+wait_for "^plus menu: hub:localhost | hub-add\$" 5
+# Closing the last one only hides it: its hub goes on showing.
+printf '%s' "hub-$bkey" >"$probe/close"
+touch "$probe/tabs"
+wait_for "^tabs end\$" 5
+grep -q "^hub closed $bkey\$" "$log" && fail "the last hub window was closed, not hidden"
+grep -qx "tabs $bkey group 1 title \"Remote Control ● 1\" bar false visible false" "$log" || fail "the last hub window: $(grep '^tabs ' "$log" | tail -2)"
+open_is "$bkey" || fail "the open hubs after closing the last: $(cat "$probe/open.json")"
+# Chosen again, the closed local hub opens as a tab.
 loads="$(grep -c 'page load Finished' "$log")"
+choose "hub:localhost"
+wait_for "^hub opened localhost\$" 5
+wait_count "page load Finished" $((loads + 1)) 10
+open_is "$bkey localhost" || fail "the open hubs after reopening: $(cat "$probe/open.json")"
+# Two open: the local hub's name.
+grep '^window title ' "$log" | tail -1 | grep -qxF 'window title "Work Control"' || fail "the title with two hubs: $(grep '^window title ' "$log" | tail -1)"
+
+# 21j. Real tabs (slice 17, ruling 3): the windows shown off every screen (a probe seam), so the
+# hubs are in one tab group with the bar showing and one tab behind the other. The hub behind
+# gets a message from the agent and an urgent item: its chirp plays and its notification is
+# posted. CHECK_SOAK_SECONDS (unset: none) waits that long first, the tab behind all the while.
+# Then a tab torn out shows its bar (it can be dragged back), and with one hub left it hides.
+offscreen=1
+restart_app "$fport" 2
+offscreen=""
+come_forward "$bkey"
+touch "$probe/tabs"
+wait_count "^tabs end\$" 2 5
+# The tab bar has its "+" (AppKit's new-tab button, in the selected tab's window: hub B's).
+grep -qx "newtab $bkey true" "$log" || fail "no + on the tab bar: $(grep '^newtab ' "$log" | tail -2)"
+for h in localhost "$bkey"; do
+    grep -qE "^tabs $h group 2 title \"[A-Za-z ]+( ● [0-9]+)?\" bar true visible true\$" "$log" || fail "the tabs: $(grep '^tabs ' "$log" | tail -3)"
+done
+local_page "(function w() { if (document.querySelector('#list .row')) ($report)('tab behind ' + location.host + ' ' + document.visibilityState); else setTimeout(w, 100); })();"
+wait_for "^tab behind localhost " 10
+grep -qx "tab behind localhost hidden" "$log" || fail "the local hub's tab is not behind: $(grep '^tab behind ' "$log")"
+sleep "${CHECK_SOAK_SECONDS:-0}"
+files="$(grep -c "^sound file $work/chirp.wav\$" "$log" || true)"
+printf '{"itemId":"%s","text":"A message for the tab behind."}' "$snd_item" | "$mc" say >/dev/null
+wait_count "^sound file $work/chirp.wav\$" $((files + 1)) 10
+add '{"kind":"question","title":"Asked in the tab behind","why":"marked now","urgency":{"level":"now"},"ask":"Go?","position":1}'
+wait_for "^notify [0-9]*: Q-[0-9]* · Asked in the tab behind | Marked now · Work Control\$" 10
+local_page "($report)('still behind ' + document.visibilityState);"
+wait_for "^still behind " 5
+grep -qx "still behind hidden" "$log" || fail "the local hub's tab came forward: $(grep '^still behind ' "$log")"
+# A tab torn out (as the tab's own menu does) keeps its page and shows its tab bar while two
+# hubs are open, so it can be dragged back onto the other's; with one hub open the bar hides.
+local_page "if (!window.__tear) window.__tear = Math.random().toString(36).slice(2, 8); ($report)('tear id ' + window.__tear);"
+wait_for "^tear id " 5
+tear_id="$(grep '^tear id ' "$log" | tail -1)"
+printf 'hub-localhost' >"$probe/tear"
+wait_for "^tore out hub-localhost\$" 5
+sleep 3
+ends="$(grep -c '^tabs end$' "$log")"
+touch "$probe/tabs"
+wait_count "^tabs end\$" $((ends + 1)) 5
+for h in localhost "$bkey"; do
+    grep '^tabs ' "$log" | tail -3 | grep -qE "^tabs $h group 1 title .* bar true visible true\$" || fail "after the tear-out: $(grep '^tabs ' "$log" | tail -3)"
+done
+local_page "($report)('tear id ' + window.__tear);"
+wait_count "^tear id " 2 5
+[ "$(grep '^tear id ' "$log" | tail -1)" = "$tear_id" ] || fail "the torn-out tab's page changed: $(grep '^tear id ' "$log")"
+closed="$(grep -c '^hub closed localhost$' "$log")"
+printf 'hub-localhost' >"$probe/close"
+wait_count "^hub closed localhost\$" $((closed + 1)) 5
+sleep 3
+ends="$(grep -c '^tabs end$' "$log")"
+touch "$probe/tabs"
+wait_count "^tabs end\$" $((ends + 1)) 5
+grep '^tabs ' "$log" | tail -2 | grep -qE "^tabs $bkey group 1 title .* bar false visible true\$" || fail "one hub open, its bar: $(grep '^tabs ' "$log" | tail -2)"
+
+# 21g. Remove hub: asked, then the hub, its tab and its token are gone and the local hub is in
+# front.
+echo yes >"$probe/answer"
+opened="$(grep -c '^hub opened localhost$' "$log")"
 choose "hub-remove:$bkey"
 wait_for "^ask Remove Remote Control (hub-a.test.ts.net)?" 5
 wait_for "^hub removed $bkey token true\$" 5
-wait_count "page load Finished" $((loads + 1)) 10
-grep 'page load Finished' "$log" | tail -1 | grep -q "mc://localhost/" || fail "after Remove the main window is not the local hub"
+wait_for "^hub closed $bkey\$" 5
+# With no hub left open, the local hub's opens.
+wait_count "^hub opened localhost\$" $((opened + 1)) 10
+open_is localhost || fail "the open hubs after Remove: $(cat "$probe/open.json")"
 python3 -c '
 import json, sys
 l = json.load(open(sys.argv[1]))
 assert l == {"main": "localhost", "remotes": []}, l' "$probe/hubs.json" || fail "hubs.json after Remove: $(cat "$probe/hubs.json")"
 kill "$other_pid" "$hubb_pid" 2>/dev/null || true
 
-echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the title is app_name and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, each hub's count is in the menu, a hub opens in a window of its own (showing beside the main window's hub, brought forward when chosen, quiet once closed) and its notification names it, and Remove forgets it and its token"
+echo "PASS mac window check: one notification while hidden; mcOpenItem holds Q-2 at 0/0.5/1/2/5 s, hidden and with the window-shown events; closed and unknown items change nothing; a click before the page is ready is kept; 5 reloads leave 1 stream; no navigation away; only the page's requests reach the hub; links open outside, by the rule; every page asset is allowed; docs and their images come through, GET only, and open in the window; a picture from the agent comes through, GET only, shows in the thread and opens full size; the user's picture uploads through the scheme, shows in the box, can be removed and sends alone; message links and local paths open by their rules and nothing runs; a stream waiting on a stalled hub is registered and ends with its page; an ended stream leaves no listener; a click while reconnecting survives Hub down; the window's title is its hub's name alone and the local app_name with two, its tab's is its hub's name, and item links go by link_hosts; ⌘N opens Add, its focus comes back to the box, and in a doc it does nothing; the menu bar keeps ⌘H/⌘Q/⌘W/⌘M, its Undo and Redo are the page's and take no page key, Undo runs the page's undo once and Redo again, and a ⌘Z keydown alone is left to the menu; a message from the agent plays the settings' sound, the menu's switch turns it off, the prefs keep that across a restart, and on again with no sound set it is the alert sound; a remote hub behind a TLS front: the clipboard is not trusted and pairing is asked first, the hub keeps no token on disk and its session acts as the Mac, its page, stream and actions work, it cannot open paths, reach other origins or routes, or leave its page, it opens only its own link hosts, the menu bar is the total, its storage is its own (apart from the local page's and another remote hub's, the local page's kept across the switches), the chosen hub survives a restart, down and unverified are said, before macOS 14 remote hubs are refused, each hub's count is in the menu, the hubs are tabs (choosing an open one brings it forward with no reload, the open ones come back after a restart, one behind another is showing and its notification names it, closing one of two makes it quiet, the last one hides, the + offers the closed hubs and Add hub, each tab carries its count), a hub in a real background tab chirps and notifies, and Remove forgets it, its tab and its token"

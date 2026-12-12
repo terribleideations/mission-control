@@ -155,7 +155,7 @@ channel live, and the page's status turns green.
 ## 7. A remote hub: another Mac's hub in this app
 
 The window app shows this Mac's own hub (over its socket, as above) and can also show other
-Macs' hubs, one at a time in its main window. A remote hub is reached the way the phone reaches
+Macs' hubs, each in a tab of its window (the Mac's own window tabs). A remote hub is reached the way the phone reaches
 it: HTTPS inside your tailnet through the other Mac's `tailscale serve`, with a device token from
 a one-time link. Nothing new is opened on the other Mac.
 
@@ -187,21 +187,24 @@ Then, within five minutes:
    any way you trust. If it expires, run `mc pair --mac` again.
 6. On this Mac: menu-bar menu, **Add hub from copied link…**. The app reads the link from the
    clipboard, shows the host it is about to pair with, and asks. Check the host is the other
-   Mac's `phone_host`, then press Pair. The main window then shows the remote hub.
+   Mac's `phone_host`, then press Pair. The remote hub opens in a tab of its own, in front.
 7. macOS may ask whether the app may use its Keychain item. Choose Always Allow. It asks
    again after each rebuild of the app, since the app is signed for this Mac only.
 
 Check:
 
-- The Window menu and the menu-bar menu list both hubs: this Mac's under the app's name, the
-  other under its own name, with a tick on the one shown. Choosing one shows it in the main
-  window.
+- The window has a tab bar with both hubs, each tab with its hub's name and urgent count
+  ("● 3"). The Window menu and the menu-bar menu list both hubs: this Mac's under the app's
+  name, the other under its own name, with a tick on each open one. Choosing one brings its tab
+  forward (or opens it if it was closed); so does the tab bar's "+", which offers the closed
+  hubs and Add hub.
 - The menu-bar count is the total of urgent items on both hubs.
 - On the other Mac, `mc auth list` shows a session with client `phone` and label `Mac` (the
   hub takes the label from the `--mac` link, not from the app). An
   action from the app is recorded there with device `mac`.
-- Only the hub in the main window makes sounds, speaks and notifies. The other hub is quiet,
-  but its urgent items still count in the menu bar.
+- Every open hub makes sounds, speaks and notifies, in front or behind. Closing a hub's tab
+  makes it quiet (it stays in the list, and its urgent items still count in the menu bar);
+  closing the last tab hides the window.
 - On the remote hub's page, local paths stay text. Links open only to that hub's own
   `link_hosts`.
 

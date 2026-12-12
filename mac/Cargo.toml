@@ -37,6 +37,11 @@ rustls = { version = "=0.23.48", default-features = false, features = ["std", "t
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12", "aws_lc_rs"] }
 rustls-platform-verifier = "=0.7.1"
 security-framework = "=3.7.0"
+# Slice 17, the hubs as the Mac's own window tabs (approved: the versions tao already uses, so
+# Cargo.lock gains nothing). Typed AppKit calls for the tab group, the tab titles and the "+".
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSArray"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSResponder", "NSWindow", "NSView", "NSWindowTab", "NSWindowTabGroup"] }
 
 [profile.release]
 opt-level = "s"

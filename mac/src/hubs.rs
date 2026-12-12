@@ -5,8 +5,10 @@
 //! page has an origin of its own, `mc://<key>/`, so its saved marks and drafts are its own.
 //!
 //! The list on disk (`hubs.json` in the app's app-support folder, or the probe folder) holds
-//! each remote hub's address, label and key, and which hub the main window shows. Never the
-//! token: that is in the Keychain ([`crate::keychain`]).
+//! each remote hub's address, label and key, and which hub is in front. Never the token: that
+//! is in the Keychain ([`crate::keychain`]). Which hubs are open (each in a tab or a window of
+//! its own, slice 17) is kept beside it in `open.json`, so `hubs.json` keeps its form and an
+//! older app can still read it.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const LOCAL: &str = "localhost";
 
 const FILE: &str = "hubs.json";
+const OPEN_FILE: &str = "open.json";
 
 /// A remote hub, as the list keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +36,8 @@ pub struct Remote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct List {
-    /// The hub the main window shows: [`LOCAL`] or a remote hub's key.
+    /// The hub in front: [`LOCAL`] or a remote hub's key (slice 16: the hub the main window
+    /// showed).
     #[serde(default = "local")]
     pub main: String,
     #[serde(default)]
@@ -137,6 +141,51 @@ impl List {
 }
 
 /// Where the list is kept: the probe folder in probe mode, else the app's app-support folder.
+/// The open hubs' file, beside the list.
+pub fn open_path(list: &Path) -> PathBuf {
+    list.with_file_name(OPEN_FILE)
+}
+
+/// The open hubs, as kept on disk: their keys, in tab order.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    #[serde(default)]
+    pub open: Vec<String>,
+}
+
+impl Open {
+    /// The open hubs in the file at `path`, as far as they are in `list` (each once). None
+    /// open, or no file (an app from before slice 17), is the hub in front alone.
+    pub fn load(path: &Path, list: &List) -> Open {
+        let read: Open = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut open = Vec::new();
+        for k in read.open {
+            if list.key(&k).is_some() && !open.contains(&k) {
+                open.push(k);
+            }
+        }
+        if open.is_empty() {
+            open.push(list.main.clone());
+        }
+        Open { open }
+    }
+
+    /// Writes the open hubs to `path`, through a temporary file.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
 pub fn path(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
     #[cfg(debug_assertions)]
@@ -291,6 +340,42 @@ mod tests {
             "{k}"
         );
         assert_ne!(k, LOCAL);
+    }
+
+    #[test]
+    fn the_open_hubs_are_kept_beside_the_list_and_only_hubs_in_it() {
+        let path = scratch("open");
+        let open = open_path(&path);
+        assert_eq!(open.file_name().unwrap(), "open.json");
+        assert_eq!(open.parent(), path.parent());
+        let mut l = List::default();
+        let k = l.add("work.tail1234.ts.net", "Work Control");
+        // No file: the hub in front alone.
+        assert_eq!(Open::load(&open, &l).open, vec![LOCAL.to_string()]);
+        Open {
+            open: vec![
+                k.clone(),
+                LOCAL.into(),
+                k.clone(),
+                "h0000000000000000".into(),
+            ],
+        }
+        .save(&open)
+        .unwrap();
+        assert_eq!(
+            Open::load(&open, &l).open,
+            vec![k.clone(), LOCAL.to_string()]
+        );
+        // Every hub gone from the list: the hub in front alone.
+        Open {
+            open: vec!["h0000000000000000".into()],
+        }
+        .save(&open)
+        .unwrap();
+        assert_eq!(Open::load(&open, &l).open, vec![LOCAL.to_string()]);
+        // Not a list of open hubs: the same.
+        std::fs::write(&open, b"[1, 2]").unwrap();
+        assert_eq!(Open::load(&open, &l).open, vec![LOCAL.to_string()]);
     }
 
     #[test]
