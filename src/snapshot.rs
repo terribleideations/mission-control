@@ -145,9 +145,9 @@ pub fn snapshot_at(conn: &Connection, now: Timestamp, zone: Zone) -> Result<Snap
                 id: it.id,
                 title: it.title,
                 decision: it.decision,
-        focus: crate::focus::status_block(conn, now)?,
-    })
+            })
             .collect(),
+        focus: crate::focus::status_block(conn, now)?,
         waiting: waiting_items
             .iter()
             .map(|it| crate::ops::brief(it, now, zone))

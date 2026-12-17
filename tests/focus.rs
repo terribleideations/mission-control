@@ -66,7 +66,11 @@ fn mc_focus_registers_changes_lists_and_clears_a_block() {
         assert!(b[k].is_string(), "{k}: {b}");
     }
     // Change: the end and the items (the list is replaced).
-    let (code, out) = focus_set(&dir, Some("F-1"), json!({ "end": at(90), "items": ["D-3"] }));
+    let (code, out) = focus_set(
+        &dir,
+        Some("F-1"),
+        json!({ "end": at(90), "items": ["D-3"] }),
+    );
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["focus"]["items"], json!(["D-3"]));
     // Add and remove go to the next block when none is on.
@@ -284,9 +288,7 @@ async fn the_users_end_ends_it_once_and_it_does_not_start_again() {
     let st = hub.get("/state", Some(&token)).await.json();
     assert_eq!(st["focus"]["state"], "on", "{}", st["focus"]);
     assert_eq!(st["focus"]["items"], json!(["D-1", "Q-2"]));
-    let r = hub
-        .post("/events", &token, &end_body("end-1", "F-1"))
-        .await;
+    let r = hub.post("/events", &token, &end_body("end-1", "F-1")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let v = r.json();
     assert_eq!(v["event"]["id"], "end-1");
@@ -295,14 +297,10 @@ async fn the_users_end_ends_it_once_and_it_does_not_start_again() {
     assert_eq!(v["focus"]["state"], "over");
     assert_eq!(v["focus"]["endedBy"], "user");
     // The same event again answers as before; another End is refused.
-    let r = hub
-        .post("/events", &token, &end_body("end-1", "F-1"))
-        .await;
+    let r = hub.post("/events", &token, &end_body("end-1", "F-1")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.json()["event"]["id"], "end-1");
-    let r = hub
-        .post("/events", &token, &end_body("end-2", "F-1"))
-        .await;
+    let r = hub.post("/events", &token, &end_body("end-2", "F-1")).await;
     assert_eq!(r.status, 409, "{}", r.body);
     assert_eq!(r.json()["reason"], "F-1 is not on");
     // Still inside its time, the block stays over: nothing starts it again, across a
@@ -382,7 +380,11 @@ async fn the_hub_pushes_a_frame_at_the_start_and_at_the_end() {
     let (hub, token) = hub_with_block(10, 20).await;
     let mut s = Stream::open(hub.port, stream_req(&hub, &token)).await;
     let first = s.state_where(PATIENT, |_| true).await;
-    assert_eq!(first["focus"], Value::Null, "upcoming blocks are not on the page");
+    assert_eq!(
+        first["focus"],
+        Value::Null,
+        "upcoming blocks are not on the page"
+    );
     // Nothing else writes: the clock's own write pushes the frame.
     hub.advance(Duration::from_secs(10 * 60 + 1));
     let on = s
@@ -416,12 +418,11 @@ async fn the_end_strip_counts_what_came_in_outside_the_block() {
         let (code, out, _) = mc_in(&hub.dir, &["say"], &body.to_string());
         assert_eq!(code, 0, "{out}");
     }
-    let r = hub
-        .post("/events", &token, &end_body("end-1", "F-1"))
-        .await;
+    let r = hub.post("/events", &token, &end_body("end-1", "F-1")).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let st = hub.get("/state", Some(&token)).await.json();
-    assert_eq!(st["focus"]["quiet"], json!({ "items": 1, "messages": 2 }));
+    // D-3 (added after the block's start, five minutes back) and D-4.
+    assert_eq!(st["focus"]["quiet"], json!({ "items": 2, "messages": 2 }));
     // Twelve hours on, /state no longer carries it.
     hub.advance(Duration::from_secs(13 * 3600));
     let st = hub.get("/state", Some(&token)).await.json();
@@ -442,16 +443,16 @@ fn a_v6_store_migrates_to_v7_keeping_its_events() {
     }
     conn.pragma_update(None, "user_version", 6).unwrap();
     let c = conn.transaction().unwrap();
-    insert_v5_item(
-        &c,
-        &item(
-            "D-1",
-            mc::model::Kind::Do,
-            mc::model::State::Open,
-            1,
-            "2026-12-01T10:00:00Z",
-        ),
-    );
+    // The items table is as v6 left it.
+    item(
+        "D-1",
+        mc::model::Kind::Do,
+        mc::model::State::Open,
+        1,
+        "2026-12-01T10:00:00Z",
+    )
+    .insert(&c)
+    .unwrap();
     event(
         "ev-1",
         mc::model::EventType::Done,

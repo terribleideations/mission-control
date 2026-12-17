@@ -155,7 +155,7 @@ fn snapshot_of_a_fresh_store() {
     assert_eq!(code, 0);
     assert_eq!(
         out,
-        json!({"queue": [], "events": [], "started": [], "stuck": [], "decided": [], "waiting": [], "due": [], "channel": {"state": "off", "adapter": false, "pingId": null}})
+        json!({"queue": [], "events": [], "started": [], "stuck": [], "decided": [], "waiting": [], "due": [], "focus": null, "channel": {"state": "off", "adapter": false, "pingId": null}})
     );
 }
 

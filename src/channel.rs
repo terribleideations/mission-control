@@ -1177,6 +1177,24 @@ mod tests {
                 ev(T::Bring, Some("D-1"), json!({})),
                 r#"{"type":"bring","item":"D-1"}"#,
             ),
+            (
+                ev(
+                    T::Focus,
+                    None,
+                    json!({ "phase": "start", "block": "F-2", "start": "2026-12-17T10:00:00.000Z",
+                            "end": "2026-12-17T11:30:00.000Z", "items": ["D-1", "Q-2"] }),
+                ),
+                r#"{"type":"focus","phase":"start","block":"F-2","start":"2026-12-17T10:00:00.000Z","end":"2026-12-17T11:30:00.000Z","items":["D-1","Q-2"]}"#,
+            ),
+            (
+                ev(
+                    T::Focus,
+                    None,
+                    json!({ "phase": "end", "block": "F-2", "by": "agent", "items": ["D-1", "Q-2"],
+                            "left": ["Q-2"] }),
+                ),
+                r#"{"type":"focus","phase":"end","block":"F-2","by":"agent","items":["D-1","Q-2"],"left":["Q-2"]}"#,
+            ),
         ];
         for (e, want) in &cases {
             let (content, _) = message_of(e);

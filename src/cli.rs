@@ -1013,7 +1013,9 @@ fn run_focus(cmd: FocusCommand, dir: PathBuf, io: &mut Io) -> Result<Output> {
     use crate::focus;
     if let FocusCommand::List = cmd {
         let store = Store::open(&dir)?;
-        return Ok(Output::ok(store.read(|c| focus::list(c, Timestamp::now()))?));
+        return Ok(Output::ok(
+            store.read(|c| focus::list(c, Timestamp::now()))?,
+        ));
     }
     let input = match &cmd {
         FocusCommand::Set(_) => Some(io.input()?),

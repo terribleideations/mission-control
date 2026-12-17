@@ -2801,7 +2801,8 @@ async fn the_focus_start_and_end_each_reach_the_adapter_exactly_once() {
     a.kill().await;
     let (mut b, _) = ada(&hub).await;
     hub.reach(Loop::Setups, 2).await;
-    b.nothing_more(&hub, "closed focus events are not replayed").await;
+    b.nothing_more(&hub, "closed focus events are not replayed")
+        .await;
     b.kill().await;
 }
 
@@ -2813,7 +2814,10 @@ async fn an_unclosed_focus_start_is_replayed_to_a_restarted_agent() {
     register_block(&hub, -1, 30);
     hub.after_passes(Loop::Focus, 2).await;
     let (mut a, _) = ada(&hub).await;
-    let n = a.note(PATIENT).await.expect("the start, replayed on connect");
+    let n = a
+        .note(PATIENT)
+        .await
+        .expect("the start, replayed on connect");
     assert_eq!(n["meta"]["phase"], "start");
     let start = event_id(&n);
     a.kill().await;

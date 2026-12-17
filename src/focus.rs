@@ -30,8 +30,7 @@ pub const SHOW_ENDED_FOR: Duration = Duration::hours(12);
 /// The settings key of the last number handed out for block ids (`F-3`).
 pub const SEQ_KEY: &str = "focus_seq";
 
-const COLUMNS: &str =
-    "id, start_at, end_at, items, ended_at, ended_by, start_event, end_event, created_at, updated_at";
+const COLUMNS: &str = "id, start_at, end_at, items, ended_at, ended_by, start_event, end_event, created_at, updated_at";
 
 /// One focus block as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -418,7 +417,10 @@ fn check_items(conn: &Connection, items: &[String]) -> Result<()> {
     for (i, id) in items.iter().enumerate() {
         validate::item_id("items", id)?;
         if items[..i].contains(id) {
-            return Err(Error::rejected(format!("items[{i}] is there twice"), "items"));
+            return Err(Error::rejected(
+                format!("items[{i}] is there twice"),
+                "items",
+            ));
         }
         if store::item(conn, id)?.is_none() {
             return Err(Error::rejected(format!("there is no item {id}"), "items"));
@@ -575,7 +577,10 @@ pub fn add_item(
 ) -> Result<(Block, bool)> {
     validate::item_id("itemId", item)?;
     if store::item(conn, item)?.is_none() {
-        return Err(Error::rejected(format!("there is no item {item}"), "itemId"));
+        return Err(Error::rejected(
+            format!("there is no item {item}"),
+            "itemId",
+        ));
     }
     let mut b = target(conn, now, block)?;
     if b.items.iter().any(|i| i == item) {
@@ -630,7 +635,9 @@ pub fn changed_json(conn: &Connection, now: Timestamp, b: &Block, changed: bool)
 /// list that does not read, a start or end event that is not a focus event.
 pub fn problems(conn: &Connection) -> Result<Vec<String>> {
     let mut p = Vec::new();
-    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM focus_blocks ORDER BY start_at"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM focus_blocks ORDER BY start_at"
+    ))?;
     let rows: Vec<rusqlite::Result<Block>> = stmt.query_map([], Block::from_row)?.collect();
     let mut blocks = Vec::new();
     for (i, r) in rows.into_iter().enumerate() {
