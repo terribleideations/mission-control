@@ -47,6 +47,7 @@ pub enum Loop {
     Poll,
     Status,
     Deferral,
+    Focus,
     DocsPurge,
     AdapterWatch,
     AdapterOpens,
@@ -80,6 +81,7 @@ impl TestHub {
             Loop::Poll => &self.passes.poll,
             Loop::Status => &self.passes.status,
             Loop::Deferral => &self.passes.deferral,
+            Loop::Focus => &self.passes.focus,
             Loop::DocsPurge => &self.passes.docs_purge,
             Loop::AdapterWatch => &self.passes.adapter_watch,
             Loop::AdapterOpens => &self.passes.adapter_opens,
@@ -265,6 +267,9 @@ pub fn test_phone() -> mc::phone::Phone {
 pub struct Opts {
     pub poll: Duration,
     pub deferral: Duration,
+    /// The focus clock's interval (slice 18). 50 ms by default, so a test that moves the clock
+    /// past a block's start or end waits a few passes, not a second.
+    pub focus: Duration,
     pub heartbeat: Duration,
     /// The agent status command. Never the real `claude`: tests start no claude process.
     pub status_cmd: String,
@@ -294,6 +299,7 @@ impl Default for Opts {
         Opts {
             poll: Duration::from_millis(500),
             deferral: Duration::from_secs(30),
+            focus: Duration::from_millis(50),
             heartbeat: Duration::from_secs(15),
             status_cmd: "false".into(),
             status_interval: Duration::from_millis(100),
@@ -323,6 +329,7 @@ pub async fn start_with(tmp: TempDir, dir: PathBuf, opts: Opts) -> TestHub {
     });
     cfg.poll_interval = opts.poll;
     cfg.deferral_interval = opts.deferral;
+    cfg.focus_interval = opts.focus;
     cfg.heartbeat_interval = opts.heartbeat;
     cfg.status_cmd = opts.status_cmd;
     cfg.status_interval = opts.status_interval;

@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub waiting: Vec<String>,
     pub due: Vec<String>,
     pub channel: Value,
+    /// Focus mode (slice 18): the block on, else the next, else null.
+    pub focus: Value,
     /// Only when the user's zone could not be read: the dates in `waiting` are UTC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tz: Option<String>,
@@ -145,6 +147,7 @@ pub fn snapshot_at(conn: &Connection, now: Timestamp, zone: Zone) -> Result<Snap
                 decision: it.decision,
             })
             .collect(),
+        focus: crate::focus::status_block(conn, now)?,
         waiting: waiting_items
             .iter()
             .map(|it| crate::ops::brief(it, now, zone))

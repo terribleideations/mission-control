@@ -221,7 +221,8 @@ impl Store {
     /// 2. `BEGIN IMMEDIATE`, which takes the write lock or waits up to the busy timeout;
     /// 3. the closure, which sees the committed rows as they are (so a version a caller read is
     ///    the version it is compared with);
-    /// 4. [`release_due_deferrals`], for whatever is still due;
+    /// 4. [`release_due_deferrals`], for whatever is still due, then the focus blocks' start
+    ///    and end events that are due ([`crate::focus::due`]);
     /// 5. COMMIT. If the closure fails, everything in the transaction is rolled back, the
     ///    release included, so a rejected write changes nothing.
     ///
@@ -239,6 +240,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let out = f(&tx, now)?;
         release_due_deferrals(&tx, now)?;
+        crate::focus::due(&tx, now)?;
         tx.commit()?;
         Ok(out)
     }
@@ -263,6 +265,7 @@ impl Store {
         let (out, commit) = f(&tx, now)?;
         if commit {
             release_due_deferrals(&tx, now)?;
+            crate::focus::due(&tx, now)?;
             tx.commit()?;
         } else {
             tx.rollback()?;
@@ -363,6 +366,7 @@ pub const TABLES: &[&str] = &[
     "sessions",
     "pair_codes",
     "settings",
+    "focus_blocks",
 ];
 
 /// What is wrong with the store's structure: schema version and tables. Empty when sound.

@@ -2736,3 +2736,95 @@ async fn a_done_on_another_item_in_between_makes_the_next_reply_carry_the_full_c
     full(&ctx, "doing", &["first"]);
     a.kill().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Focus mode (slice 18): the start and end events
+
+/// Registers block F-1 from `start` to `end` minutes after the hub's clock, with D-1 in it,
+/// through the store at the hub's time.
+fn register_block(hub: &TestHub, start: i64, end: i64) {
+    let now = Timestamp::now().plus(time::Duration::milliseconds(
+        hub.offset_ms.load(Ordering::SeqCst),
+    ));
+    let at = |m: i64| now.plus(time::Duration::minutes(m)).to_string();
+    hub.store()
+        .write_at(now, |tx, now| {
+            mc::focus::set(
+                tx,
+                now,
+                None,
+                json!({ "start": at(start), "end": at(end), "items": ["D-1"] }),
+            )
+        })
+        .unwrap();
+}
+
+/// The focus start and end each reach the adapter once, at once (not with the burst), with
+/// only ids and times; a closed one is never sent again, also not after a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_focus_start_and_end_each_reach_the_adapter_exactly_once() {
+    let (hub, _token) = hub_with(&[("D-1", Kind::Do, State::Open)], Opts::default()).await;
+    register_block(&hub, 10, 20);
+    let (mut a, _) = ada(&hub).await;
+    hub.reach(Loop::Setups, 1).await;
+    a.nothing_more(&hub, "before the start").await;
+
+    hub.advance(Duration::from_secs(10 * 60 + 1));
+    let n = a.note(PATIENT).await.expect("the start");
+    let content = parsed(n["content"].as_str().unwrap());
+    assert_eq!(content["type"], "focus");
+    assert_eq!(content["phase"], "start");
+    assert_eq!(content["block"], "F-1");
+    assert_eq!(content["items"], json!(["D-1"]));
+    assert!(content.get("item").is_none(), "{content}");
+    assert!(!n["content"].as_str().unwrap().contains(MARKER));
+    assert_eq!(n["meta"]["type"], "focus");
+    assert_eq!(n["meta"]["phase"], "start");
+    assert_eq!(n["meta"]["block"], "F-1");
+    let start = event_id(&n);
+    a.nothing_more(&hub, "the start once").await;
+    answered(&hub, &start);
+
+    hub.advance(Duration::from_secs(10 * 60));
+    let n = a.note(PATIENT).await.expect("the end");
+    assert_eq!(
+        parsed(n["content"].as_str().unwrap()),
+        json!({ "type": "focus", "phase": "end", "block": "F-1", "by": "clock",
+                "items": ["D-1"], "left": ["D-1"] })
+    );
+    assert_eq!(n["meta"]["by"], "clock");
+    let end = event_id(&n);
+    a.nothing_more(&hub, "the end once").await;
+    answered(&hub, &end);
+
+    // A new adapter (the agent restarted): only its ping, nothing replayed.
+    a.kill().await;
+    let (mut b, _) = ada(&hub).await;
+    hub.reach(Loop::Setups, 2).await;
+    b.nothing_more(&hub, "closed focus events are not replayed")
+        .await;
+    b.kill().await;
+}
+
+/// A focus event the agent has not closed is sent again on the next connection, as any open
+/// event is: a restarted agent learns that a block is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclosed_focus_start_is_replayed_to_a_restarted_agent() {
+    let (hub, _token) = hub_with(&[("D-1", Kind::Do, State::Open)], Opts::default()).await;
+    register_block(&hub, -1, 30);
+    hub.after_passes(Loop::Focus, 2).await;
+    let (mut a, _) = ada(&hub).await;
+    let n = a
+        .note(PATIENT)
+        .await
+        .expect("the start, replayed on connect");
+    assert_eq!(n["meta"]["phase"], "start");
+    let start = event_id(&n);
+    a.kill().await;
+    let (mut b, _) = ada(&hub).await;
+    let n = b.note(PATIENT).await.expect("the start again");
+    assert_eq!(event_id(&n), start);
+    hub.reach(Loop::Setups, 2).await;
+    b.nothing_more(&hub, "once per connection").await;
+    b.kill().await;
+}

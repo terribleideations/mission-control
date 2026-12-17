@@ -33,5 +33,9 @@ pub fn export(conn: &Connection) -> Result<Value> {
         "messages": store::all_messages(conn)?,
         "sessions": sessions,
         "settings": settings,
+        "focusBlocks": crate::focus::all(conn)?
+            .iter()
+            .map(crate::focus::Block::to_export)
+            .collect::<Vec<_>>(),
     }))
 }

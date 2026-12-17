@@ -115,6 +115,10 @@ pub fn escape_markup(json: &str) -> String {
 ///   level with it (slice 7) `level`, `levelFrom` and `change`, the change in words ("the user
 ///   moved R-4 from whenever to today": the id and level names only);
 /// - ping: only `type`;
+/// - focus (slice 18; no `item`): `phase`, `block`, then for a start `start`, `end` and
+///   `items`, for an end `by` (`clock`, `user` or
+///   `agent`), `items` and `left` (the block's items still
+///   in Doing or Up next). Ids and times only.
 /// - `voice: true` after those (before a reply's `context`), on a message or decide the user
 ///   sent with the device's Voice switch on (slice 15): answer in a spoken style. Absent when
 ///   off.
@@ -123,6 +127,14 @@ pub fn escape_markup(json: &str) -> String {
 fn content_fields(ev: &Event, state: &Path) -> Vec<(&'static str, String)> {
     let mut f = vec![("type", Value::from(ev.event_type.as_str()).to_string())];
     if ev.event_type == EventType::Ping {
+        return f;
+    }
+    if ev.event_type == EventType::Focus {
+        for k in ["phase", "block", "start", "end", "by", "items", "left"] {
+            if let Some(v) = ev.payload.get(k) {
+                f.push((k, v.to_string()));
+            }
+        }
         return f;
     }
     f.push(("item", json!(ev.item_id).to_string()));
@@ -241,6 +253,13 @@ fn channel_meta(ev: &Event) -> Map<String, Value> {
                 && let Some(o) = s("optionId")
             {
                 meta.insert("option_id".into(), json!(o));
+            }
+        }
+        EventType::Focus => {
+            for k in ["phase", "block", "by"] {
+                if let Some(v) = s(k) {
+                    meta.insert(k.into(), json!(v));
+                }
             }
         }
         _ => {}
@@ -1157,6 +1176,24 @@ mod tests {
             (
                 ev(T::Bring, Some("D-1"), json!({})),
                 r#"{"type":"bring","item":"D-1"}"#,
+            ),
+            (
+                ev(
+                    T::Focus,
+                    None,
+                    json!({ "phase": "start", "block": "F-2", "start": "2026-12-17T10:00:00.000Z",
+                            "end": "2026-12-17T11:30:00.000Z", "items": ["D-1", "Q-2"] }),
+                ),
+                r#"{"type":"focus","phase":"start","block":"F-2","start":"2026-12-17T10:00:00.000Z","end":"2026-12-17T11:30:00.000Z","items":["D-1","Q-2"]}"#,
+            ),
+            (
+                ev(
+                    T::Focus,
+                    None,
+                    json!({ "phase": "end", "block": "F-2", "by": "agent", "items": ["D-1", "Q-2"],
+                            "left": ["Q-2"] }),
+                ),
+                r#"{"type":"focus","phase":"end","block":"F-2","by":"agent","items":["D-1","Q-2"],"left":["Q-2"]}"#,
             ),
         ];
         for (e, want) in &cases {

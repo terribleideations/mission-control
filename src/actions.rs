@@ -137,6 +137,34 @@ pub fn read_event(v: Value) -> Result<EventInput> {
             ));
         }
     }
+    // Focus mode (slice 18): the page's End `{end: <block>}`, with no item; its add and drop
+    // on a card `{add: <block>}` or `{drop: <block>}`, with the item.
+    if event_type == EventType::Focus {
+        let o = payload.as_object();
+        let op = o.and_then(|o| {
+            if o.len() != 1 {
+                return None;
+            }
+            let (k, v) = o.iter().next()?;
+            let block = v.as_str().filter(|b| is_block_id(b))?;
+            matches!(k.as_str(), "end" | "add" | "drop").then(|| (k.clone(), block.to_string()))
+        });
+        match op {
+            None => {
+                return Err(Error::rejected(
+                    "payload is {end}, {add} or {drop}, naming a focus block like F-3",
+                    "payload",
+                ));
+            }
+            Some((k, _)) if (k == "end") == item_id.is_some() => {
+                return Err(Error::rejected(
+                    "End names no item; add and drop name the item",
+                    "itemId",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     if event_type == EventType::Later
         && let Some(until) = payload.get("until").and_then(Value::as_str)
     {
@@ -152,6 +180,14 @@ pub fn read_event(v: Value) -> Result<EventInput> {
         payload,
         seen_version,
     })
+}
+
+/// A focus block's id, `F-<n>`.
+pub fn is_block_id(s: &str) -> bool {
+    s.len() <= 24
+        && s.strip_prefix("F-").is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// The actions that change an item's state, and so bind to the content the user saw.
@@ -228,6 +264,14 @@ pub enum Applied {
     /// A move to where the item already is: nothing saved and nothing sent to the agent.
     /// Answered 200, unlike a refusal; `item` is the item as it is stored.
     Unchanged { item: Item },
+    /// Focus mode (slice 18): the user's End (`event` is the end event saved, or saved before
+    /// under the same id), or their add or drop of an item (no event: nothing is sent to the
+    /// agent). `focus` is the block as `/state` carries it after the change.
+    Focus {
+        event: Option<Event>,
+        item: Option<Item>,
+        focus: Option<Value>,
+    },
 }
 
 impl Applied {
@@ -235,6 +279,13 @@ impl Applied {
         match self {
             Applied::Saved { event, item, .. } => json!({ "event": event, "item": item }),
             Applied::Unchanged { item } => json!({ "unchanged": true, "item": item }),
+            Applied::Focus { event, item, focus } => {
+                let mut v = json!({ "item": item, "focus": focus });
+                if let Some(e) = event {
+                    v["event"] = json!(e);
+                }
+                v
+            }
             Applied::Refused {
                 reason,
                 item,
@@ -265,6 +316,9 @@ pub fn apply_event(
     state: &Path,
     hosts: &[String],
 ) -> Result<Applied> {
+    if input.event_type == EventType::Focus {
+        return focus_action(conn, now, device, &input);
+    }
     let mut event = Event {
         id: input.id.clone(),
         at: now,
@@ -515,6 +569,84 @@ pub fn apply_event(
         event,
         repeat: false,
     })
+}
+
+/// The page's End, add and drop (slice 18; the payload's shape was checked by [`read_event`]).
+/// End saves the block's end event with this event's id (the same id again answers as before);
+/// add and drop change the block's items and save no event.
+fn focus_action(
+    conn: &Connection,
+    now: Timestamp,
+    device: Device,
+    input: &EventInput,
+) -> Result<Applied> {
+    use crate::focus;
+    validate::record_id(&input.id)?;
+    let (op, block) = input
+        .payload
+        .as_object()
+        .and_then(|o| o.iter().next())
+        .and_then(|(k, v)| Some((k.as_str(), v.as_str()?)))
+        .ok_or_else(|| Error::rejected("payload names a focus block", "payload"))?;
+    let item = match input.item_id.as_deref() {
+        Some(id) => match store::item(conn, id)? {
+            Some(_) => Some(settled(conn, now, id)?),
+            None => return Ok(refused(format!("there is no item {id}"), None)),
+        },
+        None => None,
+    };
+    if op == "end" {
+        if let Some(prev) = event_by_id(conn, &input.id)? {
+            if prev.event_type == EventType::Focus
+                && prev.payload.get("phase").and_then(Value::as_str) == Some("end")
+                && prev.payload.get("block").and_then(Value::as_str) == Some(block)
+            {
+                return Ok(Applied::Focus {
+                    event: Some(prev),
+                    item: None,
+                    focus: focus::view(conn, now)?,
+                });
+            }
+            return Ok(refused(
+                format!("event id {} was already used for another action", prev.id),
+                None,
+            ));
+        }
+        return Ok(
+            match focus::end_by_user(conn, now, device, &input.id, block)? {
+                Ok(ev) => Applied::Focus {
+                    event: Some(ev),
+                    item: None,
+                    focus: focus::view(conn, now)?,
+                },
+                Err(reason) => refused(reason, None),
+            },
+        );
+    }
+    let item_id = input
+        .item_id
+        .as_deref()
+        .ok_or_else(|| Error::rejected("add and drop name the item", "itemId"))?;
+    // The card's add and drop are offered only while the block is on.
+    if !focus::get(conn, block)?.is_some_and(|b| b.state(now) == focus::Phase::On) {
+        return Ok(refused(format!("{block} is not on"), item));
+    }
+    let r = if op == "add" {
+        focus::add_item(conn, now, item_id, Some(block))
+    } else {
+        focus::remove_item(conn, now, item_id, Some(block))
+    };
+    match r {
+        Ok(_) => Ok(Applied::Focus {
+            event: None,
+            item,
+            focus: focus::view(conn, now)?,
+        }),
+        // An over block, or one gone: refused, as an action that no longer fits.
+        Err(Error::Refused { error, .. }) => Ok(refused(error, item)),
+        Err(Error::Rejected { error, field }) if field == "block" => Ok(refused(error, item)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The state an action moves an item to, and Later's time. `Ok(Err(reason))` refuses it.

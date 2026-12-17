@@ -22,6 +22,8 @@
 //!   "threads":  [ThreadSummary] every thread with messages, most recent first; the general
 //!                               thread has itemId null
 //!   "general":  Message | null  the general thread's last message
+//!   "focus":    Focus | null    the focus block on, else the one that ended last within 12
+//!                               hours (slice 18; crate::focus::view)
 //! }
 //!
 //! ThreadSummary: { itemId, title, kind, state (null for the general thread), count, lastAt,
@@ -87,6 +89,9 @@ pub struct StateView {
     pub recently_closed: Vec<ItemView>,
     pub threads: Vec<ThreadSummary>,
     pub general: Option<Message>,
+    /// Focus mode (slice 18): the block on, or the one that ended last within 12 hours, with
+    /// `quiet` once it is over ([`crate::focus::view`]); null when neither.
+    pub focus: Option<Value>,
 }
 
 /// An item as the page gets it: the item, and what needs the user's attention on it.
@@ -337,5 +342,6 @@ pub fn state(conn: &Connection, now: Timestamp) -> Result<StateView> {
         recently_closed: views(conn, recently_closed)?,
         threads: threads(conn)?,
         general: store::general_thread(conn)?.pop(),
+        focus: crate::focus::view(conn, now)?,
     })
 }

@@ -12,6 +12,7 @@
 //   view      what to show: filter, current card, local placement of a changed item
 //   threads   thread contents (GET /items/:id, GET /general), drafts, unread marks
 //   alerts    the interruption banner and notification, and the quiet "+N new" count
+//   focus     focus mode (slice 18): the Focus chip, the strip, and what goes quiet
 //   actions   user actions (POST /events) and presence (POST /presence)
 //   render    one function per region of the page; render() redraws all of them
 //   narrow    the phone layout (760 px or less): the list and the card as two screens
@@ -218,6 +219,9 @@
     liveCount: 0, // how many times the connection has become live (setConn)
     unreadHold: null, // Unread: the open card, listed while it is read (see listed)
     busyNoted: false, // "Still saving the last action" was said during this save (busyNote)
+    focusAuto: null, // the block whose start turned the Focus chip on, on this load
+    focusNotice: null, // the block whose start notice is up (shown once per block per device)
+    focusEnded: null, // the block whose end strip is up (shown once per block per device)
   };
 
   // ---------------------------------------------------------------------------------------
@@ -597,6 +601,7 @@
       // Not this page's doing, and the card is on screen: it stays, pinned.
       else if (shown && findItem(left)) app.focus = { id: left, reason: null };
     }
+    focusMode.take();
     sound.take(next);
     alerts.update();
     render();
@@ -721,12 +726,14 @@
 
   function inFilter(it) {
     if (app.filter === 'unread') return listed(it);
+    if (app.filter === 'focus') return focusMode.has(it.id) && matches(it);
     return (app.filter === 'all' || it.kind === app.filter) && matches(it);
   }
 
   // Later and Recently closed follow search only (not the kind filters); under Unread, the
   // unread rows.
   function inSection(it) {
+    if (app.filter === 'focus') return inFilter(it);
     return app.filter === 'unread' ? listed(it) : matches(it);
   }
 
@@ -1166,7 +1173,8 @@
         if (!at) continue;
         const key = t.itemId === null ? GENERAL : t.itemId;
         // A message Voice reads aloud plays no chirp (slice 15).
-        if (sound.last !== null && at > sound.last && key !== shown && !voice.reads(key)) fresh = true;
+        // During a focus block, only its items, General and `now` items sound (focusMode.loud).
+        if (sound.last !== null && at > sound.last && key !== shown && !voice.reads(key) && focusMode.loud(key)) fresh = true;
         if (newest === null || at > newest) newest = at;
       }
       const first = sound.last === null;
@@ -2471,7 +2479,8 @@
         for (const it of open) {
           if (app.known.has(it.id)) continue;
           app.known.add(it.id);
-          if (!it.alertedAt && !app.fresh.includes(it.id)) app.fresh.push(it.id);
+          // During a focus block nothing outside it counts toward "+N new".
+          if (!it.alertedAt && !app.fresh.includes(it.id) && focusMode.loud(it.id)) app.fresh.push(it.id);
         }
         for (const it of away) app.known.add(it.id);
       }
@@ -2560,6 +2569,137 @@
       return true;
     },
   };
+
+  // ---------------------------------------------------------------------------------------
+  // focus (slice 18)
+  //
+  // The agent registers a block of time and its items; /state carries the block while it is
+  // on, and the last one that ran for 12 hours after it ended (with `quiet`, the end strip's
+  // counts). The page changes only on the hub's frames: the hub pushes one at the start and at
+  // the end, so no timer here decides that a block is on. The Mac only: the phone shows the
+  // full list, as before.
+  // - While a block is on: the Focus chip, on by itself (once per load); the start notice
+  //   ("Focus started: 3 items", End), once per block per device; the strip ("Focus until
+  //   11:30 · 2 of 3 left", End); the card's add and drop.
+  // - Quiet: outside the block no chirp and no "+N new", under any chip. Block threads,
+  //   General and `now` items sound as usual; a `now` alert banners and notifies as always
+  //   (alerts are only ever `now`), and Voice is untouched.
+  // - When it ends: the strip "While you focused: 4 new items, 6 messages", Show (Unread
+  //   under Recent) and Dismiss, once per block per device. Nothing is replayed.
+  const focusMode = {
+    // The block /state carries, on the Mac. Null on the phone.
+    block() {
+      if (onPhoneHost() || !app.state) return null;
+      return app.state.focus || null;
+    },
+    on() {
+      const b = focusMode.block();
+      return b && b.state === 'on' ? b : null;
+    },
+    has(id) {
+      const b = focusMode.on();
+      return !!b && b.items.includes(id);
+    },
+    // Whether a thread or a new item may sound or count as new: always with no block on;
+    // during one, its items, General and `now` items.
+    loud(key) {
+      const b = focusMode.on();
+      if (!b || key === GENERAL || b.items.includes(key)) return true;
+      const it = findItem(key);
+      return !!it && !!it.urgency && it.urgency.level === 'now';
+    },
+    // The block's items still in Doing or Up next.
+    left(b) {
+      const q = app.state ? app.state.queue : [];
+      return b.items.filter((id) => q.some((x) => x.id === id)).length;
+    },
+    // A new state: the chip, the start notice and the end strip follow the block it carries.
+    take() {
+      const b = focusMode.block();
+      const on = b && b.state === 'on' ? b : null;
+      if (on && app.focusAuto !== on.id) {
+        app.focusAuto = on.id;
+        if (!stored('focus.started:' + on.id)) {
+          store('focus.started:' + on.id, '1');
+          app.focusNotice = on.id;
+        }
+        if (app.filter !== 'focus') {
+          app.opened++;
+          app.filter = 'focus';
+          app.selectedId = null;
+          app.focus = null;
+          app.laterFor = null;
+          app.unreadHold = null;
+        }
+      }
+      if (!on) {
+        app.focusNotice = null;
+        if (app.filter === 'focus') {
+          app.filter = 'all';
+          app.unreadHold = null;
+        }
+      }
+      if (b && b.state !== 'on' && b.quiet && !stored('focus.ended:' + b.id)) {
+        store('focus.ended:' + b.id, '1');
+        app.focusEnded = b.id;
+      }
+      if (!b || b.id !== app.focusEnded) app.focusEnded = null;
+    },
+    // A focus action through POST /events: End ({end}), or the card's add and drop. The
+    // stream's next frame shows what it did; a failure says so in the flash.
+    async send(body, what) {
+      if (app.busy) return busyNote();
+      app.busy = true;
+      let res = null;
+      try {
+        res = await api.post('/events', Object.assign({ id: newEventId(), type: 'focus' }, body));
+      } catch (e) {
+        res = null;
+      }
+      app.busy = false;
+      if (!res || res.status !== 200) {
+        const why = res ? res.body.reason || res.body.error || 'HTTP ' + res.status : 'the hub could not be reached';
+        app.flash = { text: 'Not saved: ' + what + ' · ' + why, tone: 'error' };
+      } else if (body.payload.end) {
+        app.focusNotice = null;
+      }
+      render();
+    },
+    end(b) {
+      return focusMode.send({ payload: { end: b.id } }, 'End focus');
+    },
+    add(it, b) {
+      return focusMode.send({ itemId: it.id, payload: { add: b.id } }, 'Add to focus');
+    },
+    drop(it, b) {
+      return focusMode.send({ itemId: it.id, payload: { drop: b.id } }, 'Remove from focus');
+    },
+    show() {
+      app.focusEnded = null;
+      app.opened++;
+      app.filter = 'unread';
+      app.sort = 'recent';
+      app.selectedId = null;
+      app.focus = null;
+      app.laterFor = null;
+      app.unreadHold = null;
+      render();
+      unreadMissing.load();
+    },
+    dismiss() {
+      app.focusEnded = null;
+      render();
+    },
+  };
+
+  // A block's end as a 24-hour clock time ("11:30").
+  function clockTime(ts) {
+    return new Date(ts).toLocaleTimeString(undefined, { hourCycle: 'h23', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function plural(n, one, many) {
+    return n + ' ' + (n === 1 ? one : many);
+  }
 
   // ---------------------------------------------------------------------------------------
   // actions
@@ -4370,6 +4510,7 @@
     renderFlash();
     renderBanner();
     renderAlert();
+    renderFocus();
     renderPanes();
     renderFilters();
     renderAdd();
@@ -4654,7 +4795,34 @@
     const box = byId('alert');
     clear(box);
     const items = app.alerts.map(findItem).filter((x) => x);
-    box.hidden = items.length === 0;
+    const on = focusMode.on();
+    const notice = on && app.focusNotice === on.id ? on : null;
+    box.hidden = items.length === 0 && !notice;
+    if (notice) {
+      box.appendChild(
+        el('div', { cls: 'alert-line focus-notice' }, [
+          el('span', { cls: 'alert-label', text: 'Focus started:' }),
+          el('span', { cls: 'alert-title', text: notice.items.length ? plural(notice.items.length, 'item', 'items') : 'no items' }),
+          el('button', {
+            cls: 'btn primary',
+            text: 'End',
+            attrs: { type: 'button', 'data-focus-end': notice.id },
+            on: { click: () => focusMode.end(notice) },
+          }),
+          el('button', {
+            cls: 'btn',
+            text: 'Dismiss',
+            attrs: { type: 'button', 'data-focus-dismiss': notice.id },
+            on: {
+              click: () => {
+                app.focusNotice = null;
+                render();
+              },
+            },
+          }),
+        ])
+      );
+    }
     for (const it of items) {
       box.appendChild(
         el('div', { cls: 'alert-line' }, [
@@ -4678,6 +4846,40 @@
     }
   }
 
+  // The focus strip above the list: the block on, with End; or, once per block per device,
+  // what came in while it was on, with Show and Dismiss.
+  function renderFocus() {
+    const box = byId('focus-strip');
+    clear(box);
+    const b = focusMode.block();
+    const on = focusMode.on();
+    const ended = b && !on && app.focusEnded === b.id && b.quiet ? b : null;
+    box.hidden = !on && !ended;
+    if (on) {
+      const n = on.items.length;
+      const words = 'Focus until ' + clockTime(on.end) + ' · ' + (n ? focusMode.left(on) + ' of ' + n + ' left' : 'no items');
+      box.appendChild(el('span', { cls: 'focus-text', text: words }));
+      box.appendChild(
+        el('button', {
+          cls: 'btn',
+          text: 'End',
+          attrs: { type: 'button', 'data-focus-end': on.id },
+          on: { click: () => focusMode.end(on) },
+        })
+      );
+    } else if (ended) {
+      const q = ended.quiet;
+      const words = q.items || q.messages ? plural(q.items, 'new item', 'new items') + ', ' + plural(q.messages, 'message', 'messages') : 'nothing new';
+      box.appendChild(el('span', { cls: 'focus-text', text: 'While you focused: ' + words }));
+      box.appendChild(
+        el('button', { cls: 'btn', text: 'Show', attrs: { type: 'button', 'data-focus-show': ended.id }, on: { click: focusMode.show } })
+      );
+      box.appendChild(
+        el('button', { cls: 'btn', text: 'Dismiss', attrs: { type: 'button', 'data-focus-dismiss': ended.id }, on: { click: focusMode.dismiss } })
+      );
+    }
+  }
+
   function renderBanner() {
     const b = byId('banner');
     const stuck = (app.state && app.state.stuck) || [];
@@ -4697,6 +4899,13 @@
     for (const b of byId('filters').querySelectorAll('button')) {
       const f = b.dataset.filter;
       b.setAttribute('aria-pressed', String(app.filter === f));
+      // Focus: only while a block is on, with the number of its items in Doing and Up next.
+      if (f === 'focus') {
+        const on = focusMode.on();
+        b.hidden = !on;
+        b.textContent = on ? 'Focus ' + focusMode.left(on) : 'Focus';
+        continue;
+      }
       // Unread: the number of threads with unseen messages from the agent, shown above 0 only.
       if (f === 'unread') {
         const c = b.querySelector('.chip-count');
@@ -4994,8 +5203,23 @@
     return b;
   }
 
-  // The actions a card offers, by kind and state (TDD section 8).
+  // The actions a card offers, by kind and state (TDD section 8), and while a focus block is
+  // on, at the end, Add to focus or Remove from focus (not on a closed item).
   function cardActions(it) {
+    const list = stateActions(it);
+    const on = focusMode.on();
+    if (!on || CLOSED.includes(it.state)) return list;
+    const inBlock = on.items.includes(it.id);
+    return list.concat([
+      quiet(
+        inBlock
+          ? actionButton('Remove from focus', 'focus-drop', () => focusMode.drop(it, on))
+          : actionButton('Add to focus', 'focus-add', () => focusMode.add(it, on))
+      ),
+    ]);
+  }
+
+  function stateActions(it) {
     const go = (type, payload) => () => act(type, it, payload);
     if (it.state === 'deferred') {
       return [actionButton('Put back', 'putback', go('putback'), true)];
@@ -5495,7 +5719,7 @@
     clear(ul);
     const items = app.state ? app.state.deferred.filter(inSection) : [];
     // Searching, or under Unread, a section with no match hides, title and all.
-    const off = (!!app.query || app.filter === 'unread') && !items.length;
+    const off = (!!app.query || app.filter === 'unread' || app.filter === 'focus') && !items.length;
     ul.hidden = off;
     byId('later-title').hidden = off;
     if (recentView()) {
@@ -5623,6 +5847,7 @@
   function closedPool() {
     const s = app.state;
     if (!s) return [];
+    if (app.filter === 'focus') return s.recentlyClosed.filter(inSection);
     if (app.filter !== 'unread') return s.recentlyClosed.filter(matches);
     const week = s.recentlyClosed.filter(listed);
     const old = [];
@@ -5652,7 +5877,7 @@
     }
     const all = closedPool();
     const unread = app.filter === 'unread';
-    const off = (!!app.query || unread) && !all.length;
+    const off = (!!app.query || unread || app.filter === 'focus') && !all.length;
     ul.hidden = off;
     byId('closed-title').hidden = off;
     if (!all.length) ul.appendChild(el('li', { cls: 'muted', text: 'Nothing closed this week.' }));
