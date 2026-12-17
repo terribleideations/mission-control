@@ -86,6 +86,8 @@ pub struct Passes {
     pub status: AtomicU64,
     /// The deferral timer.
     pub deferral: AtomicU64,
+    /// The focus clock: one per check for a block's start or end (slice 18).
+    pub focus: AtomicU64,
     /// The docs and pictures purge timer.
     pub docs_purge: AtomicU64,
     /// The adapter connections' watchers: one per check that keeps a connection (its
@@ -124,6 +126,8 @@ pub struct Config {
     pub poll_interval: Duration,
     /// How often the hub releases deferrals that are due.
     pub deferral_interval: Duration,
+    /// How often the focus clock looks for a block that starts or ends (slice 18).
+    pub focus_interval: Duration,
     /// How often an idle `/stream` gets a comment line.
     pub heartbeat_interval: Duration,
     /// How often the view is rebuilt even without a store change (the 7-day window moves).
@@ -172,6 +176,7 @@ impl Config {
             clock: Arc::new(Timestamp::now),
             poll_interval: Duration::from_millis(500),
             deferral_interval: Duration::from_secs(30),
+            focus_interval: Duration::from_secs(1),
             heartbeat_interval: Duration::from_secs(15),
             refresh_interval: Duration::from_secs(60),
             delivery: channel::Timing::default(),
@@ -647,6 +652,7 @@ pub async fn serve_locked(
         cfg.clone(),
     ));
     tokio::spawn(deferral_loop(hub.clone(), cfg.deferral_interval));
+    tokio::spawn(focus_loop(hub.clone(), cfg.focus_interval));
     tokio::spawn(integrity_loop(hub.clone(), cfg.integrity_interval));
     tokio::spawn(docs_purge_loop(hub.clone(), cfg.docs_purge_interval));
     tokio::spawn(prune_loop(hub.clone(), cfg.prune_interval));
@@ -838,7 +844,7 @@ pub(crate) fn empty_view_json(degraded: Option<&str>, phone: bool) -> String {
         "agent": null, "channel": null, "degraded": degraded, "phone": phone, "docs": null,
         "unknown": [], "stuck": [],
         "events": [], "queue": [], "deferred": [], "waiting": [], "recentlyClosed": [],
-        "threads": [],
+        "threads": [], "focus": null,
     })
     .to_string()
 }
@@ -969,6 +975,32 @@ async fn deferral_loop(hub: Arc<Hub>, every: Duration) {
             eprintln!("{}", json!({ "error": format!("deferral timer: {e}") }));
         }
         Passes::done(&hub.passes.deferral);
+    }
+}
+
+/// The focus clock (slice 18): when a block starts or ends, a write saves its event
+/// ([`crate::focus::due`], which every write runs before it commits). That commit is what makes
+/// the poller push a frame at the start and at the end, so the page never relies on its own
+/// timers (a background tab clamps them). Every write does this too; the timer covers the time
+/// when nobody writes.
+async fn focus_loop(hub: Arc<Hub>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let r = hub
+            .db(|s, now| {
+                if s.read(|c| crate::focus::any_due(c, now))? {
+                    s.write_at(now, |_, _| Ok(()))?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .await;
+        match r {
+            Ok(true) => hub.wake_delivery(),
+            Ok(false) => {}
+            Err(e) => eprintln!("{}", json!({ "error": format!("focus clock: {e}") })),
+        }
+        Passes::done(&hub.passes.focus);
     }
 }
 
@@ -1413,7 +1445,10 @@ async fn events(
                 return Ok((None, false));
             }
             let a = actions::apply_event(tx, now, device, input, &dir, &hosts)?;
-            let commit = matches!(a, actions::Applied::Saved { .. });
+            let commit = matches!(
+                a,
+                actions::Applied::Saved { .. } | actions::Applied::Focus { .. }
+            );
             let view = if rank {
                 let docs = docs::summary(&dir, now);
                 let v = view_json(tx, now, degraded.as_deref(), has_phone, docs)?;
@@ -1445,6 +1480,13 @@ async fn events(
             json_response(StatusCode::OK, &answer(&a, view))
         }
         // A move to where the item already is: nothing saved, nothing for the agent.
+        // The user's End (its event goes to the agent at once), or an add or drop.
+        Ok(Some((a @ actions::Applied::Focus { .. }, view))) => {
+            if matches!(&a, actions::Applied::Focus { event: Some(_), .. }) {
+                hub.wake_delivery();
+            }
+            json_response(StatusCode::OK, &answer(&a, view))
+        }
         Ok(Some((a @ actions::Applied::Unchanged { .. }, view))) => {
             json_response(StatusCode::OK, &answer(&a, view))
         }

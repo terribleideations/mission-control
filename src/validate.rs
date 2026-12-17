@@ -449,7 +449,7 @@ pub fn event_content(e: &crate::model::Event) -> Result<()> {
         one_line("outcome.note", n, REASON_MAX, false)?;
         no_secret(&Value::String(n.clone()), "outcome.note")?;
     }
-    if e.event_type != T::Ping && e.device.is_none() {
+    if !e.event_type.device_optional() && e.device.is_none() {
         return Err(reject("device is required", "device"));
     }
     if let Some(problem) = crate::model::payload_problem(e.event_type, &e.payload) {

@@ -78,6 +78,9 @@ pub enum Command {
     /// Shared documents.
     #[command(subcommand)]
     Doc(DocCommand),
+    /// Focus blocks (focus mode): register, change, clear, add or remove an item, list.
+    #[command(subcommand)]
+    Focus(FocusCommand),
     /// Print every setting with its value and where it came from (flag, env, file or
     /// default), and the settings file read.
     Config,
@@ -119,6 +122,41 @@ pub struct DocShareArgs {
     /// no "..".
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FocusCommand {
+    /// Register a block from {start, end, items?} on stdin, or change block <ID> from
+    /// {start?, end?, items?} (items replaces the list). A block may not overlap another that is
+    /// not over. Moving the end of a block that is on to now or before ends it at once.
+    Set(FocusSetArgs),
+    /// Delete a block that has not started.
+    Clear(FocusIdArg),
+    /// Add an item to the block on, else the next one (or the one named with --block).
+    Add(FocusItemArgs),
+    /// Remove an item from the block on, else the next one (or the one named with --block).
+    Remove(FocusItemArgs),
+    /// Every block that is not over, soonest first.
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct FocusSetArgs {
+    /// The block to change; none registers a new one.
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FocusIdArg {
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct FocusItemArgs {
+    pub item_id: String,
+    /// The block (F-3); default the block on, else the next.
+    #[arg(long, value_name = "BLOCK")]
+    pub block: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -552,6 +590,7 @@ fn run_command(command: Command, settings: &Settings, io: &mut Io) -> Result<Out
                 ops::say(tx, now, input, a.answers.as_deref())
             })
         }
+        Command::Focus(cmd) => run_focus(cmd, dir, io),
         Command::Queue(QueueCommand::Rank) => {
             let mut store = Store::open_for_write(&dir)?;
             let ids = ops::read_rank(io.input()?)?;
@@ -933,7 +972,7 @@ fn status(dir: PathBuf, port: u16, env: &Env) -> Result<Output> {
     let store = Store::open(&dir)?;
     // The same check the hub runs; a damaged store refuses writes everywhere.
     let degraded = store.quick_check()?;
-    let (channel, agent, open, stuck) = store.read(|c| {
+    let (channel, agent, open, stuck, focus) = store.read(|c| {
         let open = crate::store::open_events(c)?;
         let stuck: Vec<Value> = channel::stuck_events(c)?
             .iter()
@@ -944,6 +983,7 @@ fn status(dir: PathBuf, port: u16, env: &Env) -> Result<Output> {
             channel::agent_view(c)?,
             open.len(),
             stuck,
+            crate::focus::status_block(c, Timestamp::now())?,
         ))
     })?;
     let up = crate::adapter::probe(&dir);
@@ -964,7 +1004,35 @@ fn status(dir: PathBuf, port: u16, env: &Env) -> Result<Output> {
         "openEvents": open,
         "stuck": stuck,
         "degraded": degraded,
+        "focus": focus,
     })))
+}
+
+/// `mc focus`: list reads; the others are one write transaction each.
+fn run_focus(cmd: FocusCommand, dir: PathBuf, io: &mut Io) -> Result<Output> {
+    use crate::focus;
+    if let FocusCommand::List = cmd {
+        let store = Store::open(&dir)?;
+        return Ok(Output::ok(store.read(|c| focus::list(c, Timestamp::now()))?));
+    }
+    let input = match &cmd {
+        FocusCommand::Set(_) => Some(io.input()?),
+        _ => None,
+    };
+    let mut store = Store::open_for_write(&dir)?;
+    write(&mut store, |tx, now| match cmd {
+        FocusCommand::Set(a) => focus::set(tx, now, a.id.as_deref(), input.unwrap_or_default()),
+        FocusCommand::Clear(a) => focus::clear(tx, now, &a.id),
+        FocusCommand::Add(a) => {
+            let (b, changed) = focus::add_item(tx, now, &a.item_id, a.block.as_deref())?;
+            focus::changed_json(tx, now, &b, changed)
+        }
+        FocusCommand::Remove(a) => {
+            let (b, changed) = focus::remove_item(tx, now, &a.item_id, a.block.as_deref())?;
+            focus::changed_json(tx, now, &b, changed)
+        }
+        FocusCommand::List => unreachable!("listed above"),
+    })
 }
 
 /// One write command: one transaction.

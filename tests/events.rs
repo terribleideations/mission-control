@@ -1029,6 +1029,7 @@ fn two_adds_with_one_title_in_one_millisecond_stay_apart() {
             ),
             Applied::Refused { reason, .. } => panic!("refused: {reason}"),
             Applied::Unchanged { .. } => panic!("an add is never unchanged"),
+            Applied::Focus { .. } => panic!("an add is not a focus action"),
         }
     };
     let (r1, ev1, it1) = run(&uuid(1));

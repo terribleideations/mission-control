@@ -11,6 +11,7 @@ pub mod config;
 pub mod docs;
 pub mod error;
 pub mod export;
+pub mod focus;
 pub mod hub;
 pub mod model;
 pub mod ops;

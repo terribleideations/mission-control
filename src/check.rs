@@ -380,7 +380,7 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
             ],
         );
         if let Some(t) = t {
-            if t != EventType::Ping && !r.has("device") {
+            if !t.device_optional() && !r.has("device") {
                 p.push(format!("{who}: {t} without device"));
             }
             match (t.item_id_rule(), r.has("item_id")) {
@@ -458,6 +458,9 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
             }
         }
     }
+
+    // Focus blocks (slice 18).
+    p.extend(crate::focus::problems(conn)?);
 
     // Messages.
     for r in &load(conn, "messages")? {

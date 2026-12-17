@@ -268,6 +268,8 @@ try {
 
   // The hub.
   const hub = start(mc, ['serve'], env);
+  // The hub running now: SN and FM stop it and start another on the same port and store.
+  let liveHub = hub;
   let hubOut = '';
   hub.stdout.on('data', (d) => (hubOut += d));
   hub.stderr.on('data', (d) => (hubOut += d));
@@ -2769,7 +2771,7 @@ try {
   await waitFor('phone rows', async () => (await js(`[...document.querySelectorAll('#upnext .row-id')].some((x) => x.innerText === ${JSON.stringify(pLast)})`)));
   const listShape = await js(`(() => {
     const vis = (n) => n && getComputedStyle(n).display !== 'none';
-    const chips = [...document.querySelectorAll('#filters button')].map((b) => b.getBoundingClientRect().top);
+    const chips = [...document.querySelectorAll('#filters button')].filter((b) => !b.hidden).map((b) => b.getBoundingClientRect().top);
     const rows = [...document.querySelectorAll('#list .row')].filter((r) => r.offsetParent).map((r) => r.getBoundingClientRect().height);
     const gen = document.getElementById('general-row').getBoundingClientRect().height;
     return { card: vis(document.getElementById('card')), list: vis(document.getElementById('list')), brand: vis(document.querySelector('.brand')), fab: vis(document.getElementById('add-fab')), add: vis(document.getElementById('add')),
@@ -5181,6 +5183,7 @@ try {
     hub2.stderr.on('data', (d) => (hub2Out += d));
     await until('the hub to listen again', () => hub2Out.includes('"listening"') || hub2.exitCode !== null, 10000);
     if (hub2.exitCode !== null) throw new Error('mc serve exited on its restart: ' + hub2Out.trim());
+    liveHub = hub2;
     await waitFor('live again', async () => (await connTone()) === 'ok', 30000);
     await waitFor('the sound for the gap', async () => (await snd()) === 3, 6000);
     await sleep(1500);
@@ -5593,6 +5596,183 @@ try {
     await sleep(300);
     await typeInto('#search', '');
     for (const id of bn) if (stateOf(id) !== 'done') run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'busy note check' }));
+    await toNext();
+    await sleep(300);
+  }
+
+  // --- FM: focus mode (slice 18). The agent registers a block (mc focus set); the hub turns
+  // it on and off on its clock and pushes a frame each time, and the page follows the frames.
+  // While it is on: the Focus chip on by itself, the start notice once per block per device
+  // (not again after a reload or a hub restart), the strip, quiet outside the block (no chirp,
+  // no "+N new", under any chip) while block threads and `now` items still sound and a `now`
+  // alert still banners and notifies; the next card after a close is the next block item, also
+  // after a card opened from the banner; add and drop on the card. It ends on the clock with
+  // the page in a background tab; the end strip counts what came in, Show opens Unread under
+  // Recent; a block ended by hand does not start again. -------------------------------------
+  {
+    await js('window.__snd = 0; window.__mcSoundProbe = function () { window.__snd++; }');
+    const snd = () => js('window.__snd');
+    const pastGap = async (at) => sleep(Math.max(0, 5300 - (Date.now() - at)));
+    const fmAdd = (title, level) => {
+      const r = run(['item', 'add'], JSON.stringify({ kind: 'do', title, why: 'focus', urgency: { level } }));
+      if (!r.item) throw new Error('mc item add ' + title + ': ' + JSON.stringify(r));
+      return r.item.id;
+    };
+    const iso = (ms) => new Date(Date.now() + ms).toISOString();
+    const fmSet = (id, body) => {
+      const r = run(id ? ['focus', 'set', id] : ['focus', 'set'], JSON.stringify(body));
+      if (!r.focus) throw new Error('mc focus set: ' + JSON.stringify(r));
+      return r.focus.id;
+    };
+    const blockOf = (id) => (run(['export']).focusBlocks || []).find((b) => b.id === id);
+    const focusEvents = (id) => (run(['export']).events || []).filter((e) => e.type === 'focus' && e.payload.block === id);
+    const chip = () => js(`(() => { const b = document.querySelector('#filters [data-filter=focus]'); return { shown: !b.hidden, pressed: b.getAttribute('aria-pressed'), text: b.textContent }; })()`);
+    const pressed = (f) => js(`document.querySelector('#filters [data-filter=${f}]').getAttribute('aria-pressed') === 'true'`);
+    const strip = () => text('#focus-strip');
+    const notice = () => text('#alert .focus-notice');
+    const listIds = () => js(`[...document.querySelectorAll('#doing .row, #upnext .row')].map((b) => b.querySelector('.row-id').innerText)`);
+    const fmRestart = async () => {
+      await stop(liveHub);
+      await waitFor('the connection lost (FM)', async () => (await connTone()) !== 'ok', 10000);
+      const h = start(mc, ['serve'], env);
+      let out = '';
+      h.stdout.on('data', (d) => (out += d));
+      h.stderr.on('data', (d) => (out += d));
+      await until('the hub to listen (FM)', () => out.includes('"listening"') || h.exitCode !== null, 10000);
+      if (h.exitCode !== null) throw new Error('mc serve exited on its FM restart: ' + out.trim());
+      liveHub = h;
+      await waitFor('live again (FM)', async () => (await connTone()) === 'ok', 30000);
+    };
+    const fa = fmAdd('FM block one', 'today');
+    const fb = fmAdd('FM block two', 'today');
+    const fc = fmAdd('FM outside', 'today');
+    await waitFor('row ' + fc, async () => (await listIds()).includes(fc));
+    ok('FM no Focus chip before a block', !(await chip()).shown, await chip());
+    const f1 = fmSet(null, { start: iso(3000), end: iso(300000), items: [fa, fb] });
+    await waitFor('the Focus chip on', async () => (await chip()).shown && (await chip()).pressed === 'true', 10000);
+    ok('FM the Focus chip shows at the start and is on by itself', (await chip()).pressed === 'true', await chip());
+    ok('FM the start notice: "Focus started: 2 items", with End', /^Focus started:\s*2 items\s*End\s*Dismiss$/.test(((await notice()) || '').trim()), await notice());
+    ok('FM the strip: "Focus until HH:MM · 2 of 2 left", with End', /^Focus until \d\d:\d\d · 2 of 2 left\s*End$/.test(((await strip()) || '').trim()), await strip());
+    const shown = await listIds();
+    ok('FM the Focus list holds only the block items, in queue order', shown.join() === [fa, fb].join(), shown);
+    // Once per block per device: not after a reload, nor after a hub restart.
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload (FM)', async () => (await connTone()) === 'ok');
+    await waitFor('the Focus chip on after reload', async () => (await chip()).pressed === 'true', 8000);
+    ok('FM the start notice does not repeat after a reload', (await notice()) === null, await notice());
+    await fmRestart();
+    await sleep(1500);
+    ok('FM the start notice does not repeat after a hub restart mid-block', (await notice()) === null && (await chip()).pressed === 'true', { notice: await notice(), chip: await chip() });
+    await waitFor('card ' + fa, async () => (await card()) === fa);
+    // Quiet: a message and a new item outside the block, under Focus and under All.
+    await sleep(1500);
+    let at = Date.now();
+    await pastGap(at);
+    const s0 = await snd();
+    const notes0 = await js('window.__notes.length');
+    run(['say'], JSON.stringify({ itemId: fc, text: 'Outside the block' }));
+    const fd = fmAdd('FM new outside', 'today');
+    await sleep(2000);
+    ok('FM quiet: a message and a new item outside the block: no chirp, no banner, no notification, no "+N new"', (await snd()) === s0 && (await text('#alert')) === null && (await js('window.__notes.length')) === notes0 && (await text('#fresh')) === null, { snd: await snd(), alert: await text('#alert'), fresh: await text('#fresh') });
+    await click('#filters [data-filter=all]');
+    await waitFor('All', async () => pressed('all'));
+    await rowClick(fa);
+    run(['say'], JSON.stringify({ itemId: fc, text: 'Outside, under All' }));
+    await sleep(2000);
+    ok('FM quiet under All too while the block is on', (await snd()) === s0 && (await text('#fresh')) === null, { snd: await snd(), fresh: await text('#fresh') });
+    // A block thread sounds.
+    run(['say'], JSON.stringify({ itemId: fb, text: 'In a block thread' }));
+    await waitFor('the block thread sound', async () => (await snd()) === s0 + 1);
+    at = Date.now();
+    ok('FM a message in a block item thread chirps', (await snd()) === s0 + 1, await snd());
+    await click('#filters [data-filter=focus]');
+    await waitFor('Focus again', async () => pressed('focus'));
+    // A `now` item still banners, notifies and chirps.
+    await pastGap(at);
+    const fn = fmAdd('FM urgent', 'now');
+    await waitFor('the now banner', async () => js(`!!document.querySelector('#alert [data-alert-open="${fn}"]')`), 8000);
+    await waitFor('the now notification', async () => (await js('window.__notes.length')) === notes0 + 1);
+    run(['say'], JSON.stringify({ itemId: fn, text: 'Urgent, in its thread' }));
+    await waitFor('the now thread sound', async () => (await snd()) === s0 + 2);
+    ok('FM a now item still banners, notifies and chirps', (await js(`!!document.querySelector('#alert [data-alert-open="${fn}"]')`)) && (await js('window.__notes.length')) === notes0 + 1 && (await snd()) === s0 + 2, { notes: await js('window.__notes'), snd: await snd() });
+    // Opened from its banner, closed: the next card is the next block item, focus still on.
+    await click(`#alert [data-alert-open="${fn}"]`);
+    await waitFor('card ' + fn, async () => (await card()) === fn);
+    await click('#card .card-composer [data-action=done]');
+    await waitFor('after the banner card, the block item ' + fa, async () => (await card()) === fa, 8000);
+    ok('FM after a card opened from the banner closes, the next card is the next block item', (await card()) === fa && (await chip()).pressed === 'true', { card: await card(), chip: await chip() });
+    // Done on a block item: the next block item.
+    await click('#card .card-composer [data-action=done]');
+    await waitFor('the next block item ' + fb, async () => (await card()) === fb, 8000);
+    ok('FM after a block card closes, the next card is the next block item', (await card()) === fb, await card());
+    await waitFor('strip 1 of 2', async () => /· 1 of 2 left/.test((await strip()) || ''));
+    ok('FM the strip counts what is left: 1 of 2', /· 1 of 2 left/.test((await strip()) || ''), await strip());
+    // Add and drop on the card.
+    ok('FM a block card offers Remove from focus', await js(`!!document.querySelector('#card [data-action=focus-drop]')`), null);
+    await click('#filters [data-filter=all]');
+    await waitFor('All', async () => pressed('all'));
+    await rowClick(fc);
+    await waitFor('card ' + fc, async () => (await card()) === fc);
+    await click('#card [data-action=focus-add]');
+    await waitFor(fc + ' in the block', async () => blockOf(f1).items.includes(fc));
+    await waitFor('Remove offered on ' + fc, async () => js(`!!document.querySelector('#card [data-action=focus-drop]')`));
+    ok('FM Add to focus on a card puts the item in the block', blockOf(f1).items.join() === [fa, fb, fc].join(), blockOf(f1).items);
+    await click('#card [data-action=focus-drop]');
+    await waitFor(fc + ' out of the block', async () => !blockOf(f1).items.includes(fc));
+    ok('FM Remove from focus on a card takes it out', blockOf(f1).items.join() === [fa, fb].join(), blockOf(f1).items);
+    ok('FM add and drop send the agent nothing', focusEvents(f1).length === 1, focusEvents(f1));
+    await click('#filters [data-filter=focus]');
+    await waitFor('Focus again', async () => pressed('focus'));
+    // It ends on the clock with the page in a background tab (another tab in front, and the
+    // window not focused): the hub's frame changes the page.
+    const sEnd = await snd();
+    fmSet(f1, { end: iso(4000) });
+    let other = null;
+    try {
+      other = await (await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: 'PUT' })).json();
+      await fetch(`http://127.0.0.1:${cdpPort}/json/activate/${other.id}`);
+    } catch (e) {
+      other = null;
+    }
+    await js('window.__focused = false');
+    const vis = await js('document.visibilityState');
+    await waitFor('the end on the clock', async () => !(await chip()).shown && /^While you focused/.test((await strip()) || ''), 15000);
+    ok('FM focus ends on the clock with the page in a background tab', !(await chip()).shown && (await pressed('all')) && blockOf(f1).endedBy === 'clock', { chip: await chip(), strip: await strip(), vis, block: blockOf(f1) });
+    if (other) {
+      await fetch(`http://127.0.0.1:${cdpPort}/json/activate/${targets.id}`);
+      await fetch(`http://127.0.0.1:${cdpPort}/json/close/${other.id}`);
+    }
+    await js('window.__focused = true');
+    ok('FM the end strip: "While you focused: 2 new items, 3 messages", Show and Dismiss', /^While you focused: 2 new items, 3 messages\s*Show\s*Dismiss$/.test(((await strip()) || '').trim()), await strip());
+    await sleep(1500);
+    ok('FM no sound is replayed at the end', (await snd()) === sEnd, await snd());
+    ok('FM the start and end events were each saved once', focusEvents(f1).map((e) => e.payload.phase).join() === 'start,end', focusEvents(f1));
+    await click(`#focus-strip [data-focus-show="${f1}"]`);
+    await waitFor('Unread under Recent', async () => (await pressed('unread')) && (await js(`document.querySelector('#sorts [data-sort=recent]').getAttribute('aria-pressed') === 'true'`)));
+    ok('FM Show opens Unread under Recent, and the strip goes', (await pressed('unread')) && (await strip()) === null, await strip());
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload (FM end)', async () => (await connTone()) === 'ok');
+    await sleep(1000);
+    ok('FM the end strip shows once per block on a device: not after a reload', (await strip()) === null, await strip());
+    await click('#filters [data-filter=all]');
+    await click('#sorts [data-sort=priority]');
+    // The user's End: over at once, and it does not start again, after a reload either.
+    const f2 = fmSet(null, { start: iso(2000), end: iso(120000), items: [fb] });
+    await waitFor('the second block on', async () => (await chip()).pressed === 'true', 10000);
+    await click(`#focus-strip [data-focus-end="${f2}"]`);
+    await waitFor('ended by the user', async () => !(await chip()).shown, 8000);
+    ok('FM End on the strip ends the block at once, by the user', blockOf(f2).endedBy === 'user' && !(await chip()).shown, blockOf(f2));
+    await click(`#focus-strip [data-focus-dismiss="${f2}"]`);
+    await waitFor('the end strip dismissed', async () => (await strip()) === null);
+    await sleep(2500);
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload (FM End)', async () => (await connTone()) === 'ok');
+    await sleep(1500);
+    ok('FM a block ended by hand does not start again, after a reload either', !(await chip()).shown && (await notice()) === null && (await strip()) === null && focusEvents(f2).map((e) => e.payload.phase).join() === 'start,end', { chip: await chip(), events: focusEvents(f2) });
+    for (const id of [fb, fc, fd]) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'focus check' }));
     await toNext();
     await sleep(300);
   }

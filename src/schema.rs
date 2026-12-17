@@ -292,8 +292,20 @@ const V3_EVENT_TYPES: &[&str] = &[
     "rank", "bring",
 ];
 
+/// v7: focus mode's start and end (slice 18), made by the hub on its clock or by the user's End.
+const V7_EVENT_TYPES: &[&str] = &[
+    "message", "decide", "start", "putback", "done", "later", "drop", "add", "ping", "reopen",
+    "rank", "bring", "focus",
+];
+
 /// The event types the newest schema allows.
-pub const EVENT_TYPES: &[&str] = V3_EVENT_TYPES;
+pub const EVENT_TYPES: &[&str] = V7_EVENT_TYPES;
+
+/// The types that may be saved without a device (the hub's own) and that never name an item,
+/// per schema version: until v7 only the ping; v7 adds focus (no device on the clock, the
+/// user's device on their End).
+const V1_HUB_MADE: &[&str] = &["ping"];
+const V7_HUB_MADE: &[&str] = &["ping", "focus"];
 
 fn sql_list(values: &[&str]) -> String {
     values
@@ -305,6 +317,26 @@ fn sql_list(values: &[&str]) -> String {
 
 /// The events table and its indexes, with `types` (an SQL list) in the type CHECK.
 fn events_table(types: &str) -> String {
+    events_table_with(types, V1_HUB_MADE)
+}
+
+/// [`events_table`] with the types that may go without a device and never name an item
+/// (`hub_made`). With the ping alone the SQL is exactly the released v1 to v3 text.
+fn events_table_with(types: &str, hub_made: &[&str]) -> String {
+    let (no_device, no_item, item_optional) = if hub_made == V1_HUB_MADE {
+        (
+            "type = 'ping' OR device IS NOT NULL".to_string(),
+            "type <> 'ping' OR item_id IS NULL".to_string(),
+            "type IN ('ping', 'message') OR item_id IS NOT NULL".to_string(),
+        )
+    } else {
+        let list = sql_list(hub_made);
+        (
+            format!("type IN ({list}) OR device IS NOT NULL"),
+            format!("type NOT IN ({list}) OR item_id IS NULL"),
+            format!("type IN ({list},'message') OR item_id IS NOT NULL"),
+        )
+    };
     let statuses = EventStatus::sql_list();
     let outcomes = OutcomeKind::sql_list();
     let devices = Device::sql_list();
@@ -333,9 +365,9 @@ CREATE TABLE events (
     send_count    INTEGER NOT NULL DEFAULT 0 CHECK (send_count >= 0),
     stuck         INTEGER NOT NULL DEFAULT 0 CHECK (stuck IN (0, 1)),
     {event_ts},
-    CHECK (type = 'ping' OR device IS NOT NULL),
-    CHECK (type <> 'ping' OR item_id IS NULL),
-    CHECK (type IN ('ping', 'message') OR item_id IS NOT NULL),
+    CHECK ({no_device}),
+    CHECK ({no_item}),
+    CHECK ({item_optional}),
     CHECK ((status = 'closed') = (outcome_kind IS NOT NULL)),
     CHECK ((outcome_kind IS NULL) = (outcome_at IS NULL)),
     CHECK (outcome_kind IS NOT NULL OR outcome_note IS NULL),
@@ -355,13 +387,18 @@ CREATE INDEX events_item ON events(item_id);
 /// procedure: [`crate::store`] runs migrations with foreign keys off and checks them before
 /// commit, so dropping the old table neither cascades nor rewrites the references.
 fn rebuild_events(types: &[&str]) -> String {
+    rebuild_events_with(types, V1_HUB_MADE)
+}
+
+/// [`rebuild_events`] with the types that may go without a device ([`events_table_with`]).
+fn rebuild_events_with(types: &[&str], hub_made: &[&str]) -> String {
     format!(
         "{}
 INSERT INTO events_new SELECT * FROM events;
 DROP TABLE events;
          ALTER TABLE events_new RENAME TO events;
 {}",
-        events_table(&sql_list(types))
+        events_table_with(&sql_list(types), hub_made)
             .split("CREATE INDEX")
             .next()
             .expect("the table comes first")
@@ -389,7 +426,47 @@ pub fn migrations() -> Vec<String> {
         MESSAGE_IMAGES.to_string(),
         v5(),
         v6(),
+        v7(),
     ]
+}
+
+/// v7 (slice 18, focus mode): the focus blocks, and the event type `focus`.
+///
+/// A block is its start, its end and the items in it (a JSON array of ids, in the order given).
+/// Whether it is on is worked out from the clock, never stored: it is on from its start until
+/// its end, unless it was ended. `ended_at` and `ended_by` record when and by whom it ended
+/// (`clock` at its end, `user` by the End button, `agent` by `mc focus clear`), set with the
+/// end event. `start_event` and
+/// `end_event` are the events sent to the agent, set in the same transaction that saves each,
+/// so each is sent once. The events table is rebuilt (a CHECK cannot change in place): `focus`
+/// joins the types, and like the ping it may have no device and never names an item.
+fn v7() -> String {
+    let start = ts("start_at", true);
+    let end = ts("end_at", true);
+    let ended = ts("ended_at", false);
+    let created = ts("created_at", true);
+    let updated = ts("updated_at", true);
+    format!(
+        r#"{events}
+CREATE TABLE focus_blocks (
+    id            TEXT PRIMARY KEY NOT NULL CHECK (id GLOB 'F-[1-9]*' AND length(id) <= 24),
+    {start},
+    {end},
+    items         TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(items) AND json_type(items) = 'array'),
+    {ended},
+    ended_by      TEXT CHECK (ended_by IS NULL OR ended_by IN ('clock', 'user', 'agent')),
+    start_event   TEXT REFERENCES events(id),
+    end_event     TEXT REFERENCES events(id),
+    {created},
+    {updated},
+    CHECK (end_at > start_at),
+    CHECK ((ended_at IS NULL) = (ended_by IS NULL)),
+    CHECK (end_event IS NULL OR (ended_at IS NOT NULL AND start_event IS NOT NULL))
+) STRICT;
+CREATE INDEX focus_blocks_start ON focus_blocks(start_at);
+"#,
+        events = rebuild_events_with(V7_EVENT_TYPES, V7_HUB_MADE),
+    )
 }
 
 fn content_changed(columns: &[&str]) -> String {

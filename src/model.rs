@@ -205,6 +205,7 @@ str_enum! {
         Reopen => "reopen",
         Rank => "rank",
         Bring => "bring",
+        Focus => "focus",
     }
 }
 
@@ -213,10 +214,16 @@ impl EventType {
     /// (None). An add event records the item it created; the hub sets it, never the page.
     pub fn item_id_rule(self) -> Option<bool> {
         match self {
-            EventType::Ping => Some(false),
+            EventType::Ping | EventType::Focus => Some(false),
             EventType::Message => None,
             _ => Some(true),
         }
+    }
+
+    /// Whether a stored event may have no device: the hub's own events. A ping never has one;
+    /// a focus event has none when the clock made it, and the user's device for their End.
+    pub fn device_optional(self) -> bool {
+        matches!(self, EventType::Ping | EventType::Focus)
     }
 }
 
@@ -417,7 +424,7 @@ pub struct Outcome {
 pub struct Event {
     pub id: String,
     pub at: Timestamp,
-    /// Absent only on hub-made `ping` events.
+    /// Absent only on the hub's own events: a `ping`, and a `focus` event made by the clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<Device>,
     #[serde(rename = "type")]
@@ -584,6 +591,39 @@ pub fn payload_problem(t: EventType, payload: &Value) -> Option<String> {
                 && id_or_null("below")
         }
         EventType::Start | EventType::Putback | EventType::Reopen => only(&["undoes"]) && undoes_ok,
+        // As saved (slice 18): a start `{phase, block, start, end, items}`, an end
+        // `{phase, block, by, items, left}`. The page's own forms ({end}, {add}, {drop}) are
+        // read by `actions::read_event` and never saved as they come.
+        EventType::Focus => {
+            let ids = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().all(Value::is_string))
+            };
+            let time = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| Timestamp::parse_stored(s).is_ok())
+            };
+            is_str("block")
+                && ids("items")
+                && match obj.get("phase").and_then(Value::as_str) {
+                    Some("start") => {
+                        only(&["phase", "block", "start", "end", "items"])
+                            && time("start")
+                            && time("end")
+                    }
+                    Some("end") => {
+                        only(&["phase", "block", "by", "items", "left"])
+                            && ids("left")
+                            && matches!(
+                                obj.get("by").and_then(Value::as_str),
+                                Some("clock" | "user" | "agent")
+                            )
+                    }
+                    _ => false,
+                }
+        }
         _ => obj.is_empty(),
     };
     (!ok).then(|| format!("payload does not fit type {t}"))

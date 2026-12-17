@@ -115,7 +115,8 @@ fn a_v5_store_migrates_to_v6_renaming_only_the_agents_value() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    // `mc check` migrates all the way; v7 (focus mode) changes none of these rows.
+    assert_eq!(version, mc::schema::current_version());
     assert_eq!(
         table(&db, ITEMS),
         v6_renamed_values(&items),
@@ -170,7 +171,7 @@ fn a_v5_store_migrates_to_v6_renaming_only_the_agents_value() {
             p.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("pre-v6-")
+                .starts_with(&format!("pre-v{}-", mc::schema::current_version()))
         })
         .collect();
     assert_eq!(copies.len(), 1, "{copies:?}");
