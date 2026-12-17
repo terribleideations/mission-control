@@ -5681,6 +5681,19 @@ try {
     run(['say'], JSON.stringify({ itemId: fc, text: 'Outside, under All' }));
     await sleep(2000);
     ok('FM quiet under All too while the block is on', (await snd()) === s0 && (await text('#fresh')) === null, { snd: await snd(), fresh: await text('#fresh') });
+    // The strip and its End show under every chip and sort, not only under Focus.
+    const stripUnder = {};
+    stripUnder.all = await strip();
+    await click('#filters [data-filter=unread]');
+    await click('#sorts [data-sort=recent]');
+    await waitFor('Unread under Recent (FM)', async () => (await pressed('unread')) && (await js(`document.querySelector('#sorts [data-sort=recent]').getAttribute('aria-pressed') === 'true'`)));
+    stripUnder.unreadRecent = await strip();
+    stripUnder.end = await js(`!!document.querySelector('#focus-strip [data-focus-end="${f1}"]')`);
+    await click('#sorts [data-sort=priority]');
+    await click('#filters [data-filter=all]');
+    await waitFor('All again (FM)', async () => pressed('all'));
+    ok('FM the strip and its End show under every chip: All, and Unread under Recent', [stripUnder.all, stripUnder.unreadRecent].every((t) => /^Focus until \d\d:\d\d · \d of 2 left\s*End$/.test((t || '').trim())) && stripUnder.end, stripUnder);
+    await rowClick(fa);
     // A block thread sounds.
     run(['say'], JSON.stringify({ itemId: fb, text: 'In a block thread' }));
     await waitFor('the block thread sound', async () => (await snd()) === s0 + 1);
