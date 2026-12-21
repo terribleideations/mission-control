@@ -461,6 +461,7 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
 
     // Focus blocks (slice 18).
     p.extend(crate::focus::problems(conn)?);
+    p.extend(crate::reads::problems(conn)?);
 
     // Messages.
     for r in &load(conn, "messages")? {
