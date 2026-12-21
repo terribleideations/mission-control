@@ -312,6 +312,11 @@ try {
   // for the page's own allowlist), or 'fail' (the request fails, as with no connection).
   const fakeDocs = {};
   const requests = [];
+  // Read marks (slice 19): the page's POST /events of type read go here, not into `requests`,
+  // and pass through untouched by failEvents, fakeEvents and delayEvents, so no case about the
+  // user's actions counts them. They fail while failReads is set (RM).
+  const readPosts = [];
+  let failReads = false;
   ws.addEventListener('message', (m) => {
     const d = JSON.parse(m.data);
     if (d.id && pending.has(d.id)) {
@@ -331,6 +336,12 @@ try {
         body = JSON.parse(postData || 'null');
       } catch (e) {
         body = null;
+      }
+      if (url.includes('/events') && body && body.type === 'read') {
+        readPosts.push({ body, failed: failReads });
+        if (failReads) send('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'ConnectionRefused' });
+        else send('Fetch.continueRequest', { requestId: d.params.requestId });
+        return;
       }
       requests.push({ path: new URL(url).pathname, body, auth: /^Bearer [0-9a-f]+$/.test((d.params.request.headers || {}).Authorization || '') });
       const fake = fakeDocs[new URL(url).pathname];
@@ -2083,20 +2094,25 @@ try {
   await collapse();
   await waitFor('collapsed', async () => (await rowBadge(qItem)) === null);
   ok('W the latest 5 again: no row, and the title still counts it (2)', (await tCount()) === 2, await title());
-  // First load after the deploy: a device that never marked it (no seen:<id>, no seen:rows)
-  // takes the closed items past the shown 5 as seen, while a shown row keeps its count.
+  // A reload (slice 19): the counts come from the hub's marks, nothing from this device. The
+  // item past the shown 5 still counts until it is opened; the old per-device marks are gone.
   run(['say'], JSON.stringify({ itemId: sentinel, text: 'Sentinel again' }));
   await waitFor('sentinel again', async () => (await rowBadge(sentinel)) === '1');
-  await js(`(() => { localStorage.removeItem('seen:rows'); localStorage.removeItem('seen:' + ${JSON.stringify(qItem)}); })()`);
+  await js(`localStorage.setItem('seen:' + ${JSON.stringify(qItem)}, new Date().toISOString())`);
   await send('Page.reload');
   await sleep(800);
   await waitFor('live after reload', async () => (await connTone()) === 'ok');
   await waitFor('rows back', async () => (await rowBadge(sentinel)) !== null);
-  ok('W first load: a shown closed row keeps its count', (await rowBadge(sentinel)) === '1' && (await tCount()) === 1, { row: await rowBadge(sentinel), title: await title() });
-  ok('W first load: the closed item past the shown 5 is marked seen', !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(qItem)})`)) && (await js(`localStorage.getItem('seen:rows')`)) === '1', null);
+  await waitFor('the title after the reload', async () => (await tCount()) === 3);
+  ok('W reload: a shown closed row keeps its count, and the item past the shown 5 still counts (3)', (await rowBadge(sentinel)) === '1' && (await tCount()) === 3, { row: await rowBadge(sentinel), title: await title() });
+  ok('W reload: the old per-device marks are removed, and a stale one counts for nothing', (await js(`Object.keys(localStorage).filter((k) => k.startsWith('seen:')).length`)) === 0, await js(`Object.keys(localStorage)`));
   await click(moreBtn);
-  await waitFor('its row again', async () => (await rowBadge(qItem)) !== null);
-  ok('W and Show all brings no old count back', (await rowBadge(qItem)) === '' && (await tCount()) === 1, { row: await rowBadge(qItem), title: await title() });
+  await waitFor('its row again', async () => (await rowBadge(qItem)) === '2');
+  await click(`#closed [data-closed-row="${qItem}"]`);
+  await waitFor('read once opened', async () => (await card()) === qItem && (await rowBadge(qItem)) === '' && (await tCount()) === 1);
+  ok('W and opening it clears it: only the sentinel counts (1)', (await rowBadge(qItem)) === '' && (await tCount()) === 1, { row: await rowBadge(qItem), title: await title() });
+  await rowClick(target);
+  await waitFor('card back on ' + target, async () => (await card()) === target);
   await collapse();
   await click(`#closed [data-closed-row="${sentinel}"]`);
   await waitFor('sentinel read', async () => (await tCount()) === 0);
@@ -4986,7 +5002,8 @@ try {
     await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false });
     await sleep(300);
 
-    // UF-gone: an unread item the hub no longer has (deleted under the page) is marked seen.
+    // UF-gone: an unread item the hub no longer has (deleted under the page) is marked read on
+    // this page (the hub cannot take a mark for it).
     // On General, so no card is open to read it.
     await typeInto('#search', '');
     await toGeneral();
@@ -4998,13 +5015,118 @@ try {
     run(['item', 'close', ufG], JSON.stringify({ state: 'done', receipt: 'soon gone' }));
     await waitFor('closed row ' + ufG, async () => js(`!!document.querySelector('#closed [data-closed-row="${ufG}"]')`));
     execFileSync('sqlite3', [state + '/mc.db', `DELETE FROM items WHERE id = '${ufG}';`]);
-    await waitFor('marked seen', async () => !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)), 6000);
-    ok('UF-gone an unread item the hub no longer has (404) is marked seen, and no longer counted', !!(await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`)) && (await rowBadge(ufG)) === null, { seen: await js(`localStorage.getItem('seen:' + ${JSON.stringify(ufG)})`) });
+    await click('#filters [data-filter=unread]');
+    await waitFor('no longer counted', async () => (await rowBadge(ufG)) === null && !(await js(`[...document.querySelectorAll('#closed [data-closed-row]')].some((b) => b.dataset.closedRow === ${JSON.stringify(ufG)})`)), 6000);
+    ok('UF-gone an unread item the hub no longer has (404) is marked read on the page, and no longer counted or listed', (await rowBadge(ufG)) === null && !run(['export']).readMarks.some((m) => m.thread === ufG), { badge: await rowBadge(ufG), marks: run(['export']).readMarks });
     // Its messages and events go too, so the store stays whole for mc check.
     execFileSync('sqlite3', [state + '/mc.db', `DELETE FROM messages WHERE item_id = '${ufG}'; DELETE FROM events WHERE item_id = '${ufG}';`]);
     await click('#filters [data-filter=all]');
     for (const id of [ufN, uf1, uf2, ufW]) if (stateOf(id) !== 'done') run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'unread filter check' }));
     await toGeneral();
+    await toNext();
+    await sleep(300);
+  }
+
+  // --- RM: read marks kept by the hub (slice 19). A thread on screen in the focused window is
+  // marked read in the hub (POST /events type read, at the newest message on screen); every
+  // device counts from that mark, so a read elsewhere clears this page with no reload. A hidden
+  // or unfocused window sends nothing; a mark never moves back; a send that fails is sent again.
+  {
+    await toNext();
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    const hub = `http://127.0.0.1:${port}`;
+    // Another device: its own session, paired as `mc open` pairs a browser.
+    const otherCode = new URL(run(['open', '--print']).url).hash.replace('#pair=', '');
+    const otherTok = (await (await fetch(hub + '/pair', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: hub }, body: JSON.stringify({ code: otherCode, label: 'RM other device' }) })).json()).token;
+    let rmN = 0;
+    const otherRead = async (itemId, at) => (await fetch(hub + '/events', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: hub, Authorization: 'Bearer ' + otherTok }, body: JSON.stringify({ id: 'rm-other-' + ++rmN, type: 'read', itemId, payload: { at } }) })).status;
+    const markOf = (id) => (run(['export']).readMarks.find((m) => m.thread === id) || {}).at || null;
+    const msgAt = (id, text) => (run(['export']).messages.find((m) => m.itemId === id && m.text === text) || {}).at;
+    const say = (id, text) => { run(['say'], JSON.stringify({ itemId: id, text })); return msgAt(id, text); };
+    const postsFor = (id, at) => readPosts.filter((r) => r.body.itemId === id && (!at || r.body.payload.at === at));
+    const rmCount = async () => { const m = /^\((\d+)\+?\) /.exec(await js('document.title')); return m ? Number(m[1]) : 0; };
+    const rmAdd = (title, extra) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title: 'RM19 ' + title, why: 'read marks', urgency: { level: 'today' }, position: 1 }, extra || {}))).item.id;
+    const rmA = rmAdd('read elsewhere');
+    const rmB = rmAdd('open here');
+    await waitFor('row ' + rmB, async () => rowClick(rmB));
+    await waitFor('card ' + rmB, async () => (await card()) === rmB);
+    const t0 = await rmCount();
+
+    // Read on another device: this page clears with no reload.
+    const aAt = say(rmA, 'For the other device');
+    await waitFor('RM ' + rmA + ' unread', async () => (await rowBadge(rmA)) === '1');
+    ok('RM (setup) a message in a thread not on screen counts here', (await rowBadge(rmA)) === '1' && (await rmCount()) === t0 + 1, { row: await rowBadge(rmA), title: await js('document.title') });
+    ok('RM another device marks it read (200)', (await otherRead(rmA, aAt)) === 200, null);
+    await waitFor('RM cleared here', async () => (await rowBadge(rmA)) === '' && (await rmCount()) === t0);
+    ok('RM a read on another device clears the row and the title here, with no reload', (await rowBadge(rmA)) === '' && (await rmCount()) === t0, { row: await rowBadge(rmA), title: await js('document.title') });
+
+    // Read here: the open card's thread, in the focused window, marked at its newest message.
+    const bAt = say(rmB, 'In the open card');
+    await waitFor('RM marked in the hub', async () => markOf(rmB) === bAt);
+    ok('RM the open card\'s thread is marked read in the hub at its newest message, not the time of the read', markOf(rmB) === bAt && postsFor(rmB, bAt).length === 1 && (await rowBadge(rmB)) === '', { mark: markOf(rmB), at: bAt, posts: postsFor(rmB).map((r) => r.body) });
+
+    // Unfocused, then hidden: a message in the open card counts and no mark is sent.
+    await js(`window.__focused = false; window.dispatchEvent(new Event('blur'))`);
+    const b2 = say(rmB, 'While unfocused');
+    await waitFor('RM shown while unfocused', async () => /While unfocused/.test((await text('#card .card-thread')) || ''));
+    await waitFor('RM counted while unfocused', async () => (await rowBadge(rmB)) === '1');
+    await sleep(600);
+    ok('RM an unfocused window sends no mark: the hub keeps the old one and the row counts 1', postsFor(rmB, b2).length === 0 && markOf(rmB) === bAt && (await rowBadge(rmB)) === '1', { posts: postsFor(rmB).map((r) => r.body), mark: markOf(rmB) });
+    await js(`Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true }); window.__focused = true; document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus'))`);
+    const b3 = say(rmB, 'While hidden');
+    await waitFor('RM shown while hidden', async () => /While hidden/.test((await text('#card .card-thread')) || ''));
+    await waitFor('RM counted while hidden', async () => (await rowBadge(rmB)) === '2');
+    await sleep(600);
+    ok('RM a hidden window sends no mark either: the row counts 2', postsFor(rmB, b2).length === 0 && postsFor(rmB, b3).length === 0 && markOf(rmB) === bAt && (await rowBadge(rmB)) === '2', { posts: postsFor(rmB).map((r) => r.body), mark: markOf(rmB) });
+    await js(`delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))`);
+    await waitFor('RM read on return', async () => markOf(rmB) === b3 && (await rowBadge(rmB)) === '');
+    ok('RM back in front, one mark at the newest message', markOf(rmB) === b3 && postsFor(rmB, b3).length === 1 && postsFor(rmB, b2).length === 0 && (await rowBadge(rmB)) === '', { posts: postsFor(rmB).map((r) => r.body), mark: markOf(rmB) });
+
+    // Never back: an older time from another device leaves the mark, and this page, as they are.
+    ok('RM an older mark from another device is answered with the stored one', (await otherRead(rmB, bAt)) === 200 && markOf(rmB) === b3, markOf(rmB));
+    await sleep(600);
+    ok('RM and nothing counts again here', (await rowBadge(rmB)) === '' && (await rmCount()) === t0, { row: await rowBadge(rmB), title: await js('document.title') });
+
+    // A send that fails is sent again, and the count does not come back meanwhile.
+    failReads = true;
+    const b4 = say(rmB, 'While the hub is out of reach');
+    await waitFor('RM the failed send', async () => postsFor(rmB, b4).some((r) => r.failed));
+    await sleep(300);
+    ok('RM a failed send: the hub has the old mark, and the row stays read on this page', markOf(rmB) === b3 && (await rowBadge(rmB)) === '', { mark: markOf(rmB), row: await rowBadge(rmB) });
+    failReads = false;
+    await waitFor('RM sent again', async () => markOf(rmB) === b4, 6000);
+    ok('RM it is sent again, and the hub takes it', markOf(rmB) === b4 && postsFor(rmB, b4).length >= 2 && postsFor(rmB, b4).some((r) => !r.failed), { mark: markOf(rmB), posts: postsFor(rmB, b4).length });
+
+    // A message in a done thread and in a waiting thread, never opened on this page: listed
+    // under Unread, and still after a reload, since the counts are the hub's.
+    const rmD = rmAdd('done');
+    run(['item', 'close', rmD], JSON.stringify({ state: 'done', receipt: 'read marks' }));
+    const rmW = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'RM19 waiting', state: 'waiting', waitingOn: 'Ana' })).item.id;
+    say(rmD, 'A note after the close');
+    say(rmW, 'A note while it waits');
+    await typeInto('#search', 'RM19');
+    await click('#filters [data-filter=unread]');
+    const listedUnread = async () => ({
+      closed: await js(`[...document.querySelectorAll('#closed [data-closed-row]')].filter((b) => b.getClientRects().length).map((b) => b.dataset.closedRow)`),
+      waiting: await js(`[...document.querySelectorAll('#waiting .row')].filter((b) => b.getClientRects().length).map((b) => b.querySelector('.row-id').innerText)`),
+    });
+    await waitFor('RM listed under Unread', async () => { const l = await listedUnread(); return l.closed.includes(rmD) && l.waiting.includes(rmW); });
+    const l1 = await listedUnread();
+    ok('RM a note in a done thread and in a waiting thread, never opened here, are listed under Unread with 1 each', l1.closed.includes(rmD) && l1.waiting.includes(rmW) && (await rowBadge(rmD)) === '1' && (await rowBadge(rmW)) === '1', l1);
+    await send('Page.reload');
+    await sleep(800);
+    await waitFor('live after reload', async () => (await connTone()) === 'ok');
+    await typeInto('#search', 'RM19');
+    await click('#filters [data-filter=unread]');
+    await waitFor('RM listed after the reload', async () => { const l = await listedUnread(); return l.closed.includes(rmD) && l.waiting.includes(rmW); });
+    ok('RM after a reload they are still listed, and the threads read before still read', (await rowBadge(rmD)) === '1' && (await rowBadge(rmW)) === '1' && (await rowBadge(rmA)) === null && (await rowBadge(rmB)) === null, { d: await rowBadge(rmD), w: await rowBadge(rmW), a: await rowBadge(rmA), b: await rowBadge(rmB) });
+
+    // Tidy: read the two, close the rest.
+    for (const id of [rmD, rmW]) ok('RM (tidy) ' + id + ' read', (await otherRead(id, new Date().toISOString())) === 200, null);
+    await click('#filters [data-filter=all]');
+    await typeInto('#search', '');
+    for (const id of [rmA, rmB, rmW]) if (stateOf(id) !== 'done') run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'read marks check' }));
     await toNext();
     await sleep(300);
   }
@@ -5035,8 +5157,8 @@ try {
     run(['say'], JSON.stringify({ itemId: rsT, text: 'At a fixed time' }));
     const rsFixed = new Date(2026, 11, 8, 19, 4, 0).toISOString();
     execFileSync('sqlite3', [state + '/mc.db', `UPDATE messages SET at = '${rsFixed}' WHERE item_id = '${rsT}';`]);
-    // Read on this device, so Recent + Unread does not hang on how old this device's base is.
-    await js(`localStorage.setItem('seen:' + ${JSON.stringify(rsT)}, new Date().toISOString())`);
+    // Read (a mark in the hub, as another device would set it), so Recent + Unread leaves it out.
+    execFileSync('sqlite3', [state + '/mc.db', `INSERT INTO read_marks (thread, at, updated_at) VALUES ('${rsT}', '${rsFixed}', '${rsFixed}');`]);
     for (const id of [rsW, rsC, rsQ2, rsQ1]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the recent sort' }));
     // The user's own reply last, on queue two: the newest message from anyone.
     await waitFor('row ' + rsQ2, async () => rowClick(rsQ2));
