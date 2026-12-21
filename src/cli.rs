@@ -294,6 +294,11 @@ pub struct SayArgs {
     /// A refused file fails the whole command and nothing is written.
     #[arg(long, value_name = "PATH")]
     pub image: Vec<PathBuf>,
+    /// A note: the message asks nothing of the user (no "?" ending a word). Required in the
+    /// thread of an item that is done, dropped, withdrawn, decided or waiting, unless it is
+    /// brought back first; refused in the queue and General.
+    #[arg(long)]
+    pub note: bool,
 }
 
 #[derive(Debug, Args)]
@@ -581,6 +586,7 @@ fn run_command(command: Command, settings: &Settings, io: &mut Io) -> Result<Out
         Command::Item(cmd) => run_item(cmd, dir, hosts, io),
         Command::Say(a) => {
             let mut input = ops::read_say(io.input()?)?;
+            input.note = a.note;
             let pictures = read_pictures(&a.image, io.env)?;
             let mut store = Store::open_for_write(&dir)?;
             input.images = save_pictures(&dir, &pictures)?;

@@ -1206,14 +1206,16 @@ pub fn block(conn: &Connection, now: Timestamp, id: &str, by: &str) -> Result<Va
 // mc item show (a read)
 
 /// One item with its whole thread and its events that are not closed.
-/// `mc say` input: `{itemId?, text, relayedFrom?}`, and the pictures `mc say --image` stored
-/// (names in `uploads/`; never read from the JSON: only `mc` makes them).
+/// `mc say` input: `{itemId?, text, relayedFrom?}`, the pictures `mc say --image` stored
+/// (names in `uploads/`; never read from the JSON: only `mc` makes them), and `--note`.
 #[derive(Debug, Clone)]
 pub struct SayInput {
     pub item_id: Option<String>,
     pub text: String,
     pub relayed_from: Option<String>,
     pub images: Vec<String>,
+    /// `--note`: the message asks nothing of the user.
+    pub note: bool,
 }
 
 pub fn read_say(v: Value) -> Result<SayInput> {
@@ -1231,20 +1233,119 @@ pub fn read_say(v: Value) -> Result<SayInput> {
         text,
         relayed_from,
         images: Vec::new(),
+        note: false,
     })
+}
+
+/// Non-queue states (done, dropped, withdrawn, decided, waiting): a plain message in the
+/// thread can go unseen, so `mc say` there needs the item back first or `--note`. The queue
+/// (open, doing, deferred) and General take a plain message and refuse `--note`.
+fn say_needs_return(s: State) -> bool {
+    matches!(
+        s,
+        State::Done | State::Dropped | State::Withdrawn | State::Decided | State::Waiting
+    )
+}
+
+/// How to bring `id` back to the queue, as the refusals name it.
+fn bring_back(id: &str) -> String {
+    format!(
+        "mc item close {id} with {{state:\"open\",reason}}, or mc item promote {id} with \
+         {{reason}} for waiting and {{ask}} for decided"
+    )
+}
+
+/// The refusal of a plain `mc say` into `id`, which is in non-queue `state`.
+fn say_refusal(id: &str, state: State) -> String {
+    format!(
+        "{id} is {state}: a plain message here can go unseen. Either bring it back first ({}), \
+         or send it as a note (mc say --note): a note asks nothing of him, so no question mark.",
+        bring_back(id)
+    )
+}
+
+/// Whether `text` asks something: a "?" that ends a word, followed by whitespace, the end of
+/// the text, a quote or a closing bracket. A link's query (`/pull/12?tab=files`) does not.
+pub fn asks_a_question(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '?' {
+            match chars.peek() {
+                None => return true,
+                Some(&n)
+                    if n.is_whitespace()
+                        || matches!(
+                            n,
+                            '"' | '\''
+                                | '`'
+                                | '\u{201D}'
+                                | '\u{2019}'
+                                | '\u{BB}'
+                                | ')'
+                                | ']'
+                                | '}'
+                                | '>'
+                        ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// `mc say`: appends the agent's message to an item's thread or the general thread. With
 /// `answers`, the event (open, in the same thread) closes as `replied` in the same
 /// transaction; a closed one is exit 4 with nothing saved.
+///
+/// Slice 19, every check before any write (`--answers` and relayed messages included, no
+/// exception): in a non-queue thread ([`say_needs_return`]) a plain message is refused (exit
+/// 2, field `itemId`, the item as it is; [`say_refusal`]) and a `--note` goes in without moving
+/// the item, unless it asks something ([`asks_a_question`]; exit 2, field `text`). In the queue
+/// or General, `--note` is refused (exit 2, field `note`).
 pub fn say(
     conn: &Connection,
     now: Timestamp,
     input: SayInput,
     answers: Option<&str>,
 ) -> Result<Value> {
-    if let Some(id) = &input.item_id {
-        load(conn, id, "itemId")?;
+    let item = match &input.item_id {
+        Some(id) => Some(load(conn, id, "itemId")?),
+        None => None,
+    };
+    let out_of_queue = item
+        .as_ref()
+        .map(|it| (it, it.state_at(now)))
+        .filter(|(_, s)| say_needs_return(*s));
+    match (out_of_queue, input.note) {
+        (Some((it, state)), false) => {
+            return Err(Error::Refused {
+                error: say_refusal(&it.id, state),
+                field: "itemId".into(),
+                current: item_json(it),
+            });
+        }
+        (Some((it, _)), true) if asks_a_question(&input.text) => {
+            return Err(Error::rejected(
+                format!(
+                    "a note asks nothing of him, so no question mark; to ask, bring {} back \
+                     first ({})",
+                    it.id,
+                    bring_back(&it.id)
+                ),
+                "text",
+            ));
+        }
+        (None, true) => {
+            let id = input.item_id.as_deref().unwrap_or("General");
+            return Err(Error::rejected(
+                format!("{id} is in the queue; send it plain."),
+                "note",
+            ));
+        }
+        _ => {}
     }
     if let Some(e) = answers {
         crate::channel::open_answer_in(conn, e, input.item_id.as_deref())?;

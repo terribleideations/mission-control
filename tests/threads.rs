@@ -513,6 +513,180 @@ fn say_answers_a_message_in_one_transaction() {
     assert_sound(&dir);
 }
 
+/// Slice 19's refusal of a plain `mc say` in a non-queue thread.
+fn unseen(id: &str, state: &str) -> String {
+    format!(
+        "{id} is {state}: a plain message here can go unseen. Either bring it back first (mc item \
+         close {id} with {{state:\"open\",reason}}, or mc item promote {id} with {{reason}} for \
+         waiting and {{ask}} for decided), or send it as a note (mc say --note): a note asks \
+         nothing of him, so no question mark."
+    )
+}
+
+#[test]
+fn say_out_of_the_queue_needs_it_back_or_a_note() {
+    let (_t, dir) = seeded(&[
+        ("D-1", Kind::Do, State::Done),
+        ("D-2", Kind::Do, State::Withdrawn),
+        ("D-3", Kind::Do, State::Dropped),
+        ("Q-5", Kind::Question, State::Decided),
+        ("D-6", Kind::Do, State::Open),
+        ("D-7", Kind::Do, State::Doing),
+        ("D-8", Kind::Do, State::Deferred),
+        // Last, so the queue's ranks run 1..3 (a waiting item's rank is not the queue's).
+        ("D-4", Kind::Do, State::Waiting),
+    ]);
+    let out_of_queue = [
+        ("D-1", "done"),
+        ("D-2", "withdrawn"),
+        ("D-3", "dropped"),
+        ("D-4", "waiting"),
+        ("Q-5", "decided"),
+    ];
+    // A plain say is refused, nothing written (a relayed one too).
+    for (id, state) in out_of_queue {
+        let before = saved(&dir);
+        for body in [
+            json!({ "itemId": id, "text": "Merged." }),
+            json!({ "itemId": id, "text": "Merged.", "relayedFrom": "worker-3" }),
+        ] {
+            let (code, out, _) = mc_in(&dir, &["say"], &body.to_string());
+            assert_eq!(code, 2, "{out}");
+            assert_eq!(out["field"], "itemId");
+            assert_eq!(out["error"], unseen(id, state));
+            assert_eq!(out["current"]["state"], state);
+        }
+        assert_eq!(saved(&dir), before);
+    }
+    // A note that asks something is refused, nothing written; a link's query is no question.
+    for text in [
+        "why?",
+        "Merged. Anything else? Thanks",
+        "Ask \"ok?\"",
+        "(done?)",
+    ] {
+        let before = saved(&dir);
+        let (code, out, _) = mc_in(
+            &dir,
+            &["say", "--note"],
+            &json!({ "itemId": "D-1", "text": text }).to_string(),
+        );
+        assert_eq!(code, 2, "{text}: {out}");
+        assert_eq!(out["field"], "text");
+        assert!(
+            out["error"].as_str().unwrap().contains("mc item close D-1"),
+            "{out}"
+        );
+        assert_eq!(saved(&dir), before);
+    }
+    // A note goes in, in each non-queue state, and leaves the item as it was.
+    for (id, state) in out_of_queue {
+        let text = format!("FYI: https://github.com/acme/app/pull/12?tab=files for {id}.");
+        let (code, out, _) = mc_in(
+            &dir,
+            &["say", "--note"],
+            &json!({ "itemId": id, "text": text }).to_string(),
+        );
+        assert_eq!(code, 0, "{id}: {out}");
+        assert_eq!(show(&dir, id)["state"], state);
+        assert_eq!(texts(&thread_of(&dir, id)).last().unwrap(), &text);
+    }
+
+    // The queue and General: a plain say as before, a note refused.
+    for id in [Some("D-6"), Some("D-7"), Some("D-8"), None] {
+        let mut body = json!({ "text": "still on it?" });
+        if let Some(i) = id {
+            body["itemId"] = json!(i);
+        }
+        let before = saved(&dir);
+        let (code, out, _) = mc_in(&dir, &["say", "--note"], &body.to_string());
+        assert_eq!(code, 2, "{id:?}: {out}");
+        assert_eq!(out["field"], "note");
+        assert_eq!(
+            out["error"],
+            format!(
+                "{} is in the queue; send it plain.",
+                id.unwrap_or("General")
+            )
+        );
+        assert_eq!(saved(&dir), before);
+        let (code, out, _) = mc_in(&dir, &["say"], &body.to_string());
+        assert_eq!(code, 0, "{id:?}: {out}");
+    }
+
+    // After a reopen, and after a promote, a plain say works again.
+    let (code, out, _) = mc_in(
+        &dir,
+        &["item", "close", "D-1"],
+        &json!({ "state": "open", "reason": "one more question" }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out, _) = mc_in(
+        &dir,
+        &["item", "promote", "D-4"],
+        &json!({ "reason": "the author replied" }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out, _) = mc_in(
+        &dir,
+        &["item", "promote", "Q-5"],
+        &json!({ "ask": "Delete the new table too?" }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    for id in ["D-1", "D-4", "Q-5"] {
+        let (code, out, _) = mc_in(
+            &dir,
+            &["say"],
+            &json!({ "itemId": id, "text": "one more question?" }).to_string(),
+        );
+        assert_eq!(code, 0, "{id}: {out}");
+        assert_eq!(
+            texts(&thread_of(&dir, id)).last().unwrap(),
+            "one more question?"
+        );
+    }
+    assert_sound(&dir);
+}
+
+#[test]
+fn say_answers_in_a_done_thread_needs_a_note_and_writes_nothing_without_one() {
+    let (_t, dir) = seeded(&[("D-1", Kind::Do, State::Open)]);
+    let m = user_action(
+        &dir,
+        1,
+        EventType::Message,
+        Some("D-1"),
+        json!({ "text": "is it merged" }),
+    );
+    let done = user_action(&dir, 2, EventType::Done, Some("D-1"), json!({}));
+    mc(&dir, &["inbox", "close", &done, "--outcome", "applied"]);
+    assert_eq!(show(&dir, "D-1")["state"], "done");
+    let thread = thread_of(&dir, "D-1");
+    let before = saved(&dir);
+    let (code, out, _) = mc_in(
+        &dir,
+        &["say", "--answers", &m],
+        &json!({ "itemId": "D-1", "text": "Merged at 10:02." }).to_string(),
+    );
+    assert_eq!(code, 2, "{out}");
+    assert_eq!(out["field"], "itemId");
+    assert_eq!(out["error"], unseen("D-1", "done"));
+    // Nothing written: no message, no answer, the event still open.
+    assert_eq!(saved(&dir), before);
+    assert_eq!(event_row(&dir, &m)["status"], "new");
+    assert_eq!(thread_of(&dir, "D-1"), thread);
+    // With --note, the answer goes in and closes the event.
+    let (code, out, _) = mc_in(
+        &dir,
+        &["say", "--answers", &m, "--note"],
+        &json!({ "itemId": "D-1", "text": "Merged at 10:02." }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["answered"]["outcome"]["kind"], "replied");
+    assert_eq!(show(&dir, "D-1")["state"], "done");
+    assert_sound(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------
 // mc item decide, and the receipt after a decision
 
