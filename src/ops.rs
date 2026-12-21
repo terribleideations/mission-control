@@ -1251,7 +1251,7 @@ fn say_needs_return(s: State) -> bool {
 fn bring_back(id: &str) -> String {
     format!(
         "mc item close {id} with {{state:\"open\",reason}}, or mc item promote {id} with \
-         {{reason}} for waiting and {{ask}} for decided"
+         {{reason}} (and {{why}} if it has none) for waiting and {{ask}} for decided"
     )
 }
 
@@ -1264,92 +1264,111 @@ fn say_refusal(id: &str, state: State) -> String {
     )
 }
 
-/// Whether `text` asks something: a "?" that ends a word, followed by whitespace, the end of
-/// the text, a quote or a closing bracket. A link's query (`/pull/12?tab=files`) does not.
-pub fn asks_a_question(text: &str) -> bool {
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '?' {
-            match chars.peek() {
-                None => return true,
-                Some(&n)
-                    if n.is_whitespace()
-                        || matches!(
-                            n,
-                            '"' | '\''
-                                | '`'
-                                | '\u{201D}'
-                                | '\u{2019}'
-                                | '\u{BB}'
-                                | ')'
-                                | ']'
-                                | '}'
-                                | '>'
-                        ) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-    }
-    false
+/// What may follow a "?" in a URL without making it a question.
+fn continues_a_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '=' | '&' | '%' | '_' | '/' | '-' | '+' | '#')
 }
 
-/// `mc say`: appends the agent's message to an item's thread or the general thread. With
-/// `answers`, the event (open, in the same thread) closes as `replied` in the same
-/// transaction; a closed one is exit 4 with nothing saved.
-///
-/// Slice 19, every check before any write (`--answers` and relayed messages included, no
-/// exception): in a non-queue thread ([`say_needs_return`]) a plain message is refused (exit
-/// 2, field `itemId`, the item as it is; [`say_refusal`]) and a `--note` goes in without moving
-/// the item, unless it asks something ([`asks_a_question`]; exit 2, field `text`). In the queue
+/// `text` with each fenced block (```…```, to the end if unclosed) and each backtick span
+/// (`…`) replaced by one word, so nothing inside code is read as a question. A backtick with
+/// no partner stays as it is.
+fn without_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('`') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i..];
+        if let Some(body) = after.strip_prefix("```") {
+            out.push_str("code");
+            rest = body.find("```").map_or("", |j| &body[j + 3..]);
+        } else if let Some(j) = after[1..].find('`') {
+            out.push_str("code");
+            rest = &after[j + 2..];
+        } else {
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `text` asks something. Code is dropped first ([`without_code`]); then a "?" counts
+/// when the character before it is anything but whitespace or an opening bracket `( [ {` (so
+/// not at the very start), and the character after it is not a letter, digit or URL character
+/// (`= & % _ / - + #`), or there is none. So "why?", "revert that?!", "Merge it (after CI)?"
+/// and "Should I revert `abc123`?" ask; `x ? a : b`, `WHERE id = ?`, "`user?.name`" and a
+/// link's query (`/pull/12?tab=files`) do not.
+pub fn asks_a_question(text: &str) -> bool {
+    let chars: Vec<char> = without_code(text).chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| {
+        c == '?'
+            && i > 0
+            && !chars[i - 1].is_whitespace()
+            && !matches!(chars[i - 1], '(' | '[' | '{')
+            && chars.get(i + 1).is_none_or(|&n| !continues_a_word(n))
+    })
+}
+
+/// `mc say`'s checks, read-only, in order, so `mc say` can run them before it copies any
+/// picture (and again in its write): the item exists (exit 2, field `itemId`); the answered
+/// event is open (exit 4) and in this thread (exit 2, field `answers`); then slice 19, with no
+/// exception for `--answers` or relayed messages. In a non-queue thread ([`say_needs_return`])
+/// a plain message is refused (exit 2, field `itemId`, the item as it is; [`say_refusal`]) and
+/// a `--note` that asks something ([`asks_a_question`]) is exit 2, field `text`. In the queue
 /// or General, `--note` is refused (exit 2, field `note`).
+pub fn say_check(
+    conn: &Connection,
+    now: Timestamp,
+    input: &SayInput,
+    answers: Option<&str>,
+) -> Result<()> {
+    let item = match &input.item_id {
+        Some(id) => Some(load(conn, id, "itemId")?),
+        None => None,
+    };
+    if let Some(e) = answers {
+        crate::channel::open_answer_in(conn, e, input.item_id.as_deref())?;
+    }
+    let out_of_queue = item
+        .as_ref()
+        .map(|it| (it, it.state_at(now)))
+        .filter(|(_, s)| say_needs_return(*s));
+    match (out_of_queue, input.note) {
+        (Some((it, state)), false) => Err(Error::Refused {
+            error: say_refusal(&it.id, state),
+            field: "itemId".into(),
+            current: item_json(it),
+        }),
+        (Some((it, _)), true) if asks_a_question(&input.text) => Err(Error::rejected(
+            format!(
+                "a note asks nothing of him, so no question mark; to ask, bring {} back first \
+                 ({})",
+                it.id,
+                bring_back(&it.id)
+            ),
+            "text",
+        )),
+        (None, true) => {
+            let id = input.item_id.as_deref().unwrap_or("General");
+            Err(Error::rejected(
+                format!("{id} is in the queue; send it plain."),
+                "note",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `mc say`: appends the agent's message to an item's thread or the general thread, after
+/// [`say_check`]. With `answers`, the event closes as `replied` in the same transaction.
 pub fn say(
     conn: &Connection,
     now: Timestamp,
     input: SayInput,
     answers: Option<&str>,
 ) -> Result<Value> {
-    let item = match &input.item_id {
-        Some(id) => Some(load(conn, id, "itemId")?),
-        None => None,
-    };
-    let out_of_queue = item
-        .as_ref()
-        .map(|it| (it, it.state_at(now)))
-        .filter(|(_, s)| say_needs_return(*s));
-    match (out_of_queue, input.note) {
-        (Some((it, state)), false) => {
-            return Err(Error::Refused {
-                error: say_refusal(&it.id, state),
-                field: "itemId".into(),
-                current: item_json(it),
-            });
-        }
-        (Some((it, _)), true) if asks_a_question(&input.text) => {
-            return Err(Error::rejected(
-                format!(
-                    "a note asks nothing of him, so no question mark; to ask, bring {} back \
-                     first ({})",
-                    it.id,
-                    bring_back(&it.id)
-                ),
-                "text",
-            ));
-        }
-        (None, true) => {
-            let id = input.item_id.as_deref().unwrap_or("General");
-            return Err(Error::rejected(
-                format!("{id} is in the queue; send it plain."),
-                "note",
-            ));
-        }
-        _ => {}
-    }
-    if let Some(e) = answers {
-        crate::channel::open_answer_in(conn, e, input.item_id.as_deref())?;
-    }
+    say_check(conn, now, &input, answers)?;
     let m = Message {
         id: new_message_id(),
         at: now,

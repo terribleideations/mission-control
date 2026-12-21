@@ -294,7 +294,9 @@ pub struct SayArgs {
     /// A refused file fails the whole command and nothing is written.
     #[arg(long, value_name = "PATH")]
     pub image: Vec<PathBuf>,
-    /// A note: the message asks nothing of the user (no "?" ending a word). Required in the
+    /// A note: the message asks nothing of the user. Outside code, no "?" that ends a word
+    /// (one not after a space or an opening bracket, and not followed by a letter, digit or
+    /// URL character). Required in the
     /// thread of an item that is done, dropped, withdrawn, decided or waiting, unless it is
     /// brought back first; refused in the queue and General.
     #[arg(long)]
@@ -589,6 +591,9 @@ fn run_command(command: Command, settings: &Settings, io: &mut Io) -> Result<Out
             input.note = a.note;
             let pictures = read_pictures(&a.image, io.env)?;
             let mut store = Store::open_for_write(&dir)?;
+            // Every check before a picture is copied, so a refused say leaves uploads/ as it
+            // was; the write checks again.
+            store.read(|c| ops::say_check(c, Timestamp::now(), &input, a.answers.as_deref()))?;
             input.images = save_pictures(&dir, &pictures)?;
             // If the message is not saved, its copies are left to the 7-day sweep
             // (`uploads::purge`): nothing here deletes from uploads/.

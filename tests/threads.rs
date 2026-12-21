@@ -517,9 +517,9 @@ fn say_answers_a_message_in_one_transaction() {
 fn unseen(id: &str, state: &str) -> String {
     format!(
         "{id} is {state}: a plain message here can go unseen. Either bring it back first (mc item \
-         close {id} with {{state:\"open\",reason}}, or mc item promote {id} with {{reason}} for \
-         waiting and {{ask}} for decided), or send it as a note (mc say --note): a note asks \
-         nothing of him, so no question mark."
+         close {id} with {{state:\"open\",reason}}, or mc item promote {id} with {{reason}} (and \
+         {{why}} if it has none) for waiting and {{ask}} for decided), or send it as a note (mc \
+         say --note): a note asks nothing of him, so no question mark."
     )
 }
 
@@ -684,6 +684,171 @@ fn say_answers_in_a_done_thread_needs_a_note_and_writes_nothing_without_one() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["answered"]["outcome"]["kind"], "replied");
     assert_eq!(show(&dir, "D-1")["state"], "done");
+    assert_sound(&dir);
+}
+
+#[test]
+fn a_note_is_refused_only_for_a_question_mark_outside_code_that_ends_a_word() {
+    let (_t, dir) = seeded(&[("D-1", Kind::Do, State::Done)]);
+    let note = |text: &str| {
+        mc_in(
+            &dir,
+            &["say", "--note"],
+            &json!({ "itemId": "D-1", "text": text }).to_string(),
+        )
+    };
+    for text in [
+        "Should I revert `abc123`?",
+        "Merge it (after CI)?",
+        "Is that the \"fast path\"?",
+        "revert that?!",
+        "deployed?...",
+        "deployed?\u{2026}",
+        "merge?, or",
+        "now?\u{2014}",
+        "**Should I revert that?**",
+        "why?",
+    ] {
+        let before = saved(&dir);
+        let (code, out, _) = note(text);
+        assert_eq!(
+            (code, out["field"].as_str()),
+            (2, Some("text")),
+            "{text}: {out}"
+        );
+        assert!(
+            out["error"].as_str().unwrap().contains("mc item close D-1"),
+            "{out}"
+        );
+        assert_eq!(saved(&dir), before, "{text}");
+    }
+    for text in [
+        "`user?.name` is null-safe now.",
+        "`write(...)?` returns early.",
+        "x ? a : b",
+        "WHERE id = ?",
+        "See https://github.com/acme/app/pull/12?tab=files",
+        "Fenced:\n```rust\nlet n = user?.name?;\n```\nDone.",
+    ] {
+        let (code, out, _) = note(text);
+        assert_eq!(code, 0, "{text}: {out}");
+    }
+    assert_sound(&dir);
+}
+
+#[test]
+fn the_answered_event_is_checked_before_the_queue_rule() {
+    let (_t, dir) = seeded(&[
+        ("D-1", Kind::Do, State::Open),
+        ("D-2", Kind::Do, State::Open),
+        ("D-3", Kind::Do, State::Done),
+    ]);
+    let say = |args: &[&str], body: Value| mc_in(&dir, args, &body.to_string());
+    // A closed event: exit 4, on a done item without a note, and on an open item with one.
+    let m1 = user_action(
+        &dir,
+        1,
+        EventType::Message,
+        Some("D-1"),
+        json!({ "text": "a" }),
+    );
+    let (code, out, _) = say(
+        &["say", "--answers", &m1],
+        json!({ "itemId": "D-1", "text": "ok" }),
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out, _) = mc_in(
+        &dir,
+        &["item", "close", "D-1"],
+        &json!({ "state": "done", "receipt": "merged" }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
+    let before = saved(&dir);
+    let (code, out, _) = say(
+        &["say", "--answers", &m1],
+        json!({ "itemId": "D-1", "text": "again" }),
+    );
+    assert_eq!(code, 4, "{out}");
+    assert_eq!(saved(&dir), before);
+    let m2 = user_action(
+        &dir,
+        2,
+        EventType::Message,
+        Some("D-2"),
+        json!({ "text": "b" }),
+    );
+    let (code, out, _) = say(
+        &["say", "--answers", &m2],
+        json!({ "itemId": "D-2", "text": "ok" }),
+    );
+    assert_eq!(code, 0, "{out}");
+    let before2 = saved(&dir);
+    let (code, out, _) = say(
+        &["say", "--answers", &m2, "--note"],
+        json!({ "itemId": "D-2", "text": "again" }),
+    );
+    assert_eq!(code, 4, "{out}");
+    assert_eq!(saved(&dir), before2);
+    // Another item's event: exit 2, field answers, though D-1 is done and this is no note.
+    let m3 = user_action(
+        &dir,
+        3,
+        EventType::Message,
+        Some("D-2"),
+        json!({ "text": "c" }),
+    );
+    let before3 = saved(&dir);
+    let (code, out, _) = say(
+        &["say", "--answers", &m3],
+        json!({ "itemId": "D-1", "text": "x" }),
+    );
+    assert_eq!((code, out["field"].as_str()), (2, Some("answers")), "{out}");
+    assert_eq!(saved(&dir), before3);
+    // --answers with --note and a question: refused, the event stays open.
+    let m4 = user_action(
+        &dir,
+        4,
+        EventType::Message,
+        Some("D-3"),
+        json!({ "text": "d" }),
+    );
+    let before4 = saved(&dir);
+    let (code, out, _) = say(
+        &["say", "--answers", &m4, "--note"],
+        json!({ "itemId": "D-3", "text": "Merged. Revert it?" }),
+    );
+    assert_eq!((code, out["field"].as_str()), (2, Some("text")), "{out}");
+    assert_eq!(saved(&dir), before4);
+    assert_eq!(event_row(&dir, &m4)["status"], "new");
+    assert_sound(&dir);
+}
+
+#[test]
+fn a_due_deferral_is_in_the_queue() {
+    let (_t, dir) = fresh();
+    let mut store = Store::open(&dir).unwrap();
+    store
+        .write(|tx, _| {
+            let mut it = item("D-1", Kind::Do, State::Deferred, 1, "2026-12-01T10:00:00Z");
+            it.defer_until = Some(ts("2026-12-02T09:00:00Z"));
+            it.insert(tx)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let (code, out, _) = mc_in(
+        &dir,
+        &["say", "--note"],
+        &json!({ "itemId": "D-1", "text": "Back." }).to_string(),
+    );
+    assert_eq!((code, out["field"].as_str()), (2, Some("note")), "{out}");
+    assert_eq!(out["error"], "D-1 is in the queue; send it plain.");
+    let (code, out, _) = mc_in(
+        &dir,
+        &["say"],
+        &json!({ "itemId": "D-1", "text": "Back." }).to_string(),
+    );
+    assert_eq!(code, 0, "{out}");
     assert_sound(&dir);
 }
 
