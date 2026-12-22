@@ -335,6 +335,18 @@ fn a_refused_say_copies_no_picture() {
         &json!({ "text": "Here." }).to_string(),
     );
     assert_eq!((code, out["field"].as_str()), (2, Some("note")), "{out}");
+    // A blank relayedFrom.
+    let (code, out) = say(
+        &dir,
+        &refs,
+        None,
+        &json!({ "text": "Here.", "relayedFrom": "" }),
+    );
+    assert_eq!(
+        (code, out["field"].as_str()),
+        (2, Some("relayedFrom")),
+        "{out}"
+    );
     // Every check runs before a picture is copied: nothing in uploads/, nothing saved.
     assert_eq!(uploaded(&dir), Vec::<String>::new());
     assert_eq!(export(&dir), before);

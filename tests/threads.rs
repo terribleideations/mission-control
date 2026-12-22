@@ -698,6 +698,15 @@ fn a_note_is_refused_only_for_a_question_mark_outside_code_that_ends_a_word() {
         )
     };
     for text in [
+        // Only what the page shows as code is dropped: a fence opens a line, a span is on one
+        // line, and a run of backticks pairs with a run as long.
+        "The delimiter is ``` here. Revert it?",
+        "First `example\nRevert it?\nanother` example",
+        "Replaced `` ``` `` with tildes. Should I revert?",
+        "````md\n```\n````\nShould I revert?",
+        // A "?" right before or after code.
+        "Should I revert?`abc123`",
+        "Done?```sh\nls\n```",
         "Should I revert `abc123`?",
         "Merge it (after CI)?",
         "Is that the \"fast path\"?",
@@ -724,6 +733,7 @@ fn a_note_is_refused_only_for_a_question_mark_outside_code_that_ends_a_word() {
     }
     for text in [
         "`user?.name` is null-safe now.",
+        "Fixed ``user?.name`` handling.",
         "`write(...)?` returns early.",
         "x ? a : b",
         "WHERE id = ?",
@@ -827,14 +837,18 @@ fn the_answered_event_is_checked_before_the_queue_rule() {
 fn a_due_deferral_is_in_the_queue() {
     let (_t, dir) = fresh();
     let mut store = Store::open(&dir).unwrap();
+    // Written before its time comes (a write releases the deferrals due at its own time), so
+    // the store still holds it deferred, with defer_until passed.
     store
-        .write(|tx, _| {
+        .write_at(ts("2026-12-01T10:00:00Z"), |tx, _| {
             let mut it = item("D-1", Kind::Do, State::Deferred, 1, "2026-12-01T10:00:00Z");
             it.defer_until = Some(ts("2026-12-02T09:00:00Z"));
             it.insert(tx)?;
             Ok(())
         })
         .unwrap();
+    let stored = store.read(|c| mc::store::item(c, "D-1")).unwrap().unwrap();
+    assert_eq!(stored.state, State::Deferred);
     drop(store);
     let (code, out, _) = mc_in(
         &dir,

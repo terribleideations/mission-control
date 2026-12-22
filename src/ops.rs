@@ -1228,6 +1228,10 @@ pub fn read_say(v: Value) -> Result<SayInput> {
     let relayed_from: Option<String> = o.take("relayedFrom")?;
     o.finish()?;
     validate::text("text", &text, validate::TEXT_MAX, true)?;
+    // As `validate::message` checks it, but here, before any picture is copied.
+    if let Some(r) = &relayed_from {
+        validate::one_line("relayedFrom", r, validate::SOURCE_MAX, true)?;
+    }
     Ok(SayInput {
         item_id,
         text,
@@ -1269,27 +1273,74 @@ fn continues_a_word(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '=' | '&' | '%' | '_' | '/' | '-' | '+' | '#')
 }
 
-/// `text` with each fenced block (```…```, to the end if unclosed) and each backtick span
-/// (`…`) replaced by one word, so nothing inside code is read as a question. A backtick with
-/// no partner stays as it is.
+/// What code becomes before the question check: edges that are not word characters, so a
+/// "?" right before or after code still counts.
+const CODE_WORD: &str = "[code]";
+
+/// `text` with its code replaced by [`CODE_WORD`], so nothing inside code is read as a
+/// question. Code is what the page shows as code (page/app.js `messageParts`, `inlineParts`),
+/// with CommonMark's run-length rule where the page has none:
+/// - A fence is a line of 3 or more backticks (up to 3 spaces before, then an info string with
+///   no backtick); it closes at a line of at least as many backticks alone, or runs to the end.
+/// - Outside fences, a run of n backticks opens an inline span that closes at the next run of
+///   exactly n on the same line; a run with no partner stays as typed.
 fn without_code(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find('`') {
-        out.push_str(&rest[..i]);
-        let after = &rest[i..];
-        if let Some(body) = after.strip_prefix("```") {
-            out.push_str("code");
-            rest = body.find("```").map_or("", |j| &body[j + 3..]);
-        } else if let Some(j) = after[1..].find('`') {
-            out.push_str("code");
-            rest = &after[j + 2..];
-        } else {
-            out.push_str(after);
-            rest = "";
+    let mut out: Vec<String> = Vec::new();
+    let mut fence: Option<usize> = None;
+    for line in text.split('\n') {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        let run = rest.bytes().take_while(|&b| b == b'`').count();
+        if let Some(n) = fence {
+            if indent <= 3 && run >= n && rest[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3 && run >= 3 && !rest[run..].contains('`') {
+            fence = Some(run);
+            out.push(CODE_WORD.to_string());
+            continue;
+        }
+        out.push(spans_without_code(line));
+    }
+    out.join("\n")
+}
+
+/// One line with each inline code span replaced by [`CODE_WORD`]: a run of n backticks up
+/// to the next run of exactly n.
+fn spans_without_code(line: &str) -> String {
+    // The run of backticks starting at `i`, as its end.
+    let run_end = |i: usize| i + line[i..].bytes().take_while(|&b| b == b'`').count();
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(k) = line[i..].find('`') {
+        let start = i + k;
+        let end = run_end(start);
+        let n = end - start;
+        let mut j = end;
+        let mut close = None;
+        while let Some(k) = line[j..].find('`') {
+            let s = j + k;
+            let e = run_end(s);
+            if e - s == n {
+                close = Some(e);
+                break;
+            }
+            j = e;
+        }
+        match close {
+            Some(e) => {
+                out.push_str(&line[last..start]);
+                out.push_str(CODE_WORD);
+                last = e;
+                i = e;
+            }
+            None => i = end,
         }
     }
-    out.push_str(rest);
+    out.push_str(&line[last..]);
     out
 }
 
