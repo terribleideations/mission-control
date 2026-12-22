@@ -119,7 +119,8 @@ The numbers are Codex review 3 findings.
 - **UN, ⌘Z undo and ⇧⌘Z redo** (focus-undo part B; real key presses, the hub's events and items say what happened):
   - Done on an Up next item: reopened at its old place and level, its card open, "Undid Done on <id>"; only the reopen names the Done (`undoes`), and the rank back names the row that was below it (`before`) and sends no level.
   - ⇧⌘Z does the Done again as a new event ("Redid Done on <id>"), and ⌘Z undoes the redone one.
-  - ⌘Z with words typed in a reply box, in search, or in Add's title undoes the last action and leaves the words.
+  - ⌘Z in a reply box typed in undoes the typing, one more changes nothing, and ⇧⌘Z brings the words back; Ctrl+Z and Ctrl+Shift+Z send nothing there; the same after the window goes behind and comes back. In search and in Add's title ⌘Z undoes their text. The queue is untouched throughout. The keys carry the Mac's editing command (`commands`), which Chrome runs only if the page leaves the keydown alone.
+  - Out of the field, in a box holding a restored draft not typed in, and right after a Done with the cursor in the next card's box, ⌘Z undoes the last action.
   - A sent message, Add, Reopen and Bring to queue are named stops that send nothing; after the message, the next ⌘Z undoes the Start before it.
   - The agent reopened the item since: "<id> changed since; not undone", and the next ⌘Z goes on to the action before.
   - The inverses: Not mine on a waiting item (reopen only, "reopened (was waiting)"), Done on a doing item (reopen, then start), Decide ("Reopened <id>. Your decision had already been sent.", back in place, the box empty), Later, Put back from doing and from Later (the same time).

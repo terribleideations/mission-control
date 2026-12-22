@@ -1991,7 +1991,10 @@
     const rest = now.startsWith(sent) ? now.slice(sent.length) : now;
     if (c) c.ta.value = rest;
     store('draft:' + key, rest);
-    if (!rest) store('rev:' + key, '');
+    if (!rest) {
+      store('rev:' + key, '');
+      if (c && textKeys.field === c.ta) textKeys.reset();
+    }
     attach.sent(key, pics || []);
   }
 
@@ -2101,12 +2104,12 @@
       voice.stop();
       return;
     }
-    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
-    // is (a reply box, search, Add's title): never the browser's text undo. In the window the
-    // Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo (undoKey, as here), so
-    // the keydown leaves them to the menu: nothing runs twice.
+    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, but in a text field
+    // the user has typed in they are the text's (textKeys): the key is left to the browser. In
+    // the window the Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo
+    // (menuUndo, the same rule), so the keydown leaves them to the menu: nothing runs twice.
     if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
-      if (location.protocol === 'mc:') return;
+      if (location.protocol === 'mc:' || textKeys.own()) return;
       if (undoKey(e.shiftKey)) {
         e.preventDefault();
         return;
@@ -2198,8 +2201,40 @@
     }
   }
 
-  // ⌘Z (redo false) or ⇧⌘Z (redo true), from the key or the window's Edit menu. Not on the
-  // phone layout, where the keys stay the system's: false.
+  function isField(t) {
+    return !!t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || !!t.isContentEditable);
+  }
+
+  // Whether ⌘Z and ⇧⌘Z are the text's: the focus is in a text field and the user has typed,
+  // pasted or cut in it since it landed there. They stay the text's when the text is undone
+  // back to nothing, so an extra ⌘Z never reaches the queue. A box the page put the cursor in
+  // (after Done, the next card's) is untouched until then, a restored draft included.
+  const textKeys = {
+    field: null, // the field typed in
+    own() {
+      return textKeys.field !== null && textKeys.field === document.activeElement;
+    },
+    // An action the user sent, or a send that emptied the box: nothing typed since.
+    reset() {
+      textKeys.field = null;
+    },
+    bind() {
+      document.addEventListener('input', (e) => { if (isField(e.target)) textKeys.field = e.target; }, true);
+      // Another field. Not the same one again: the window going behind and coming back, or a
+      // redraw, is not a new start.
+      document.addEventListener('focusin', (e) => { if (e.target !== textKeys.field) textKeys.reset(); }, true);
+    },
+  };
+
+  // The window's Edit menu, by key or by click: the menu has the keys there, so the page runs
+  // the text's undo itself.
+  function menuUndo(redo) {
+    if (textKeys.own()) document.execCommand(redo ? 'redo' : 'undo');
+    else undoKey(redo);
+  }
+
+  // ⌘Z (redo false) or ⇧⌘Z (redo true) on the queue. Not on the phone layout, where the keys
+  // stay the system's: false.
   function undoKey(redo) {
     if (narrow()) return false;
     if (redo) undo.redo();
@@ -3115,6 +3150,7 @@
     // Under Unread the next card comes from the rows shown now (unreadMoveOn).
     const rows = app.filter === 'unread' ? shownRows() : null;
     // The item as the page had it, for ⌘Z: where it was and in what state.
+    if (type !== 'rank' && type !== 'message' && !opts.body && !opts.undoing && !opts.redo) textKeys.reset();
     const was = it ? undo.snapshot(findItem(it.id) || it) : null;
     let body = opts.body;
     if (!body) {
@@ -6263,6 +6299,7 @@
     byId('pair-phone-new').addEventListener('click', () => phone.open());
     byId('pair-phone-close').addEventListener('click', () => phone.close());
     document.addEventListener('keydown', onKey);
+    textKeys.bind();
     // A button clicked with the pointer never keeps the focus, or Space would press it again:
     // once its own handler has run, the focus goes where landFocus says. If what it did opened
     // something (Later's choices, a menu), the button lets go and the open thing keeps the
@@ -6304,8 +6341,8 @@
       window.mcOpenItem = alerts.fromApp;
       window.mcPendingOpen = takePendingOpen;
       // The Edit menu's Undo and Redo (mac/src/menu.rs) run these, by key or by click.
-      window.mcUndo = () => undoKey(false);
-      window.mcRedo = () => undoKey(true);
+      window.mcUndo = () => menuUndo(false);
+      window.mcRedo = () => menuUndo(true);
     }
     await pairFromFragment();
     render();

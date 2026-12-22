@@ -44,6 +44,7 @@
 #      Hide ⌘H, Quit ⌘Q, Close Window ⌘W and Minimize ⌘M are still there, and no item takes a
 #      key the page uses; choosing Undo runs the page's undo once (a Done is undone), Redo
 #      does it again; a ⌘Z keydown alone, in the window, runs nothing and is left to the menu.
+#      With text typed in a reply box both are the text's, and the Done stays done.
 #  20. the sound for a message: a message from the agent makes the page call play_sound, which
 #      (probe mode plays nothing) logs the settings' message_sound; "Sound for messages" in the
 #      menu-bar menu turns it off ("sound off"), the prefs file keeps that across a restart of
@@ -475,6 +476,26 @@ sleep 1
 page "($report)('menu redo ' + document.getElementById('flash').innerText.trim());"
 wait_for "^menu redo " 5
 grep -qxF "menu redo Redid Done on $uid" "$log" || fail "the menu's Redo: $(grep '^menu redo ' "$log")"
+# With text typed in a reply box the menu's Undo and Redo are the text's: the words go and come
+# back, and the Done stays done, also when Undo is chosen again with the box already empty.
+page "{ const t = document.querySelector('#card .card-composer textarea'); t.blur(); t.focus(); ($report)('menu text typed ' + document.execCommand('insertText', false, 'typed words') + ' ' + t.value + '|' + (document.activeElement === t)); }"
+wait_for "^menu text typed " 5
+grep -qxF "menu text typed true typed words|true" "$log" || fail "typing in the box: $(grep '^menu text typed ' "$log")"
+box_is() {
+    page "(function w(n) { const v = document.querySelector('#card .card-composer textarea').value; if (v === '$2' || n > 30) ($report)('menu text $1 [' + v + ']'); else setTimeout(() => w(n + 1), 100); })(0);"
+    wait_for "^menu text $1 " 6
+    grep -qxF "menu text $1 [$2]" "$log" || fail "the box after $1: $(grep "^menu text $1 " "$log")"
+}
+choose mc-undo
+box_is undo ""
+choose mc-undo
+sleep 1.5
+[ "$(state_of "$uid")" = done ] || fail "the menu's Undo in an emptied box undid the Done"
+choose mc-redo
+box_is redo "typed words"
+choose mc-undo
+box_is again ""
+[ "$(state_of "$uid")" = done ] || fail "the menu's text undo reached the queue"
 
 # 10. A stream asked for while the hub is not answering (stopped: it accepts, never replies)
 # is registered at once, so a page load ends it; once the hub answers the page has one stream.

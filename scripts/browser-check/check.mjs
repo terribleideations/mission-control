@@ -1116,7 +1116,8 @@ try {
     await toNext();
   }
 
-  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B).
+  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B);
+  // in a text field typed in, both are the text's.
   // Every case drives the page with real keys; the hub's events and items say what happened. ---
   {
     const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
@@ -1180,8 +1181,13 @@ try {
     await sawFlash('Undid Done on ' + a1);
     ok('UN a redone action goes back on the stack: ⌘Z undoes it again', await becomes(a1, 'open'), stateOf(a1));
 
-    // ⌘Z with text in the reply box (typed, so the browser has a text undo): the action is
-    // undone and the text stays. Also from search and from Add's title.
+    // In a text field the user has typed in, ⌘Z and ⇧⌘Z are the text's, and never reach the
+    // queue: a reply box, search and Add's title. `TZ` carries the editing command the Mac gives
+    // the key (Chrome runs it only if the page leaves the keydown alone).
+    const TZ = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90, commands: ['undo'] });
+    const TSZ = () => key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90, commands: ['redo'] });
+    const CZ = (shift) => key('z', shift ? 10 : 2, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const cardBox = () => js(`document.querySelector('#card .card-composer textarea').value`);
     const t1 = unAdd('Undo: started from a card');
     const t2 = unAdd('Undo: the box with words');
     await unOpen(t1);
@@ -1189,32 +1195,68 @@ try {
     await becomes(t1, 'doing');
     await unOpen(t2);
     await js(`document.querySelector('#card .card-composer textarea').focus()`);
-    await send('Input.insertText', { text: 'Keep these words' });
+    await send('Input.insertText', { text: 'Typed words' });
+    let nT = sent().length;
+    await TZ();
+    await waitFor('the words undone', async () => (await cardBox()) === '');
+    ok('UN ⌘Z in a reply box typed in undoes the typing, not the last action; the saved draft follows', (await still(nT)) && stateOf(t1) === 'doing' && (await boxOf(t2)) === '', { state: stateOf(t1), draft: await boxOf(t2) });
+    await TZ();
+    ok('UN one more ⌘Z, the box empty again, still leaves the queue alone', (await still(nT)) && stateOf(t1) === 'doing' && (await cardBox()) === '', { state: stateOf(t1), box: await cardBox() });
+    await TSZ();
+    await waitFor('the words back', async () => (await cardBox()) === 'Typed words');
+    await CZ(false);
+    await CZ(true);
+    ok('UN ⇧⌘Z there redoes the typing; Ctrl+Z and Ctrl+Shift+Z leave the queue alone too', (await still(nT)) && stateOf(t1) === 'doing' && (await cardBox()) === 'Typed words', { state: stateOf(t1), box: await cardBox() });
+    await js(`(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')); const t = document.activeElement; t.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); })()`);
+    await TZ();
+    await waitFor('the words undone again', async () => (await cardBox()) === '');
+    ok('UN the window going behind and coming back does not hand ⌘Z to the queue', (await still(nT)) && stateOf(t1) === 'doing', stateOf(t1));
+    await TSZ();
+    await waitFor('the words back again', async () => (await boxOf(t2)) === 'Typed words');
+    await blur();
     await Z();
     await sawFlash('Undid Start on ' + t1);
-    ok('UN ⌘Z in a reply box with words in it undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Keep these words', { state: stateOf(t1), box: await boxOf(t2) });
+    ok('UN out of the text field ⌘Z undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Typed words', { state: stateOf(t1), draft: await boxOf(t2) });
+    // A restored draft is not typing; nor is a box the page put the cursor in.
+    await unOpen(t1);
+    await press('start');
+    await becomes(t1, 'doing');
+    await unOpen(t2);
+    const t2At = await focused();
+    await TZ();
+    await sawFlash('Undid Start on ' + t1);
+    ok('UN with the cursor in a box holding a restored draft, not typed in, ⌘Z undoes the last action; the draft stays', t2At === 'card:' + t2 && stateOf(t1) === 'open' && (await boxOf(t2)) === 'Typed words', { at: t2At, state: stateOf(t1), draft: await boxOf(t2) });
     await unOpen(t2);
     await typeInto('#card .card-composer textarea', '');
+    await unOpen(t1);
+    await waitFor('Done on ' + t1, async () => pointerClick('#card .card-composer [data-action=done]'));
+    await becomes(t1, 'done');
+    await waitFor('the next card\'s box', async () => /^card:/.test(await focused()) && (await focused()) !== 'card:' + t1);
+    const nextAt = await focused();
+    await TZ();
+    await sawFlash('Undid Done on ' + t1);
+    ok('UN right after Done, the cursor in the next card\'s untouched box, ⌘Z undoes the Done', await becomes(t1, 'open'), { at: nextAt, state: stateOf(t1) });
+    await unOpen(t2);
     await press('start');
     await becomes(t2, 'doing');
     await js(`document.getElementById('search').focus()`);
     await send('Input.insertText', { text: 'zz' });
-    await Z();
-    await sawFlash('Undid Start on ' + t2);
-    ok('UN ⌘Z in search undoes the last action; the search text stays', stateOf(t2) === 'open' && (await js(`document.getElementById('search').value`)) === 'zz', { state: stateOf(t2), search: await js(`document.getElementById('search').value`) });
-    await typeInto('#search', '');
+    nT = sent().length;
+    await TZ();
+    await waitFor('the search undone', async () => (await js(`document.getElementById('search').value`)) === '');
+    await TZ();
+    ok('UN ⌘Z in search undoes the search text, not the last action', (await still(nT)) && stateOf(t2) === 'doing', stateOf(t2));
     await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
-    await unOpen(t2);
-    await press('start');
-    await becomes(t2, 'doing');
     await pointerClick('#add-fab');
     await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
     await send('Input.insertText', { text: 'Half a title' });
+    await TZ();
+    await waitFor('the title undone', async () => (await js(`document.getElementById('add-title').value`)) === '');
+    await TZ();
+    ok('UN ⌘Z in Add\'s title undoes the title, not the last action', (await still(nT)) && stateOf(t2) === 'doing', stateOf(t2));
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
     await Z();
     await sawFlash('Undid Start on ' + t2);
-    ok('UN ⌘Z in Add\'s title undoes the last action; the title stays', stateOf(t2) === 'open' && (await js(`document.getElementById('add-title').value`)) === 'Half a title', { state: stateOf(t2), title: await js(`document.getElementById('add-title').value`) });
-    await typeInto('#add-title', '');
-    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
 
     // The stops: a sent message, Add, Reopen and Bring to queue are named, nothing is sent, and
     // the next ⌘Z goes on to the action before.
