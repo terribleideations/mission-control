@@ -2071,10 +2071,15 @@ async fn a_reply_on_a_closed_item_with_an_unknown_outcome_is_delivered_and_its_a
         assert_eq!(it["attention"], "outcome-unknown", "{id}");
     }
 
-    // The agent answers each Reply: outcome replied, and the warning is gone.
+    // The agent answers each Reply: outcome replied, and the warning is gone. Both items are
+    // out of the queue, so the answer is a note (slice 19).
     for (i, (item, m)) in replies.iter().enumerate() {
         let body = json!({ "itemId": item, "text": "Checked: it went through." });
-        let (code, out, _) = mc_in(&hub.dir, &["say", "--answers", m], &body.to_string());
+        let (code, out, _) = mc_in(
+            &hub.dir,
+            &["say", "--answers", m, "--note"],
+            &body.to_string(),
+        );
         assert_eq!(code, 0, "{out}");
         assert_eq!(event_row(&hub.dir, m)["outcome"]["kind"], "replied");
         let s = state(&hub, &token).await;
