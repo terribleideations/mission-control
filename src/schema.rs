@@ -427,7 +427,28 @@ pub fn migrations() -> Vec<String> {
         v5(),
         v6(),
         v7(),
+        v8(),
     ]
+}
+
+/// v8 (slice 19, piece 2): the hub's read marks, one per thread: read up to `at`. `thread` is
+/// an item's id, or `general` for the general thread (so it cannot reference items; `mc check`
+/// flags a mark whose item is missing). Additive: no row changes. At the upgrade every thread
+/// starts as read: each thread with messages is marked at its newest message.
+fn v8() -> String {
+    let at = ts("at", true);
+    let updated = ts("updated_at", true);
+    format!(
+        r#"
+CREATE TABLE read_marks (
+    thread        TEXT PRIMARY KEY NOT NULL CHECK (thread = 'general' OR (thread GLOB '[A-Z]-[1-9]*' AND length(thread) <= 32)),
+    {at},
+    {updated}
+) STRICT;
+INSERT INTO read_marks (thread, at, updated_at)
+    SELECT coalesce(item_id, 'general'), max(at), max(at) FROM messages GROUP BY item_id;
+"#
+    )
 }
 
 /// v7 (slice 18, focus mode): the focus blocks, and the event type `focus`.

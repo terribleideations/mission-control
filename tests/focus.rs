@@ -488,7 +488,7 @@ fn a_v6_store_migrates_to_v7_keeping_its_events() {
     let v: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 7);
+    assert_eq!(v, mc::schema::current_version());
     let after: Vec<String> = {
         let mut s = conn
             .prepare("SELECT rowid || ' ' || id || ' ' || payload FROM events ORDER BY rowid")

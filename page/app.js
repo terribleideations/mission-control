@@ -986,7 +986,8 @@
       render();
     },
     // `page` is the newest page. If it does not reach what is loaded (more new messages came
-    // than a page holds), the pages in between are fetched first, so no hole opens.
+    // than a page holds), the pages in between are fetched first, so no hole opens; if they
+    // cannot be, nothing is merged.
     async merge(key, have, page, more) {
       const known = new Set(have.map((m) => m.id));
       let fill = page;
@@ -997,6 +998,10 @@
         fill = (res.body.thread || []).concat(fill);
         gapMore = !!res.body.more;
       }
+      // The pages between could not all be fetched: what is loaded stays as it was, so no
+      // message past the hole shows, or is marked read, before the hole is filled. The next
+      // frame tries again.
+      if (fill.length && gapMore && !fill.some((m) => known.has(m.id))) return have;
       const fresh = new Map(fill.map((m) => [m.id, m]));
       const out = have.map((m) => fresh.get(m.id) || m);
       for (const m of fill) if (!known.has(m.id)) out.push(m);
@@ -1047,12 +1052,120 @@
     return all.find((t) => t.itemId === itemId) || null;
   }
 
-  // Unread, per thread and per device: the agent's messages after the moment this device last
-  // showed the thread (seen:<key>, the thread's lastAt then). /state carries the times of each
+  // Unread (slice 19): the agent's messages after the thread's read mark, which the hub keeps,
+  // one per thread, for every device (`readAt` in /state). /state carries the times of each
   // thread's newest UNREAD_WINDOW messages from the agent, so a count stops there ("20+").
-  // A thread this device never showed counts from seen:base, the newest message when this
-  // device first loaded the page; a first message after that counts.
   const UNREAD_WINDOW = 20;
+
+  // Read marks. A thread on screen in the focused window is marked read up to the newest
+  // message the page had on screen, through POST /events type `read`; the hub keeps the later
+  // of its mark and the one sent, never later than its now. `sent` holds what this page sent
+  // (or keeps for a thread the hub no longer has) that /state may not show yet, so a count
+  // never flickers back. A send the hub could not take (unreachable, a 5xx or a 408) is sent
+  // again after a pause, but only if the thread is still on screen in
+  // the focused window; a refusal (401, 403, 409, 400) is not, and what was sent is forgotten.
+  // On 200 the page counts from the mark the hub stored.
+  const READ_RETRY_MS = [1000, 2000, 5000, 10000, 30000];
+  const reads = {
+    sent: {}, // key -> the time sent or kept
+    flight: {}, // key -> the time on its way
+    tries: {}, // key -> sends in a row the hub could not take
+    timer: {}, // key -> the pending resend
+    // key -> {at, readAt}: a time not to send again (or any earlier one), with the thread's
+    // readAt then. Set when the hub refused it (a 409 or 400) or stored an earlier mark (its
+    // clock behind). Cleared when the thread is opened again (readFor), or when a frame shows a
+    // later readAt than then.
+    held: {},
+    onScreen: null, // the thread markShown last found on screen
+    // The thread's mark: the later of the hub's and this page's.
+    mark(key, t) {
+      const hub = (t && t.readAt) || '';
+      const mine = reads.sent[key] || '';
+      return hub > mine ? hub : mine;
+    },
+    // Marks `key` read up to `at` if that is later than its mark.
+    send(key, at) {
+      const t = summary(key);
+      const h = reads.held[key];
+      if (h && t && (t.readAt || '') > h.readAt) delete reads.held[key];
+      if (!at || at <= reads.mark(key, t) || (reads.held[key] && at <= reads.held[key].at)) return;
+      // Not paired or refused: nothing is sent, and nothing is kept, so it is sent once paired.
+      if (!api.paired() || locked()) return;
+      reads.sent[key] = at;
+      reads.post(key);
+    },
+    // Holds `at` back for `key` (see held).
+    hold(key, at) {
+      const t = summary(key);
+      reads.held[key] = { at: at, readAt: (t && t.readAt) || '' };
+    },
+    // markShown found `key` on screen: a thread opened again may send what was held back.
+    shown(key) {
+      if (key !== reads.onScreen) delete reads.held[key];
+      reads.onScreen = key;
+    },
+    // Forgets what this page sent for `key`.
+    drop(key) {
+      delete reads.sent[key];
+      delete reads.tries[key];
+    },
+    // Keeps a mark on this page only (a thread the hub no longer has).
+    keep(key, at) {
+      if (at && at > (reads.sent[key] || '')) reads.sent[key] = at;
+    },
+    post(key) {
+      const at = reads.sent[key];
+      if (!at || reads.flight[key] || reads.timer[key]) return;
+      reads.flight[key] = at;
+      const body = { id: newEventId(), type: 'read', payload: { at: at } };
+      if (key !== GENERAL) body.itemId = key;
+      const again = () => {
+        const n = reads.tries[key] || 0;
+        reads.tries[key] = n + 1;
+        reads.timer[key] = setTimeout(() => {
+          delete reads.timer[key];
+          // Sent again only if it is still read now: paired, and the thread on screen in the
+          // focused window. Otherwise nothing is kept, so the count shows what the hub has, and
+          // the thread is marked when it is next on screen.
+          if (!api.paired() || locked() || !reading(key)) {
+            reads.drop(key);
+            return render();
+          }
+          reads.post(key);
+        }, READ_RETRY_MS[Math.min(n, READ_RETRY_MS.length - 1)]);
+      };
+      api.post('/events', body).then(
+        (res) => {
+          delete reads.flight[key];
+          if (res.status >= 500 || res.status === 408) return again();
+          if (res.status !== 200) {
+            // A refusal: nothing is kept, so the count is the hub's, and this time is not sent
+            // again (each render would, while the thread stays on screen).
+            reads.drop(key);
+            reads.hold(key, at);
+            if (res.status === 401) return unpaired();
+            if (res.status === 403) return refused(res);
+            return render();
+          }
+          delete reads.tries[key];
+          // A later time came while this one was on its way: send that.
+          if (reads.sent[key] > at) return reads.post(key);
+          // The mark as the hub stored it (it may be clamped to its now, or later from another
+          // device): the page counts from that, not from what it sent.
+          const stored = res.body && res.body.read && res.body.read.at;
+          if (stored && stored !== at) {
+            if (stored < at) reads.hold(key, at);
+            reads.sent[key] = stored;
+            render();
+          }
+        },
+        () => {
+          delete reads.flight[key];
+          again();
+        }
+      );
+    },
+  };
 
   function unreadCount(key) {
     const t = summary(key);
@@ -1061,7 +1174,7 @@
 
   // Thread summary `t`'s unread count (its key given).
   function unreadIn(t, key) {
-    const since = stored('seen:' + key) || stored('seen:base') || '';
+    const since = reads.mark(key, t);
     return (t.agentAts || []).filter((at) => at > since).length;
   }
 
@@ -1094,14 +1207,11 @@
     return n ? ', ' + countText(n, n >= UNREAD_WINDOW) + ' new from ' + AGENT : '';
   }
 
-  // `shownAt`: for the open card only, the newest message its loaded thread shows. The thread
-  // fetch can show a message before a state frame carries it; if the item then closes before
-  // that frame, the summary's lastAt alone would leave a message the user saw counted unread.
-  function markSeen(key, shownAt) {
-    const t = summary(key);
-    let at = t ? t.lastAt : '';
-    if (shownAt && shownAt > at) at = shownAt;
-    if (at && (stored('seen:' + key) || '') < at) store('seen:' + key, at);
+  // Marks a thread read up to the newest message its loaded thread shows, never the summary's
+  // lastAt: a frame can announce a message whose thread fetch then fails, and that message was
+  // never on screen. (The fetch can also show a message before any frame carries it.)
+  function markSeen(key) {
+    reads.send(key, newestShown(key));
   }
 
   // The newest message in an item's loaded thread, or ''.
@@ -1115,42 +1225,43 @@
     return document.visibilityState === 'visible' && document.hasFocus();
   }
 
-  // The threads that had a row in the list (General, the queue, Later, Waiting and the closed
-  // rows shown), for the once-per-device marking in markShown (seen:rows) only. Since slice 12
-  // the title counts every unread thread, as the Unread chip does (unreadThreads).
-  function rowKeys() {
-    const s = app.state;
-    if (!s) return [GENERAL];
-    return [GENERAL]
-      .concat(s.queue.map((it) => it.id))
-      .concat(s.deferred.map((it) => it.id))
-      .concat((s.waiting || []).map((it) => it.id))
-      .concat(shownClosed().map((it) => it.id));
+  // The per-device marks before slice 19 (seen:<key>, seen:base, seen:rows) are retired:
+  // removed once on load, and never written again.
+  function dropDeviceMarks() {
+    try {
+      const old = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('seen:')) old.push(k);
+      }
+      for (const k of old) localStorage.removeItem(k);
+    } catch (e) {
+      /* storage unavailable */
+    }
+  }
+
+  // The thread on screen, or null: General on Chat, the open card's on Next. None while a doc
+  // or a full-size picture covers the pane (docView), or on the narrow list.
+  function threadOnScreen() {
+    if (!app.state || !paneShown() || docView.isOpen()) return null;
+    if (app.screen === 'chat') return GENERAL;
+    const cur = app.screen === 'next' ? current() : null;
+    return cur ? cur.id : null;
+  }
+
+  // Whether `key` is read now: on screen, in the focused window.
+  function reading(key) {
+    return watching() && threadOnScreen() === key;
   }
 
   function markShown() {
     if (!app.state) return;
-    if (stored('seen:base') === null) {
-      const newest = (app.state.threads || []).reduce((m, t) => (t.lastAt > m ? t.lastAt : m), '');
-      store('seen:base', newest || '0');
-    }
-    // Once per device (seen:rows): every item thread without a row in the list counts as seen,
-    // so no old count comes back when it later shows (Show all). Before this, a message after an
-    // item closed could hold the total up for good.
-    if (stored('seen:rows') === null) {
-      const rows = new Set(rowKeys());
-      for (const t of app.state.threads || []) {
-        if (t.itemId !== null && !rows.has(t.itemId)) markSeen(t.itemId);
-      }
-      store('seen:rows', '1');
-    }
-    if (!watching() || !paneShown()) return;
-    if (app.screen === 'chat') markSeen(GENERAL);
-    const cur = app.screen === 'next' ? current() : null;
-    if (!cur) return;
+    const key = threadOnScreen();
+    reads.shown(key);
+    if (!key || !watching()) return;
     // Under Unread the card being read keeps its row until another opens.
-    if (app.filter === 'unread') app.unreadHold = cur.id;
-    markSeen(cur.id, newestShown(cur.id));
+    if (key !== GENERAL && app.filter === 'unread') app.unreadHold = key;
+    markSeen(key);
   }
 
   // The sound for a message from the agent (slice 12), in the Mac window only: after each new
@@ -1435,8 +1546,7 @@
             if (res.status === 200 && res.body.item) app.extra[id] = res.body.item;
             else if (res.status === 404) {
               const now = summary(id);
-              const at = now && (now.agentAts || [])[0];
-              if (at && (stored('seen:' + id) || '') < at) store('seen:' + id, at);
+              reads.keep(id, now && (now.agentAts || [])[0]);
             } else return;
             render();
           },
@@ -6189,6 +6299,7 @@
     // A reload on the card screen starts from the list: the entry it left no longer leads anywhere.
     if (history.state && (history.state.mc === 'card' || history.state.mc === 'doc')) history.replaceState(null, '');
     bindStatic();
+    dropDeviceMarks();
     if (inWindow()) {
       window.mcOpenItem = alerts.fromApp;
       window.mcPendingOpen = takePendingOpen;

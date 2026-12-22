@@ -461,6 +461,7 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
 
     // Focus blocks (slice 18).
     p.extend(crate::focus::problems(conn)?);
+    p.extend(crate::reads::problems(conn)?);
 
     // Messages.
     for r in &load(conn, "messages")? {
@@ -573,6 +574,12 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
                 ("used_at", false),
             ],
         );
+    }
+
+    // Read marks (slice 19); a mark whose item is missing is [`crate::reads::problems`]'.
+    for r in &load(conn, "read_marks")? {
+        let who = format!("read mark {}", r.s("thread").unwrap_or_default());
+        check_times(p, &who, r, &[("at", true), ("updated_at", true)]);
     }
 
     // Settings.

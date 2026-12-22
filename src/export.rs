@@ -37,5 +37,6 @@ pub fn export(conn: &Connection) -> Result<Value> {
             .iter()
             .map(crate::focus::Block::to_export)
             .collect::<Vec<_>>(),
+        "readMarks": crate::reads::export(conn)?,
     }))
 }

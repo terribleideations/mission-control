@@ -1425,7 +1425,14 @@ async fn events(
     body: Bytes,
 ) -> Response {
     let device = caller.device();
-    let input = match body_json(&body).and_then(actions::read_event) {
+    let body = match body_json(&body) {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
+    };
+    if crate::reads::is_read(&body) {
+        return read_mark(hub, caller, body).await;
+    }
+    let input = match actions::read_event(body) {
         Ok(i) => i,
         Err(e) => return error_response(e),
     };
@@ -1499,6 +1506,38 @@ async fn events(
 }
 
 /// The session was revoked after the guard let the request in.
+/// `POST /events` type `read` (slice 19): moves a thread's read mark ([`crate::reads`]).
+/// 200 `{read: {itemId, at}}`, the mark as stored; 409 `{refused, reason, item: null}` for an
+/// unknown item; 400 a bad body. Not an event: nothing for the agent, no device recorded, and
+/// nothing written when the mark would not move. A move changes `data_version`, so every open
+/// page gets a frame with the new `readAt`.
+async fn read_mark(hub: Arc<Hub>, caller: Caller, body: Value) -> Response {
+    let input = match crate::reads::read_input(body) {
+        Ok(i) => i,
+        Err(e) => return error_response(e),
+    };
+    let r = hub
+        .write(move |tx, now| {
+            if !caller.live(tx)? {
+                return Ok((None, false));
+            }
+            let m = crate::reads::mark(tx, now, &input)?;
+            let commit = matches!(m, crate::reads::Marked::Mark { moved: true, .. });
+            Ok((Some(m), commit))
+        })
+        .await;
+    match r {
+        Ok(Some(m @ crate::reads::Marked::Mark { .. })) => {
+            json_response(StatusCode::OK, &m.to_json())
+        }
+        Ok(Some(m @ crate::reads::Marked::Unknown(_))) => {
+            json_response(StatusCode::CONFLICT, &m.to_json())
+        }
+        Ok(None) => revoked(),
+        Err(e) => error_response(e),
+    }
+}
+
 fn revoked() -> Response {
     json_response(
         StatusCode::UNAUTHORIZED,

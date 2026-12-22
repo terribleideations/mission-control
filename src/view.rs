@@ -27,9 +27,9 @@
 //! }
 //!
 //! ThreadSummary: { itemId, title, kind, state (null for the general thread), count, lastAt,
-//! lastFrom, agentAts }. `agentAts` holds the times of the thread's newest
-//! [`UNREAD_WINDOW`] messages from the agent, newest first: the page counts those after the
-//! moment it last showed the thread. The page fetches a whole thread with `GET /items/:id` or
+//! lastFrom, agentAts, readAt }. `agentAts` holds the times of the thread's newest
+//! [`UNREAD_WINDOW`] messages from the agent, newest first; `readAt` is the thread's read mark
+//! ([`crate::reads`]), or null: every device counts the `agentAts` after it. The page fetches a whole thread with `GET /items/:id` or
 //! `GET /general`.
 //! ```
 //!
@@ -245,6 +245,8 @@ pub struct ThreadSummary {
     pub last_at: Timestamp,
     pub last_from: MessageFrom,
     pub agent_ats: Vec<Timestamp>,
+    /// The thread's read mark, kept by the hub (slice 19); null when it has none.
+    pub read_at: Option<Timestamp>,
 }
 
 /// How many of a thread's newest the agent message times `/state` carries. An unread count
@@ -272,6 +274,7 @@ pub fn threads(conn: &Connection) -> Result<Vec<ThreadSummary>> {
             last_at: r.get(5)?,
             last_from: r.get(6)?,
             agent_ats: Vec::new(),
+            read_at: None,
         })
     })?;
     let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -288,8 +291,11 @@ pub fn threads(conn: &Connection) -> Result<Vec<ThreadSummary>> {
         let (item, at): (Option<String>, Timestamp) = row?;
         recent.entry(item).or_default().push(at);
     }
+    let mut marks: std::collections::HashMap<Option<String>, Timestamp> =
+        crate::reads::all(conn)?.into_iter().collect();
     for t in &mut out {
         t.agent_ats = recent.remove(&t.item_id).unwrap_or_default();
+        t.read_at = marks.remove(&t.item_id);
     }
     Ok(out)
 }

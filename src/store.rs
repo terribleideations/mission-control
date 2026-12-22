@@ -367,6 +367,7 @@ pub const TABLES: &[&str] = &[
     "pair_codes",
     "settings",
     "focus_blocks",
+    "read_marks",
 ];
 
 /// What is wrong with the store's structure: schema version and tables. Empty when sound.
