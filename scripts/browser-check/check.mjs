@@ -5277,7 +5277,9 @@ try {
     await typeInto('#search', 'RS13');
     const prioOrder = await rsShown();
     await click('#sorts [data-sort=recent]');
-    await waitFor('the recent order', async () => (await rsShown()).length === 8 && (await rsShown())[0] === rsQ2);
+    // The whole order, not just the first row: queue two's own say already puts it first in a
+    // frame from before queue one's say and the reply, and the poller can deliver those late.
+    await waitFor('the recent order', async () => JSON.stringify(await rsShown()) === JSON.stringify([rsQ2, rsQ1, rsC, rsW, rsT, rsN, rsWN, rsQC]));
     const rView = {
       order: await rsShown(),
       pressed: await js(`[...document.querySelectorAll('#sorts button')].map((b) => b.dataset.sort + ':' + b.getAttribute('aria-pressed')).join()`),
