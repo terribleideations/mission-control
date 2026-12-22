@@ -377,12 +377,13 @@ fn a_v3_store_gains_the_column_and_keeps_its_messages() {
     let (_tmp, dir) = store_with_item();
     assert_eq!(say(&dir, &[], None, &json!({ "text": "Before." })).0, 0);
     {
-        // Back to v3's shape for what v4 to v7 change: no images, items.ranked again, the
+        // Back to v3's shape for what v4 to v8 change: no images, items.ranked again, the
         // agent's value as it was (`gilfoyle`), in the rows and in the tables' CHECKs, and no
-        // focus blocks, so the store is sound as a v3 store was.
+        // focus blocks or read marks, so the store is sound as a v3 store was.
         let conn = rusqlite::Connection::open(dir.join("mc.db")).unwrap();
         conn.execute_batch(
             "DROP TABLE focus_blocks; \
+             DROP TABLE read_marks; \
              ALTER TABLE messages DROP COLUMN images; \
              ALTER TABLE items ADD COLUMN ranked INTEGER NOT NULL DEFAULT 1; \
              PRAGMA ignore_check_constraints = ON; \
