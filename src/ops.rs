@@ -1151,6 +1151,8 @@ pub fn prune(conn: &Connection, now: Timestamp, apply: bool) -> Result<Value> {
             // The item names its own last event; clear that first so the events can go.
             conn.execute("UPDATE items SET state_event = NULL WHERE id = ?1", [id])?;
             conn.execute("DELETE FROM messages WHERE item_id = ?1", [id])?;
+            // Its thread's read mark (slice 19) goes with its messages.
+            conn.execute("DELETE FROM read_marks WHERE thread = ?1", [id])?;
         }
         for id in &doomed {
             conn.execute("DELETE FROM events WHERE item_id = ?1", [id])?;

@@ -383,3 +383,68 @@ fn check_names_a_mark_whose_item_is_missing() {
         "{out}"
     );
 }
+
+#[test]
+fn prune_takes_a_pruned_items_read_mark_with_it() {
+    let (_t, dir) = fresh();
+    Store::open(&dir)
+        .unwrap()
+        .write(|tx, _| {
+            item("D-1", Kind::Do, State::Done, 1, "2026-01-01T10:00:00Z").insert(tx)?;
+            item("D-2", Kind::Do, State::Open, 1, "2026-01-01T10:00:00Z").insert(tx)?;
+            mc::store::set_setting(tx, mc::schema::keys::ITEM_SEQ, &json!(2))?;
+            say(tx, &[("a", Some("D-1"), true, 0), ("b", Some("D-2"), true, 1)]);
+            Ok(())
+        })
+        .unwrap();
+    let old = mc::clock::Timestamp::now()
+        .minus(time::Duration::days(mc::ops::PRUNE_DAYS + 10))
+        .to_string();
+    let c = rusqlite::Connection::open(dir.join("mc.db")).unwrap();
+    c.execute(
+        "UPDATE items SET closed_at = ?1 WHERE id = 'D-1'",
+        [&old],
+    )
+    .unwrap();
+    for t in ["D-1", "D-2"] {
+        c.execute(
+            "INSERT INTO read_marks (thread, at, updated_at) VALUES (?1, ?2, ?2)",
+            [t, &at(1)],
+        )
+        .unwrap();
+    }
+    drop(c);
+    let (code, out) = mc(&dir, &["prune"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["items"], json!(["D-1"]));
+    assert_eq!(
+        export(&dir)["readMarks"],
+        json!([{ "thread": "D-2", "at": at(1) }])
+    );
+    let (code, out) = mc(&dir, &["check"]);
+    assert_eq!((code, out.clone()), (0, json!({ "ok": true })), "{out}");
+}
+
+#[test]
+fn check_names_a_mark_whose_times_are_not_stored_utc() {
+    let (_t, dir) = fresh();
+    let c = rusqlite::Connection::open(dir.join("mc.db")).unwrap();
+    c.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    c.execute(
+        "INSERT INTO read_marks (thread, at, updated_at) VALUES ('general', 'yesterday', ?1)",
+        [at(0)],
+    )
+    .unwrap();
+    drop(c);
+    let (code, out) = mc(&dir, &["check"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        out["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "read mark general: at is not a stored UTC time"),
+        "{out}"
+    );
+}

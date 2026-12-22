@@ -576,6 +576,12 @@ fn check_inner(conn: &Connection, hosts: &[String], p: &mut Vec<String>) -> crat
         );
     }
 
+    // Read marks (slice 19); a mark whose item is missing is [`crate::reads::problems`]'.
+    for r in &load(conn, "read_marks")? {
+        let who = format!("read mark {}", r.s("thread").unwrap_or_default());
+        check_times(p, &who, r, &[("at", true), ("updated_at", true)]);
+    }
+
     // Settings.
     for r in &load(conn, "settings")? {
         let key = r.s("key").unwrap_or_default();
