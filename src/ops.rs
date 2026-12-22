@@ -1208,14 +1208,16 @@ pub fn block(conn: &Connection, now: Timestamp, id: &str, by: &str) -> Result<Va
 // mc item show (a read)
 
 /// One item with its whole thread and its events that are not closed.
-/// `mc say` input: `{itemId?, text, relayedFrom?}`, and the pictures `mc say --image` stored
-/// (names in `uploads/`; never read from the JSON: only `mc` makes them).
+/// `mc say` input: `{itemId?, text, relayedFrom?}`, the pictures `mc say --image` stored
+/// (names in `uploads/`; never read from the JSON: only `mc` makes them), and `--note`.
 #[derive(Debug, Clone)]
 pub struct SayInput {
     pub item_id: Option<String>,
     pub text: String,
     pub relayed_from: Option<String>,
     pub images: Vec<String>,
+    /// `--note`: the message asks nothing of the user.
+    pub note: bool,
 }
 
 pub fn read_say(v: Value) -> Result<SayInput> {
@@ -1228,29 +1230,198 @@ pub fn read_say(v: Value) -> Result<SayInput> {
     let relayed_from: Option<String> = o.take("relayedFrom")?;
     o.finish()?;
     validate::text("text", &text, validate::TEXT_MAX, true)?;
+    // As `validate::message` checks it, but here, before any picture is copied.
+    if let Some(r) = &relayed_from {
+        validate::one_line("relayedFrom", r, validate::SOURCE_MAX, true)?;
+    }
     Ok(SayInput {
         item_id,
         text,
         relayed_from,
         images: Vec::new(),
+        note: false,
     })
 }
 
-/// `mc say`: appends the agent's message to an item's thread or the general thread. With
-/// `answers`, the event (open, in the same thread) closes as `replied` in the same
-/// transaction; a closed one is exit 4 with nothing saved.
+/// Non-queue states (done, dropped, withdrawn, decided, waiting): a plain message in the
+/// thread can go unseen, so `mc say` there needs the item back first or `--note`. The queue
+/// (open, doing, deferred) and General take a plain message and refuse `--note`.
+fn say_needs_return(s: State) -> bool {
+    matches!(
+        s,
+        State::Done | State::Dropped | State::Withdrawn | State::Decided | State::Waiting
+    )
+}
+
+/// How to bring `id` back to the queue, as the refusals name it.
+fn bring_back(id: &str) -> String {
+    format!(
+        "mc item close {id} with {{state:\"open\",reason}}, or mc item promote {id} with \
+         {{reason}} (and {{why}} if it has none) for waiting and {{ask}} for decided"
+    )
+}
+
+/// The refusal of a plain `mc say` into `id`, which is in non-queue `state`.
+fn say_refusal(id: &str, state: State) -> String {
+    format!(
+        "{id} is {state}: a plain message here can go unseen. Either bring it back first ({}), \
+         or send it as a note (mc say --note): a note asks nothing of him, so no question mark.",
+        bring_back(id)
+    )
+}
+
+/// What may follow a "?" in a URL without making it a question.
+fn continues_a_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '=' | '&' | '%' | '_' | '/' | '-' | '+' | '#')
+}
+
+/// What code becomes before the question check: edges that are not word characters, so a
+/// "?" right before or after code still counts.
+const CODE_WORD: &str = "[code]";
+
+/// `text` with its code replaced by [`CODE_WORD`], so nothing inside code is read as a
+/// question. Code is what the page shows as code (page/app.js `messageParts`, `inlineParts`),
+/// with CommonMark's run-length rule where the page has none:
+/// - A fence is a line of 3 or more backticks (up to 3 spaces before, then an info string with
+///   no backtick); it closes at a line of at least as many backticks alone, or runs to the end.
+/// - Outside fences, a run of n backticks opens an inline span that closes at the next run of
+///   exactly n on the same line; a run with no partner stays as typed.
+fn without_code(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut fence: Option<usize> = None;
+    for line in text.split('\n') {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        let run = rest.bytes().take_while(|&b| b == b'`').count();
+        if let Some(n) = fence {
+            if indent <= 3 && run >= n && rest[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if indent <= 3 && run >= 3 && !rest[run..].contains('`') {
+            fence = Some(run);
+            out.push(CODE_WORD.to_string());
+            continue;
+        }
+        out.push(spans_without_code(line));
+    }
+    out.join("\n")
+}
+
+/// One line with each inline code span replaced by [`CODE_WORD`]: a run of n backticks up
+/// to the next run of exactly n.
+fn spans_without_code(line: &str) -> String {
+    // The run of backticks starting at `i`, as its end.
+    let run_end = |i: usize| i + line[i..].bytes().take_while(|&b| b == b'`').count();
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(k) = line[i..].find('`') {
+        let start = i + k;
+        let end = run_end(start);
+        let n = end - start;
+        let mut j = end;
+        let mut close = None;
+        while let Some(k) = line[j..].find('`') {
+            let s = j + k;
+            let e = run_end(s);
+            if e - s == n {
+                close = Some(e);
+                break;
+            }
+            j = e;
+        }
+        match close {
+            Some(e) => {
+                out.push_str(&line[last..start]);
+                out.push_str(CODE_WORD);
+                last = e;
+                i = e;
+            }
+            None => i = end,
+        }
+    }
+    out.push_str(&line[last..]);
+    out
+}
+
+/// Whether `text` asks something. Code is dropped first ([`without_code`]); then a "?" counts
+/// when the character before it is anything but whitespace or an opening bracket `( [ {` (so
+/// not at the very start), and the character after it is not a letter, digit or URL character
+/// (`= & % _ / - + #`), or there is none. So "why?", "revert that?!", "Merge it (after CI)?"
+/// and "Should I revert `abc123`?" ask; `x ? a : b`, `WHERE id = ?`, "`user?.name`" and a
+/// link's query (`/pull/12?tab=files`) do not.
+pub fn asks_a_question(text: &str) -> bool {
+    let chars: Vec<char> = without_code(text).chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| {
+        c == '?'
+            && i > 0
+            && !chars[i - 1].is_whitespace()
+            && !matches!(chars[i - 1], '(' | '[' | '{')
+            && chars.get(i + 1).is_none_or(|&n| !continues_a_word(n))
+    })
+}
+
+/// `mc say`'s checks, read-only, in order, so `mc say` can run them before it copies any
+/// picture (and again in its write): the item exists (exit 2, field `itemId`); the answered
+/// event is open (exit 4) and in this thread (exit 2, field `answers`); then slice 19, with no
+/// exception for `--answers` or relayed messages. In a non-queue thread ([`say_needs_return`])
+/// a plain message is refused (exit 2, field `itemId`, the item as it is; [`say_refusal`]) and
+/// a `--note` that asks something ([`asks_a_question`]) is exit 2, field `text`. In the queue
+/// or General, `--note` is refused (exit 2, field `note`).
+pub fn say_check(
+    conn: &Connection,
+    now: Timestamp,
+    input: &SayInput,
+    answers: Option<&str>,
+) -> Result<()> {
+    let item = match &input.item_id {
+        Some(id) => Some(load(conn, id, "itemId")?),
+        None => None,
+    };
+    if let Some(e) = answers {
+        crate::channel::open_answer_in(conn, e, input.item_id.as_deref())?;
+    }
+    let out_of_queue = item
+        .as_ref()
+        .map(|it| (it, it.state_at(now)))
+        .filter(|(_, s)| say_needs_return(*s));
+    match (out_of_queue, input.note) {
+        (Some((it, state)), false) => Err(Error::Refused {
+            error: say_refusal(&it.id, state),
+            field: "itemId".into(),
+            current: item_json(it),
+        }),
+        (Some((it, _)), true) if asks_a_question(&input.text) => Err(Error::rejected(
+            format!(
+                "a note asks nothing of him, so no question mark; to ask, bring {} back first \
+                 ({})",
+                it.id,
+                bring_back(&it.id)
+            ),
+            "text",
+        )),
+        (None, true) => {
+            let id = input.item_id.as_deref().unwrap_or("General");
+            Err(Error::rejected(
+                format!("{id} is in the queue; send it plain."),
+                "note",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `mc say`: appends the agent's message to an item's thread or the general thread, after
+/// [`say_check`]. With `answers`, the event closes as `replied` in the same transaction.
 pub fn say(
     conn: &Connection,
     now: Timestamp,
     input: SayInput,
     answers: Option<&str>,
 ) -> Result<Value> {
-    if let Some(id) = &input.item_id {
-        load(conn, id, "itemId")?;
-    }
-    if let Some(e) = answers {
-        crate::channel::open_answer_in(conn, e, input.item_id.as_deref())?;
-    }
+    say_check(conn, now, &input, answers)?;
     let m = Message {
         id: new_message_id(),
         at: now,

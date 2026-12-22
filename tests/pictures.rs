@@ -297,8 +297,16 @@ fn a_picture_needs_words_and_a_clean_text() {
 }
 
 #[test]
-fn when_the_message_is_refused_its_copies_are_left_to_the_sweep() {
+fn a_refused_say_copies_no_picture() {
     let (_tmp, dir) = store_with_item();
+    let mut store = mc::Store::open(&dir).unwrap();
+    store
+        .write(|tx, _| {
+            item("D-2", Kind::Do, State::Done, 1, "2026-12-01T10:00:00Z").insert(tx)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
     let (_src, paths) = sources();
     let before = export(&dir);
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
@@ -312,13 +320,36 @@ fn when_the_message_is_refused_its_copies_are_left_to_the_sweep() {
     assert_eq!(code, 2, "{out}");
     let (code, out) = say(&dir, &refs, Some("ev-nope"), &json!({ "text": "Here." }));
     assert_ne!(code, 0, "{out}");
-    assert_eq!(export(&dir), before);
-    // Nothing deletes from uploads/ on a refusal: the copies wait for the 7-day sweep.
-    let left = uploaded(&dir);
-    assert_eq!(left.len(), 2 * paths.len(), "{left:?}");
-    let later = mc::clock::Timestamp::now().plus(time::Duration::days(8));
-    assert_eq!(uploads::purge(&dir, later), left.len());
+    // Slice 19: a plain say on a done item, and a note in General.
+    let (code, out) = say(
+        &dir,
+        &refs,
+        None,
+        &json!({ "itemId": "D-2", "text": "Here." }),
+    );
+    assert_eq!((code, out["field"].as_str()), (2, Some("itemId")), "{out}");
+    let p = paths[0].to_str().unwrap();
+    let (code, out, _) = mc_in(
+        &dir,
+        &["say", "--note", "--image", p],
+        &json!({ "text": "Here." }).to_string(),
+    );
+    assert_eq!((code, out["field"].as_str()), (2, Some("note")), "{out}");
+    // A blank relayedFrom.
+    let (code, out) = say(
+        &dir,
+        &refs,
+        None,
+        &json!({ "text": "Here.", "relayedFrom": "" }),
+    );
+    assert_eq!(
+        (code, out["field"].as_str()),
+        (2, Some("relayedFrom")),
+        "{out}"
+    );
+    // Every check runs before a picture is copied: nothing in uploads/, nothing saved.
     assert_eq!(uploaded(&dir), Vec::<String>::new());
+    assert_eq!(export(&dir), before);
 }
 
 #[test]

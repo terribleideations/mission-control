@@ -276,10 +276,11 @@ async fn an_old_decide_cannot_finish_a_newer_decision() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["item"]["receipt"], "did B");
     assert_eq!(out["answered"]["id"], json!(b));
-    // A Reply answered later is still fine: ordinary replies outlive state changes.
+    // A Reply answered later is still fine: ordinary replies outlive state changes. Q-1 is
+    // done now, so the answer is a --note (it asks nothing).
     let (code, out, _) = mc_in(
         &hub.dir,
-        &["say", "--answers", &a],
+        &["say", "--answers", &a, "--note"],
         &json!({ "itemId": "Q-1", "text": "A was overtaken by B." }).to_string(),
     );
     assert_eq!(code, 0, "{out}");

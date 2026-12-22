@@ -656,7 +656,7 @@ try {
   await waitFor('card ' + expected, async () => (await card()) === expected);
 
   // --- 17: receipt on the card; link host in any case -------------------------------------------
-  run(['say'], JSON.stringify({ itemId: 'D-3', text: 'Tidied.' }));
+  run(['say', '--note'], JSON.stringify({ itemId: 'D-3', text: 'Tidied.' }));
   // A closed item's row in Recently closed shows its unread count, like a queue row.
   await waitFor('D-3 closed badge', async () => (await rowBadge('D-3')) === '1');
   ok('17 a closed item\'s row shows its unread badge', (await rowBadge('D-3')) === '1', await rowBadge('D-3'));
@@ -2061,7 +2061,7 @@ try {
   // An item closes, then the agent posts in its thread: its closed row counts it.
   const wItem = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'Closed then posted', why: 'closed unread', urgency: { level: 'whenever' } })).item.id;
   run(['item', 'close', wItem], JSON.stringify({ state: 'done', receipt: 'Closed first' }));
-  run(['say'], JSON.stringify({ itemId: wItem, text: 'After the close' }));
+  run(['say', '--note'], JSON.stringify({ itemId: wItem, text: 'After the close' }));
   await waitFor('closed row badge', async () => (await rowBadge(wItem)) === '1');
   ok('W a post after the close: the closed row shows 1', (await rowBadge(wItem)) === '1', await rowBadge(wItem));
   ok('W the title counts it, General\'s badge does not', (await tCount()) === 1 && (await gBadge()) === null, { title: await title(), general: await gBadge() });
@@ -2082,10 +2082,10 @@ try {
     run(['item', 'close', lastFiller], JSON.stringify({ state: 'done', receipt: 'Done ' + i }));
   }
   await waitFor('the five listed', async () => (await listedIds())[0] === lastFiller);
-  run(['say'], JSON.stringify({ itemId: qItem, text: 'Blocked on something' }));
-  run(['say'], JSON.stringify({ itemId: qItem, text: 'Done after all' }));
+  run(['say', '--note'], JSON.stringify({ itemId: qItem, text: 'Blocked on something' }));
+  run(['say', '--note'], JSON.stringify({ itemId: qItem, text: 'Done after all' }));
   const sentinel = lastFiller;
-  run(['say'], JSON.stringify({ itemId: sentinel, text: 'Sentinel' }));
+  run(['say', '--note'], JSON.stringify({ itemId: sentinel, text: 'Sentinel' }));
   await waitFor('sentinel badge', async () => (await rowBadge(sentinel)) === '1');
   await waitFor('the title counts both', async () => (await tCount()) === 3);
   ok('W two posts in a closed item past the shown 5: no row, and the title counts them with the shown row (3)', (await rowBadge(qItem)) === null && (await tCount()) === 3, { q: await rowBadge(qItem), title: await title(), listed: await listedIds() });
@@ -2104,7 +2104,7 @@ try {
   ok('W the latest 5 again: no row, and the title still counts it (2)', (await tCount()) === 2, await title());
   // A reload (slice 19): the counts come from the hub's marks, nothing from this device. The
   // item past the shown 5 still counts until it is opened; the old per-device marks are gone.
-  run(['say'], JSON.stringify({ itemId: sentinel, text: 'Sentinel again' }));
+  run(['say', '--note'], JSON.stringify({ itemId: sentinel, text: 'Sentinel again' }));
   await waitFor('sentinel again', async () => (await rowBadge(sentinel)) === '1');
   await js(`localStorage.setItem('seen:' + ${JSON.stringify(qItem)}, new Date().toISOString())`);
   await send('Page.reload');
@@ -4958,9 +4958,10 @@ try {
     await sleep(300);
     const c0 = await chipN();
     const t0 = await tCount();
-    for (const id of [uf1, uf2, ufW, ufC]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the unread filter' }));
-    run(['say'], JSON.stringify({ itemId: ufO, text: 'Long after the close' }));
-    run(['say'], JSON.stringify({ itemId: ufO, text: 'And again' }));
+    // Waiting and closed threads take a note (slice 19); the queue's take a plain say.
+    for (const id of [uf1, uf2, ufW, ufC]) run(['say'].concat([ufW, ufC].includes(id) ? ['--note'] : []), JSON.stringify({ itemId: id, text: 'New for the unread filter' }));
+    run(['say', '--note'], JSON.stringify({ itemId: ufO, text: 'Long after the close' }));
+    run(['say', '--note'], JSON.stringify({ itemId: ufO, text: 'And again' }));
     run(['say'], JSON.stringify({ text: 'New in General for the unread filter' }));
     await waitFor('the chip counts six more', async () => (await chipN()) === c0 + 6);
     ok('UF the chip counts the threads with unread messages, General and an old closed item included', (await chipN()) === c0 + 6, { before: c0, now: await chipN() });
@@ -5054,7 +5055,8 @@ try {
     const otherRead = async (itemId, at) => (await fetch(hub + '/events', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: hub, Authorization: 'Bearer ' + otherTok }, body: JSON.stringify({ id: 'rm-other-' + ++rmN, type: 'read', itemId, payload: { at } }) })).status;
     const markOf = (id) => (run(['export']).readMarks.find((m) => m.thread === id) || {}).at || null;
     const msgAt = (id, text) => (run(['export']).messages.find((m) => m.itemId === id && m.text === text) || {}).at;
-    const say = (id, text) => { run(['say'], JSON.stringify({ itemId: id, text })); return msgAt(id, text); };
+    // A closed or waiting thread takes a note (slice 19, piece 1); the queue's a plain say.
+    const say = (id, text, note) => { run(['say'].concat(note ? ['--note'] : []), JSON.stringify({ itemId: id, text })); return msgAt(id, text); };
     const postsFor = (id, at) => readPosts.filter((r) => r.body.itemId === id && (!at || r.body.payload.at === at));
     const rmCount = async () => { const m = /^\((\d+)\+?\) /.exec(await js('document.title')); return m ? Number(m[1]) : 0; };
     const rmAdd = (title, extra) => run(['item', 'add'], JSON.stringify(Object.assign({ kind: 'do', title: 'RM19 ' + title, why: 'read marks', urgency: { level: 'today' }, position: 1 }, extra || {}))).item.id;
@@ -5208,8 +5210,8 @@ try {
     const rmD = rmAdd('done');
     run(['item', 'close', rmD], JSON.stringify({ state: 'done', receipt: 'read marks' }));
     const rmW = run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'RM19 waiting', state: 'waiting', waitingOn: 'Ana' })).item.id;
-    say(rmD, 'A note after the close');
-    say(rmW, 'A note while it waits');
+    say(rmD, 'A note after the close', true);
+    say(rmW, 'A note while it waits', true);
     await typeInto('#search', 'RM19');
     await click('#filters [data-filter=unread]');
     const listedUnread = async () => ({
@@ -5264,7 +5266,8 @@ try {
     execFileSync('sqlite3', [state + '/mc.db', `UPDATE messages SET at = '${rsFixed}' WHERE item_id = '${rsT}';`]);
     // Read (a mark in the hub, as another device would set it), so Recent + Unread leaves it out.
     execFileSync('sqlite3', [state + '/mc.db', `INSERT INTO read_marks (thread, at, updated_at) VALUES ('${rsT}', '${rsFixed}', '${rsFixed}');`]);
-    for (const id of [rsW, rsC, rsQ2, rsQ1]) run(['say'], JSON.stringify({ itemId: id, text: 'New for the recent sort' }));
+    // Waiting and closed threads take a note (slice 19); the queue's take a plain say.
+    for (const id of [rsW, rsC, rsQ2, rsQ1]) run(['say'].concat([rsW, rsC].includes(id) ? ['--note'] : []), JSON.stringify({ itemId: id, text: 'New for the recent sort' }));
     // The user's own reply last, on queue two: the newest message from anyone.
     await waitFor('row ' + rsQ2, async () => rowClick(rsQ2));
     await waitFor('card ' + rsQ2, async () => (await card()) === rsQ2);
