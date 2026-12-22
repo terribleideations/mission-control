@@ -1201,13 +1201,21 @@ try {
     await TZ();
     await waitFor('the words undone', async () => (await cardBox()) === '');
     ok('UN ⌘Z in a reply box undoes the typing, not the last action; the saved draft follows', (await still(nT)) && stateOf(t1) === 'doing' && (await boxOf(t2)) === '', { state: stateOf(t1), draft: await boxOf(t2) });
-    await TZ();
-    ok('UN one more ⌘Z, the box empty again, still leaves the queue alone', (await still(nT)) && stateOf(t1) === 'doing' && (await cardBox()) === '', { state: stateOf(t1), box: await cardBox() });
     await TSZ();
     await waitFor('the words back', async () => (await cardBox()) === 'Typed words');
     await CZ(false);
     await CZ(true);
     ok('UN ⇧⌘Z there redoes the typing; Ctrl+Z and Ctrl+Shift+Z leave the queue alone too', (await still(nT)) && stateOf(t1) === 'doing' && (await cardBox()) === 'Typed words', { state: stateOf(t1), box: await cardBox() });
+    // The page has one text history, as the browser keeps it: the extra ⌘Z may bring back text
+    // typed earlier in another field (search), so nothing is said here about the text.
+    await TZ();
+    await waitFor('the words undone again', async () => (await cardBox()) === '');
+    await TZ();
+    ok('UN one more ⌘Z, the box empty again, still leaves the queue alone', (await still(nT)) && stateOf(t1) === 'doing', { state: stateOf(t1), box: await cardBox() });
+    await typeInto('#search', '');
+    await js(`document.querySelector('#card .card-composer textarea').focus()`);
+    await send('Input.insertText', { text: 'Typed words' });
+    await waitFor('the draft', async () => (await boxOf(t2)) === 'Typed words');
     await Z();
     await sawFlash('Undid Start on ' + t1);
     ok('UN out of the text field ⌘Z undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Typed words', { state: stateOf(t1), draft: await boxOf(t2) });
@@ -5055,8 +5063,11 @@ try {
     await waitFor('phone list', async () => !(await js(`document.body.classList.contains('m-card')`)));
     const pChip = await js(`(() => { const b = document.querySelector('#filters [data-filter=unread]'); const c = b.querySelector('.chip-count'); return { shown: !!b.getClientRects().length, pressed: b.getAttribute('aria-pressed'), count: c.hidden ? 0 : Number(c.innerText) }; })()`);
     ok('UF phone: the Unread chip shows, pressed, with its count', pChip.shown && pChip.pressed === 'true' && pChip.count === (await chipN()) && pChip.count > 0, pChip);
+    const pUnread = await tCount();
     await click(`#closed [data-closed-row="${ufO}"]`);
     await waitFor('phone card ' + ufO, async () => (await js(`document.body.classList.contains('m-card')`)) && (await card()) === ufO);
+    // Read only once its thread has loaded: leaving before that leaves it unread, rightly.
+    await waitFor('the thread read', async () => (await tCount()) < pUnread);
     await js('history.back()');
     await waitFor('phone list again', async () => !(await js(`document.body.classList.contains('m-card')`)));
     await waitFor('the read row gone', async () => !(await shown('#closed .row')).includes(ufO));
