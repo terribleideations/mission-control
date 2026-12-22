@@ -393,7 +393,10 @@ fn prune_takes_a_pruned_items_read_mark_with_it() {
             item("D-1", Kind::Do, State::Done, 1, "2026-01-01T10:00:00Z").insert(tx)?;
             item("D-2", Kind::Do, State::Open, 1, "2026-01-01T10:00:00Z").insert(tx)?;
             mc::store::set_setting(tx, mc::schema::keys::ITEM_SEQ, &json!(2))?;
-            say(tx, &[("a", Some("D-1"), true, 0), ("b", Some("D-2"), true, 1)]);
+            say(
+                tx,
+                &[("a", Some("D-1"), true, 0), ("b", Some("D-2"), true, 1)],
+            );
             Ok(())
         })
         .unwrap();
@@ -401,11 +404,8 @@ fn prune_takes_a_pruned_items_read_mark_with_it() {
         .minus(time::Duration::days(mc::ops::PRUNE_DAYS + 10))
         .to_string();
     let c = rusqlite::Connection::open(dir.join("mc.db")).unwrap();
-    c.execute(
-        "UPDATE items SET closed_at = ?1 WHERE id = 'D-1'",
-        [&old],
-    )
-    .unwrap();
+    c.execute("UPDATE items SET closed_at = ?1 WHERE id = 'D-1'", [&old])
+        .unwrap();
     for t in ["D-1", "D-2"] {
         c.execute(
             "INSERT INTO read_marks (thread, at, updated_at) VALUES (?1, ?2, ?2)",
