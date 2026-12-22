@@ -44,7 +44,7 @@
 #      Hide ⌘H, Quit ⌘Q, Close Window ⌘W and Minimize ⌘M are still there, and no item takes a
 #      key the page uses; choosing Undo runs the page's undo once (a Done is undone), Redo
 #      does it again; a ⌘Z keydown alone, in the window, runs nothing and is left to the menu.
-#      With text typed in a reply box both are the text's, and the Done stays done.
+#      With the cursor in a reply box both are the text's, and the Done stays done.
 #  20. the sound for a message: a message from the agent makes the page call play_sound, which
 #      (probe mode plays nothing) logs the settings' message_sound; "Sound for messages" in the
 #      menu-bar menu turns it off ("sound off"), the prefs file keeps that across a restart of
@@ -464,6 +464,8 @@ grep -qxF "menu keydown prevented false false" "$log" || fail "⌘Z's keydown in
 page "{ const o = window.mcUndo; window.__mu = 0; window.mcUndo = () => { window.__mu++; return o(); }; ($report)('menu counter ' + typeof o); }"
 wait_for "^menu counter " 5
 grep -qxF "menu counter function" "$log" || fail "the page has no mcUndo: $(grep '^menu counter ' "$log")"
+page "document.activeElement.blur(); ($report)('menu focus out');"
+wait_for "^menu focus out" 5
 choose mc-undo
 wait_state "$uid" open "the menu's Undo"
 sleep 1
@@ -476,7 +478,7 @@ sleep 1
 page "($report)('menu redo ' + document.getElementById('flash').innerText.trim());"
 wait_for "^menu redo " 5
 grep -qxF "menu redo Redid Done on $uid" "$log" || fail "the menu's Redo: $(grep '^menu redo ' "$log")"
-# With text typed in a reply box the menu's Undo and Redo are the text's: the words go and come
+# With the cursor in a reply box the menu's Undo and Redo are the text's: the words go and come
 # back, and the Done stays done, also when Undo is chosen again with the box already empty.
 page "{ const t = document.querySelector('#card .card-composer textarea'); t.blur(); t.focus(); ($report)('menu text typed ' + document.execCommand('insertText', false, 'typed words') + ' ' + t.value + '|' + (document.activeElement === t)); }"
 wait_for "^menu text typed " 5

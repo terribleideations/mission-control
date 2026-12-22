@@ -1991,10 +1991,7 @@
     const rest = now.startsWith(sent) ? now.slice(sent.length) : now;
     if (c) c.ta.value = rest;
     store('draft:' + key, rest);
-    if (!rest) {
-      store('rev:' + key, '');
-      if (c && textKeys.field === c.ta) textKeys.reset();
-    }
+    if (!rest) store('rev:' + key, '');
     attach.sent(key, pics || []);
   }
 
@@ -2105,11 +2102,11 @@
       return;
     }
     // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, but in a text field
-    // the user has typed in they are the text's (textKeys): the key is left to the browser. In
+    // (a reply box, search, Add's title) they are the text's: the key is left to the browser. In
     // the window the Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo
     // (menuUndo, the same rule), so the keydown leaves them to the menu: nothing runs twice.
     if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
-      if (location.protocol === 'mc:' || textKeys.own()) return;
+      if (location.protocol === 'mc:' || isField(document.activeElement)) return;
       if (undoKey(e.shiftKey)) {
         e.preventDefault();
         return;
@@ -2205,31 +2202,10 @@
     return !!t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || !!t.isContentEditable);
   }
 
-  // Whether ⌘Z and ⇧⌘Z are the text's: the focus is in a text field and the user has typed,
-  // pasted or cut in it since it landed there. They stay the text's when the text is undone
-  // back to nothing, so an extra ⌘Z never reaches the queue. A box the page put the cursor in
-  // (after Done, the next card's) is untouched until then, a restored draft included.
-  const textKeys = {
-    field: null, // the field typed in
-    own() {
-      return textKeys.field !== null && textKeys.field === document.activeElement;
-    },
-    // An action the user sent, or a send that emptied the box: nothing typed since.
-    reset() {
-      textKeys.field = null;
-    },
-    bind() {
-      document.addEventListener('input', (e) => { if (isField(e.target)) textKeys.field = e.target; }, true);
-      // Another field. Not the same one again: the window going behind and coming back, or a
-      // redraw, is not a new start.
-      document.addEventListener('focusin', (e) => { if (e.target !== textKeys.field) textKeys.reset(); }, true);
-    },
-  };
-
   // The window's Edit menu, by key or by click: the menu has the keys there, so the page runs
   // the text's undo itself.
   function menuUndo(redo) {
-    if (textKeys.own()) document.execCommand(redo ? 'redo' : 'undo');
+    if (isField(document.activeElement)) document.execCommand(redo ? 'redo' : 'undo');
     else undoKey(redo);
   }
 
@@ -3023,6 +2999,12 @@
     record(type, body, event, was) {
       undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
     },
+    // Whether the note has the Undo button: it is an undoable action's own, and that action is
+    // the one ⌘Z would take. Not on the phone layout.
+    offered(fl) {
+      const e = undo.done[undo.done.length - 1];
+      return !!fl && !!e && !undo.STOPS[e.type] && fl.eventId === e.eventId && !narrow();
+    },
     // The action's name in a note: "Undid Done on D-12".
     what(e, verb) {
       return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
@@ -3031,6 +3013,8 @@
       if (id && findItem(id)) {
         app.screen = 'next';
         openCard(id, !visible().some((x) => x.id === id));
+        // Out of the reply box, or the next ⌘Z or ⇧⌘Z would be the box's.
+        if (document.activeElement) document.activeElement.blur();
       }
       // A ⌘Z or another action asked for while it ran was not taken: an ended undo says so.
       const missed = tone === 'ok' && app.busyNoted;
@@ -3150,7 +3134,6 @@
     // Under Unread the next card comes from the rows shown now (unreadMoveOn).
     const rows = app.filter === 'unread' ? shownRows() : null;
     // The item as the page had it, for ⌘Z: where it was and in what state.
-    if (type !== 'rank' && type !== 'message' && !opts.body && !opts.undoing && !opts.redo) textKeys.reset();
     const was = it ? undo.snapshot(findItem(it.id) || it) : null;
     let body = opts.body;
     if (!body) {
@@ -4913,6 +4896,7 @@
     f.hidden = !fl;
     f.textContent = fl ? flashText(fl) : '';
     f.dataset.tone = fl ? fl.tone : '';
+    byId('flash-undo').hidden = !undo.offered(fl);
   }
 
   // Puts the flash line in `box` and, the first time each flash shows, scrolls it into view
@@ -6295,11 +6279,11 @@
         landFocus(true);
       }
     });
+    byId('flash-undo').addEventListener('click', () => undoKey(false));
     byId('pair-phone-btn').addEventListener('click', () => phone.open());
     byId('pair-phone-new').addEventListener('click', () => phone.open());
     byId('pair-phone-close').addEventListener('click', () => phone.close());
     document.addEventListener('keydown', onKey);
-    textKeys.bind();
     // A button clicked with the pointer never keeps the focus, or Space would press it again:
     // once its own handler has run, the focus goes where landFocus says. If what it did opened
     // something (Later's choices, a menu), the button lets go and the open thing keeps the

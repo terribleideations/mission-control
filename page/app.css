@@ -126,6 +126,11 @@ a { color: var(--accent); }
 .flash { margin-bottom: 10px; padding: 6px 12px; border-radius: 8px; font-size: 0.9rem; background: var(--accent-tint); color: var(--ink); border: 1px solid var(--accent); }
 .flash[data-tone="error"] { background: var(--red-tint); border-color: var(--red); }
 .flash[data-tone="warn"] { background: var(--amber-tint); border-color: var(--amber); }
+/* Undo sits at the note's right end, outside #flash so a screen reader hears only the note. */
+.flash-line { position: relative; }
+.flash-line:has(.flash-undo:not([hidden])) .flash { padding-right: 64px; }
+.flash-undo { position: absolute; top: 7px; right: 13px; font-size: 0.9rem; }
+@media (max-width: 760px) { .flash-undo { display: none; } }
 
 /* Focus mode (slice 18): the strip above the list while a block is on, and after it ends. */
 .focus-strip { margin-bottom: 10px; padding: 8px 14px; border: 1.5px solid var(--accent); border-radius: var(--radius); background: var(--card); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
