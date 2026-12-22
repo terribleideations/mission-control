@@ -315,7 +315,8 @@ try {
   // Read marks (slice 19): the page's POST /events of type read go here, not into `requests`,
   // and pass through untouched by failEvents, fakeEvents and delayEvents, so no case about the
   // user's actions counts them. They fail while failReads is set, and the next fakeReads.n of
-  // them get fakeReads.status from here instead of the hub's answer (RM).
+  // them get fakeReads.status (and fakeReads.body, if given) from here instead of the hub's
+  // answer (RM).
   const readPosts = [];
   let failReads = false;
   let fakeReads = null;
@@ -341,11 +342,12 @@ try {
       }
       if (url.includes('/events') && body && body.type === 'read') {
         const faked = !failReads && fakeReads && fakeReads.n > 0 ? fakeReads.status : null;
-        readPosts.push({ body, failed: failReads || !!faked });
+        const fakedBody = faked && fakeReads.body ? fakeReads.body : { error: 'faked by the check' };
+        readPosts.push({ body, failed: failReads || (!!faked && faked !== 200) });
         if (failReads) send('Fetch.failRequest', { requestId: d.params.requestId, errorReason: 'ConnectionRefused' });
         else if (faked) {
           fakeReads.n--;
-          send('Fetch.fulfillRequest', { requestId: d.params.requestId, responseCode: faked, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify({ error: 'faked by the check' })).toString('base64') });
+          send('Fetch.fulfillRequest', { requestId: d.params.requestId, responseCode: faked, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(fakedBody)).toString('base64') });
         } else send('Fetch.continueRequest', { requestId: d.params.requestId });
         return;
       }
@@ -5150,6 +5152,56 @@ try {
     await waitFor('card ' + rmA, async () => (await card()) === rmA);
     await rowClick(rmB);
     await waitFor('RM marked once it loads', async () => markOf(rmB) === b8 && (await rowBadge(rmB)) === '', 6000);
+
+    // A refusal (409, as for an item pruned under its open card) is sent once, not on every
+    // render while the thread stays on screen.
+    fakeReads = { status: 409, n: 1000 };
+    const b9 = say(rmB, 'Refused by the hub');
+    await waitFor('RM the refused send', async () => postsFor(rmB, b9).length > 0);
+    await sleep(1500);
+    ok('RM a refused mark is sent once, not again and again', postsFor(rmB, b9).length === 1 && markOf(rmB) === b8, { posts: postsFor(rmB, b9).length, mark: markOf(rmB) });
+    fakeReads = null;
+    // Opened again, it is sent again (and taken).
+    await rowClick(rmA);
+    await waitFor('card ' + rmA, async () => (await card()) === rmA);
+    await rowClick(rmB);
+    await waitFor('RM sent again once opened again', async () => markOf(rmB) === b9, 6000);
+    ok('RM opened again, the held-back mark is sent and taken', markOf(rmB) === b9 && (await rowBadge(rmB)) === '', { mark: markOf(rmB), row: await rowBadge(rmB) });
+
+    // The hub stores an earlier mark than sent (its clock behind): that time is held back while
+    // the card stays open, and sent again once it is opened again.
+    fakeReads = { status: 200, n: 1, body: { read: { itemId: rmB, at: b9 } } };
+    const b10 = say(rmB, 'Clamped by a clock behind');
+    await waitFor('RM the clamped answer', async () => postsFor(rmB, b10).length > 0);
+    await sleep(1200);
+    ok('RM a clamped mark: held back while the card stays open (1 post)', postsFor(rmB, b10).length === 1 && markOf(rmB) === b9, { posts: postsFor(rmB, b10).length, mark: markOf(rmB) });
+    await rowClick(rmA);
+    await waitFor('card ' + rmA, async () => (await card()) === rmA);
+    await rowClick(rmB);
+    await waitFor('RM the clamped time sent again once opened again', async () => markOf(rmB) === b10, 6000);
+    ok('RM opened again, the clamped time is sent again and taken', markOf(rmB) === b10 && postsFor(rmB, b10).length === 2, { mark: markOf(rmB), posts: postsFor(rmB, b10).length });
+
+    // More new messages than a page holds, and the fetch of the pages between fails: nothing
+    // past the hole shows or is marked read.
+    const gapHook = (mode) => js(`(() => { if (!window.__fetchBeforeGap) window.__fetchBeforeGap = window.fetch; const real = window.__fetchBeforeGap; const p = '/items/' + ${JSON.stringify(rmB)}; const mode = ${JSON.stringify(mode)}; window.fetch = mode === 'off' ? real : (u, o) => { const s = String(u); if (!s.includes(p)) return real(u, o); if (mode === 'all' || s.includes('before=')) return Promise.resolve(new Response('{"error":"failed by the check"}', { status: 503, headers: { 'Content-Type': 'application/json' } })); return real(u, o); }; if (mode === 'off') delete window.__fetchBeforeGap; return true; })()`);
+    await gapHook('all');
+    let gapFirst = null;
+    for (let i = 0; i < 54; i++) {
+      if (i === 0) gapFirst = say(rmB, 'Past the hole 0');
+      else run(['say'], JSON.stringify({ itemId: rmB, text: 'Past the hole ' + i }));
+    }
+    await gapHook('between');
+    const gapLast = say(rmB, 'The newest, past the hole');
+    await waitFor('RM counted past the hole', async () => (await rowBadge(rmB)) === '20+', 8000);
+    await sleep(1500);
+    const pastHole = readPosts.filter((r) => r.body.itemId === rmB && r.body.payload.at >= gapFirst);
+    ok('RM a hole the page could not fill: no mark past it, nothing past it shown, and the row counts 20+', pastHole.length === 0 && markOf(rmB) === b10 && (await rowBadge(rmB)) === '20+' && !/The newest, past the hole/.test((await text('#card .card-thread')) || ''), { posts: pastHole.map((r) => r.body.payload.at), mark: markOf(rmB), row: await rowBadge(rmB) });
+    await gapHook('off');
+    await rowClick(rmA);
+    await waitFor('card ' + rmA, async () => (await card()) === rmA);
+    await rowClick(rmB);
+    await waitFor('RM marked once the hole is filled', async () => markOf(rmB) === gapLast && (await rowBadge(rmB)) === '', 8000);
+    ok('RM once the pages between load, it is marked at the newest', markOf(rmB) === gapLast, markOf(rmB));
 
     // A message in a done thread and in a waiting thread, never opened on this page: listed
     // under Unread, and still after a reload, since the counts are the hub's.

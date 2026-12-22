@@ -986,7 +986,8 @@
       render();
     },
     // `page` is the newest page. If it does not reach what is loaded (more new messages came
-    // than a page holds), the pages in between are fetched first, so no hole opens.
+    // than a page holds), the pages in between are fetched first, so no hole opens; if they
+    // cannot be, nothing is merged.
     async merge(key, have, page, more) {
       const known = new Set(have.map((m) => m.id));
       let fill = page;
@@ -997,6 +998,10 @@
         fill = (res.body.thread || []).concat(fill);
         gapMore = !!res.body.more;
       }
+      // The pages between could not all be fetched: what is loaded stays as it was, so no
+      // message past the hole shows, or is marked read, before the hole is filled. The next
+      // frame tries again.
+      if (fill.length && gapMore && !fill.some((m) => known.has(m.id))) return have;
       const fresh = new Map(fill.map((m) => [m.id, m]));
       const out = have.map((m) => fresh.get(m.id) || m);
       for (const m of fill) if (!known.has(m.id)) out.push(m);
@@ -1066,7 +1071,12 @@
     flight: {}, // key -> the time on its way
     tries: {}, // key -> sends in a row the hub could not take
     timer: {}, // key -> the pending resend
-    capped: {}, // key -> a time the hub stored earlier (its clock behind): not sent again
+    // key -> {at, readAt}: a time not to send again (or any earlier one), with the thread's
+    // readAt then. Set when the hub refused it (a 409 or 400) or stored an earlier mark (its
+    // clock behind). Cleared when the thread is opened again (readFor), or when a frame shows a
+    // later readAt than then.
+    held: {},
+    onScreen: null, // the thread markShown last found on screen
     // The thread's mark: the later of the hub's and this page's.
     mark(key, t) {
       const hub = (t && t.readAt) || '';
@@ -1075,11 +1085,24 @@
     },
     // Marks `key` read up to `at` if that is later than its mark.
     send(key, at) {
-      if (!at || at <= reads.mark(key, summary(key)) || at <= (reads.capped[key] || '')) return;
+      const t = summary(key);
+      const h = reads.held[key];
+      if (h && t && (t.readAt || '') > h.readAt) delete reads.held[key];
+      if (!at || at <= reads.mark(key, t) || (reads.held[key] && at <= reads.held[key].at)) return;
       // Not paired or refused: nothing is sent, and nothing is kept, so it is sent once paired.
       if (!api.paired() || locked()) return;
       reads.sent[key] = at;
       reads.post(key);
+    },
+    // Holds `at` back for `key` (see held).
+    hold(key, at) {
+      const t = summary(key);
+      reads.held[key] = { at: at, readAt: (t && t.readAt) || '' };
+    },
+    // markShown found `key` on screen: a thread opened again may send what was held back.
+    shown(key) {
+      if (key !== reads.onScreen) delete reads.held[key];
+      reads.onScreen = key;
     },
     // Forgets what this page sent for `key`.
     drop(key) {
@@ -1116,8 +1139,10 @@
           delete reads.flight[key];
           if (res.status >= 500 || res.status === 408) return again();
           if (res.status !== 200) {
-            // A refusal is not sent again: nothing is kept, so the count is the hub's.
+            // A refusal: nothing is kept, so the count is the hub's, and this time is not sent
+            // again (each render would, while the thread stays on screen).
             reads.drop(key);
+            reads.hold(key, at);
             if (res.status === 401) return unpaired();
             if (res.status === 403) return refused(res);
             return render();
@@ -1129,7 +1154,7 @@
           // device): the page counts from that, not from what it sent.
           const stored = res.body && res.body.read && res.body.read.at;
           if (stored && stored !== at) {
-            if (stored < at) reads.capped[key] = at;
+            if (stored < at) reads.hold(key, at);
             reads.sent[key] = stored;
             render();
           }
@@ -1230,9 +1255,10 @@
   }
 
   function markShown() {
-    if (!app.state || !watching()) return;
+    if (!app.state) return;
     const key = threadOnScreen();
-    if (!key) return;
+    reads.shown(key);
+    if (!key || !watching()) return;
     // Under Unread the card being read keeps its row until another opens.
     if (key !== GENERAL && app.filter === 'unread') app.unreadHold = key;
     markSeen(key);
