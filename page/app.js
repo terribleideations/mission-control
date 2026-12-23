@@ -2101,12 +2101,12 @@
       voice.stop();
       return;
     }
-    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, wherever the focus
-    // is (a reply box, search, Add's title): never the browser's text undo. In the window the
-    // Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo (undoKey, as here), so
-    // the keydown leaves them to the menu: nothing runs twice.
+    // ⌘Z undoes this window's last action and ⇧⌘Z redoes the last undo, but in a text field
+    // (a reply box, search, Add's title) they are the text's: the key is left to the browser. In
+    // the window the Edit menu's Undo and Redo own the keys and call mcUndo and mcRedo
+    // (menuUndo, the same rule), so the keydown leaves them to the menu: nothing runs twice.
     if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
-      if (location.protocol === 'mc:') return;
+      if (location.protocol === 'mc:' || isField(document.activeElement)) return;
       if (undoKey(e.shiftKey)) {
         e.preventDefault();
         return;
@@ -2198,8 +2198,19 @@
     }
   }
 
-  // ⌘Z (redo false) or ⇧⌘Z (redo true), from the key or the window's Edit menu. Not on the
-  // phone layout, where the keys stay the system's: false.
+  function isField(t) {
+    return !!t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || !!t.isContentEditable);
+  }
+
+  // The window's Edit menu, by key or by click: the menu has the keys there, so the page runs
+  // the text's undo itself.
+  function menuUndo(redo) {
+    if (isField(document.activeElement)) document.execCommand(redo ? 'redo' : 'undo');
+    else undoKey(redo);
+  }
+
+  // ⌘Z (redo false) or ⇧⌘Z (redo true) on the queue. Not on the phone layout, where the keys
+  // stay the system's: false.
   function undoKey(redo) {
     if (narrow()) return false;
     if (redo) undo.redo();
@@ -2988,6 +2999,12 @@
     record(type, body, event, was) {
       undo.done.push({ type: type, itemId: (event && event.itemId) || body.itemId || null, eventId: body.id, payload: body.payload || {}, event: event || null, was: was });
     },
+    // Whether the note has the Undo button: it is an undoable action's own, and that action is
+    // the one ⌘Z would take. Not on the phone layout.
+    offered(fl) {
+      const e = undo.done[undo.done.length - 1];
+      return !!fl && !!e && !undo.STOPS[e.type] && fl.eventId === e.eventId && !narrow();
+    },
     // The action's name in a note: "Undid Done on D-12".
     what(e, verb) {
       return verb + ' ' + ACTION_LABEL[e.type] + ' on ' + e.itemId;
@@ -2996,6 +3013,8 @@
       if (id && findItem(id)) {
         app.screen = 'next';
         openCard(id, !visible().some((x) => x.id === id));
+        // Out of the reply box, or the next ⌘Z or ⇧⌘Z would be the box's.
+        if (document.activeElement) document.activeElement.blur();
       }
       // A ⌘Z or another action asked for while it ran was not taken: an ended undo says so.
       const missed = tone === 'ok' && app.busyNoted;
@@ -4877,6 +4896,7 @@
     f.hidden = !fl;
     f.textContent = fl ? flashText(fl) : '';
     f.dataset.tone = fl ? fl.tone : '';
+    byId('flash-undo').hidden = !undo.offered(fl);
   }
 
   // Puts the flash line in `box` and, the first time each flash shows, scrolls it into view
@@ -6259,6 +6279,7 @@
         landFocus(true);
       }
     });
+    byId('flash-undo').addEventListener('click', () => undoKey(false));
     byId('pair-phone-btn').addEventListener('click', () => phone.open());
     byId('pair-phone-new').addEventListener('click', () => phone.open());
     byId('pair-phone-close').addEventListener('click', () => phone.close());
@@ -6304,8 +6325,8 @@
       window.mcOpenItem = alerts.fromApp;
       window.mcPendingOpen = takePendingOpen;
       // The Edit menu's Undo and Redo (mac/src/menu.rs) run these, by key or by click.
-      window.mcUndo = () => undoKey(false);
-      window.mcRedo = () => undoKey(true);
+      window.mcUndo = () => menuUndo(false);
+      window.mcRedo = () => menuUndo(true);
     }
     await pairFromFragment();
     render();

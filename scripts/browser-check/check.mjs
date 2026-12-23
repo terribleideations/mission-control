@@ -1116,11 +1116,13 @@ try {
     await toNext();
   }
 
-  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B).
+  // --- UN: ⌘Z undoes this window's last action, ⇧⌘Z redoes the last undo (focus-undo part B);
+  // in a text field both are the text's.
   // Every case drives the page with real keys; the hub's events and items say what happened. ---
   {
-    const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
-    const SZ = () => key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    // On the queue: with nothing focused.
+    const Z = async () => { await blur(); return key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 }); };
+    const SZ = async () => { await blur(); return key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90 }); };
     const flash = async () => (await text('#flash')) || '';
     const sawFlash = (t) => waitFor('flash "' + t + '"', async () => (await flash()) === t, 6000);
     const it = (id) => run(['item', 'show', id]).item;
@@ -1180,8 +1182,13 @@ try {
     await sawFlash('Undid Done on ' + a1);
     ok('UN a redone action goes back on the stack: ⌘Z undoes it again', await becomes(a1, 'open'), stateOf(a1));
 
-    // ⌘Z with text in the reply box (typed, so the browser has a text undo): the action is
-    // undone and the text stays. Also from search and from Add's title.
+    // In a text field ⌘Z and ⇧⌘Z are the text's, and never reach the
+    // queue: a reply box, search and Add's title. `TZ` carries the editing command the Mac gives
+    // the key (Chrome runs it only if the page leaves the keydown alone).
+    const TZ = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90, commands: ['undo'] });
+    const TSZ = () => key('z', 12, { code: 'KeyZ', windowsVirtualKeyCode: 90, commands: ['redo'] });
+    const CZ = (shift) => key('z', shift ? 10 : 2, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const cardBox = () => js(`document.querySelector('#card .card-composer textarea').value`);
     const t1 = unAdd('Undo: started from a card');
     const t2 = unAdd('Undo: the box with words');
     await unOpen(t1);
@@ -1189,32 +1196,76 @@ try {
     await becomes(t1, 'doing');
     await unOpen(t2);
     await js(`document.querySelector('#card .card-composer textarea').focus()`);
-    await send('Input.insertText', { text: 'Keep these words' });
+    await send('Input.insertText', { text: 'Typed words' });
+    let nT = sent().length;
+    await TZ();
+    await waitFor('the words undone', async () => (await cardBox()) === '');
+    ok('UN ⌘Z in a reply box undoes the typing, not the last action; the saved draft follows', (await still(nT)) && stateOf(t1) === 'doing' && (await boxOf(t2)) === '', { state: stateOf(t1), draft: await boxOf(t2) });
+    await TSZ();
+    await waitFor('the words back', async () => (await cardBox()) === 'Typed words');
+    await CZ(false);
+    await CZ(true);
+    ok('UN ⇧⌘Z there redoes the typing; Ctrl+Z and Ctrl+Shift+Z leave the queue alone too', (await still(nT)) && stateOf(t1) === 'doing' && (await cardBox()) === 'Typed words', { state: stateOf(t1), box: await cardBox() });
+    // The page has one text history, as the browser keeps it: the extra ⌘Z may bring back text
+    // typed earlier in another field (search), so nothing is said here about the text.
+    await TZ();
+    await waitFor('the words undone again', async () => (await cardBox()) === '');
+    await TZ();
+    ok('UN one more ⌘Z, the box empty again, still leaves the queue alone', (await still(nT)) && stateOf(t1) === 'doing', { state: stateOf(t1), box: await cardBox() });
+    await typeInto('#search', '');
+    await js(`document.querySelector('#card .card-composer textarea').focus()`);
+    await send('Input.insertText', { text: 'Typed words' });
+    await waitFor('the draft', async () => (await boxOf(t2)) === 'Typed words');
     await Z();
     await sawFlash('Undid Start on ' + t1);
-    ok('UN ⌘Z in a reply box with words in it undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Keep these words', { state: stateOf(t1), box: await boxOf(t2) });
+    ok('UN out of the text field ⌘Z undoes the last action and leaves the words', stateOf(t1) === 'open' && (await boxOf(t2)) === 'Typed words', { state: stateOf(t1), draft: await boxOf(t2) });
+    ok('UN an undo from outside a text field leaves the cursor out of the box', (await focused()) === 'body', await focused());
+    // Nor in a box not typed in: a restored draft, and the next card's box after Done.
+    const undoBtn = () => js(`(() => { const b = document.getElementById('flash-undo'); return !!b && b.getClientRects().length > 0; })()`);
+    await unOpen(t1);
+    await press('start');
+    await becomes(t1, 'doing');
     await unOpen(t2);
+    const t2At = await focused();
+    nT = sent().length;
+    await key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    ok('UN ⌘Z in a box holding a restored draft leaves the queue alone', t2At === 'card:' + t2 && (await still(nT)) && stateOf(t1) === 'doing', { at: t2At, state: stateOf(t1), draft: await boxOf(t2) });
     await typeInto('#card .card-composer textarea', '');
+    await unOpen(t1);
+    await waitFor('Done on ' + t1, async () => pointerClick('#card .card-composer [data-action=done]'));
+    await becomes(t1, 'done');
+    await waitFor('the next card\'s box', async () => /^card:/.test(await focused()) && (await focused()) !== 'card:' + t1);
+    nT = sent().length;
+    await key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    ok('UN right after Done, the cursor in the next card\'s box, ⌘Z leaves the queue alone; the note has Undo', (await still(nT)) && stateOf(t1) === 'done' && (await undoBtn()), { state: stateOf(t1), button: await undoBtn() });
+    await shot('undo-button');
+    await pointerClick('#flash-undo');
+    await sawFlash('Undid Done on ' + t1);
+    ok('UN the note\'s Undo undoes the Done (back in Doing), its card open, the cursor out of its box, and the button goes', (await becomes(t1, 'doing')) && (await card()) === t1 && (await focused()) === 'body' && !(await undoBtn()), { state: stateOf(t1), card: await card(), at: await focused(), button: await undoBtn() });
+    await press('putback');
+    await becomes(t1, 'open');
+    ok('UN the note has Undo after Put back', await waitFor('Undo after Put back', undoBtn), await flash());
+    await unOpen(t2);
     await press('start');
     await becomes(t2, 'doing');
     await js(`document.getElementById('search').focus()`);
     await send('Input.insertText', { text: 'zz' });
-    await Z();
-    await sawFlash('Undid Start on ' + t2);
-    ok('UN ⌘Z in search undoes the last action; the search text stays', stateOf(t2) === 'open' && (await js(`document.getElementById('search').value`)) === 'zz', { state: stateOf(t2), search: await js(`document.getElementById('search').value`) });
-    await typeInto('#search', '');
+    nT = sent().length;
+    await TZ();
+    await waitFor('the search undone', async () => (await js(`document.getElementById('search').value`)) === '');
+    await TZ();
+    ok('UN ⌘Z in search undoes the search text, not the last action', (await still(nT)) && stateOf(t2) === 'doing', stateOf(t2));
     await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
-    await unOpen(t2);
-    await press('start');
-    await becomes(t2, 'doing');
     await pointerClick('#add-fab');
     await waitFor('Add open', async () => (await focused()) === 'INPUT#add-title');
     await send('Input.insertText', { text: 'Half a title' });
+    await TZ();
+    await waitFor('the title undone', async () => (await js(`document.getElementById('add-title').value`)) === '');
+    await TZ();
+    ok('UN ⌘Z in Add\'s title undoes the title, not the last action', (await still(nT)) && stateOf(t2) === 'doing', stateOf(t2));
+    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
     await Z();
     await sawFlash('Undid Start on ' + t2);
-    ok('UN ⌘Z in Add\'s title undoes the last action; the title stays', stateOf(t2) === 'open' && (await js(`document.getElementById('add-title').value`)) === 'Half a title', { state: stateOf(t2), title: await js(`document.getElementById('add-title').value`) });
-    await typeInto('#add-title', '');
-    await key('Escape', 0, { code: 'Escape', windowsVirtualKeyCode: 27 });
 
     // The stops: a sent message, Add, Reopen and Bring to queue are named, nothing is sent, and
     // the next ⌘Z goes on to the action before.
@@ -1225,6 +1276,8 @@ try {
     await typeInto('#card .card-composer textarea', 'A reply to undo');
     await key('Enter', 0, { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
     await waitFor('the reply', async () => (run(['export']).messages || []).some((m) => m.text === 'A reply to undo'));
+    await settled('the step after the reply');
+    const noUndo = { message: [await undoBtn(), await flash()] };
     let n0 = sent().length;
     await Z();
     await sawFlash('A sent message can\'t be undone');
@@ -1238,6 +1291,7 @@ try {
     await js(`document.getElementById('add').requestSubmit()`);
     await waitFor('added', async () => (run(['export']).items || []).some((x) => x.title === 'Undo: added here'));
     await settled('the step after the Add');
+    noUndo.add = [await undoBtn(), await flash()];
     n0 = sent().length;
     await Z();
     await sawFlash('Add can\'t be undone');
@@ -1248,6 +1302,7 @@ try {
     await waitFor('card ' + r1, async () => (await card()) === r1);
     await press('reopen');
     await becomes(r1, 'open');
+    noUndo.reopen = [await undoBtn(), await flash()];
     n0 = sent().length;
     await Z();
     await sawFlash('Reopen can\'t be undone');
@@ -1257,6 +1312,7 @@ try {
     await waitFor('card ' + b1, async () => (await card()) === b1);
     await press('bring');
     await becomes(b1, 'open');
+    noUndo.bring = [await undoBtn(), await flash()];
     n0 = sent().length;
     await Z();
     await sawFlash('Bring to queue can\'t be undone');
@@ -1287,6 +1343,7 @@ try {
     await waitFor('card ' + w1, async () => (await card()) === w1);
     await press('drop');
     await becomes(w1, 'dropped');
+    await waitFor('Undo on the note', undoBtn);
     n0 = sent().length;
     await Z();
     await sawFlash('Undid Not mine on ' + w1 + ': reopened (was waiting)');
@@ -1314,6 +1371,7 @@ try {
     await typeInto('#card .card-composer textarea', 'Take B, it is cheaper');
     await press('decide');
     await becomes(q1, 'decided');
+    await waitFor('Undo on the note', undoBtn);
     await Z();
     await sawFlash('Reopened ' + q1 + '. Your decision had already been sent.');
     await waitFor(q1 + ' back', async () => stateOf(q1) === 'open' && unRank(q1) === q1Rank);
@@ -1330,6 +1388,7 @@ try {
     await waitFor('later choices', async () => js(`!!document.querySelector('#card .later-choices [data-action=later]')`));
     await click('#card .later-choices [data-action=later]');
     await becomes(l1, 'deferred');
+    await waitFor('Undo on the note', undoBtn);
     await Z();
     await sawFlash('Undid Later on ' + l1);
     ok('UN Later: put back', await becomes(l1, 'open'), stateOf(l1));
@@ -1413,6 +1472,8 @@ try {
     dSeen.after1s = await dropSeen();
     await waitFor(y2 + ' dragged', async () => unRank(y2) === y1Rank);
     await settled('the step after the drag');
+    noUndo.move = [await undoBtn(), await flash()];
+    ok('UN no Undo on the note of a sent message, Add, Reopen, Bring to queue or a move', Object.values(noUndo).every(([b, f]) => b === false && !!f), noUndo);
     n0 = sent().length;
     await blur();
     await Z();
@@ -1513,7 +1574,7 @@ try {
     await sleep(300);
     n0 = sent().length;
     await Z();
-    ok('UN on the phone layout ⌘Z undoes nothing', (await still(n0)) && stateOf(k1) === 'done', stateOf(k1));
+    ok('UN on the phone layout ⌘Z undoes nothing, and the note has no Undo', (await still(n0)) && stateOf(k1) === 'done' && !(await undoBtn()), { state: stateOf(k1), button: await undoBtn() });
     await send('Emulation.clearDeviceMetricsOverride');
     await sleep(300);
     await Z();
@@ -5002,8 +5063,11 @@ try {
     await waitFor('phone list', async () => !(await js(`document.body.classList.contains('m-card')`)));
     const pChip = await js(`(() => { const b = document.querySelector('#filters [data-filter=unread]'); const c = b.querySelector('.chip-count'); return { shown: !!b.getClientRects().length, pressed: b.getAttribute('aria-pressed'), count: c.hidden ? 0 : Number(c.innerText) }; })()`);
     ok('UF phone: the Unread chip shows, pressed, with its count', pChip.shown && pChip.pressed === 'true' && pChip.count === (await chipN()) && pChip.count > 0, pChip);
+    const pUnread = await tCount();
     await click(`#closed [data-closed-row="${ufO}"]`);
     await waitFor('phone card ' + ufO, async () => (await js(`document.body.classList.contains('m-card')`)) && (await card()) === ufO);
+    // Read only once its thread has loaded: leaving before that leaves it unread, rightly.
+    await waitFor('the thread read', async () => (await tCount()) < pUnread);
     await js('history.back()');
     await waitFor('phone list again', async () => !(await js(`document.body.classList.contains('m-card')`)));
     await waitFor('the read row gone', async () => !(await shown('#closed .row')).includes(ufO));
@@ -5738,7 +5802,8 @@ try {
     const note = 'Still saving the last action. Try again.';
     const flashNow = () => js(`document.getElementById('flash').textContent`);
     const tone = () => js(`document.getElementById('flash').dataset.tone`);
-    const Z = () => key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 });
+    const blur = () => js('document.activeElement && document.activeElement.blur()');
+    const Z = async () => { await blur(); return key('z', 4, { code: 'KeyZ', windowsVirtualKeyCode: 90 }); };
     const bnAdd = (t) => run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'BN12 ' + t, why: 'busy note', urgency: { level: 'today' } })).item.id;
     const bn = ['one', 'two', 'three', 'four', 'five', 'six', 'seven'].map(bnAdd);
     const ranks = () => requests.filter((r) => r.path === '/events' && r.body && r.body.type === 'rank').length;

@@ -1,7 +1,8 @@
 //! The window's menu bar: Tauri's default macOS menu (the app menu with Hide ⌘H and Quit ⌘Q,
 //! File's Close Window ⌘W, Edit, View, Window with Minimize ⌘M), with Edit's Undo and Redo
 //! replaced by the page's own: ⌘Z undoes the window's last action and ⇧⌘Z redoes the last undo
-//! (the page's `undoKey`). Cut, Copy, Paste and Select All stay the system's.
+//! (the page's `menuUndo`; in a text field, the text's undo and redo). Cut, Copy,
+//! Paste and Select All stay the system's.
 //!
 //! The two items are always enabled and keep the plain titles. Chosen by key or by click, each
 //! runs a fixed script in the page; nothing from the page or the store goes into it. Under
