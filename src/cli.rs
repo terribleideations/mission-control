@@ -167,6 +167,9 @@ pub enum InboxCommand {
     Start(EventArg),
     /// Record an event's outcome. Exit 4 if already closed.
     Close(InboxCloseArgs),
+    /// Have the hub send one of the user's events to the agent once more, when it is free:
+    /// unchanged, flagged `repeat`, with the thread as it is then. Run it last in the turn.
+    Again(EventArg),
 }
 
 #[derive(Debug, Args)]
@@ -973,6 +976,14 @@ fn run_inbox(cmd: InboxCommand, dir: PathBuf, env: &Env) -> Result<Output> {
             let ev = store
                 .write(|tx, now| channel::inbox_close(tx, now, &a.event_id, outcome, a.note))?;
             Ok(Output::ok(json!({ "event": ev })))
+        }
+        InboxCommand::Again(a) => {
+            // The time once the write lock is held: an idle reading that began while this
+            // waited for the lock is older than the mark.
+            let (ev, at) = store.write_with(&Timestamp::now, |tx, now| {
+                Ok(((channel::again(tx, now, &a.event_id)?, now), true))
+            })?;
+            Ok(Output::ok(json!({ "event": ev, "again": at })))
         }
     }
 }

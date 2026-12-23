@@ -10,8 +10,10 @@
 //! - delivery bookkeeping: which events are due ([`due`]), recording a send ([`record_send`]),
 //!   the adapter's ack ([`ack`]), the ping;
 //! - the channel and the agent state kept in settings, and what the page and `mc status` show;
-//! - `mc inbox read|start|close` and the `--answers` check.
+//! - one event sent again on the agent's mark ([`again`], [`due_repeats`], slice 21);
+//! - `mc inbox read|start|close|again` and the `--answers` check.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -36,6 +38,8 @@ pub mod keys {
     /// `{state: working|idle|down, known: bool, at}`: the agent's process as the status poller
     /// last saw it.
     pub const AGENT: &str = crate::schema::keys::AGENT_STATE;
+    /// `{<event id>: <when marked>}`: the events to send once more ([`super::again`]).
+    pub const REPEATS: &str = crate::schema::keys::REPEAT_MARKS;
 }
 
 /// Sends after which an event is stuck until the next reconnect.
@@ -283,6 +287,23 @@ pub fn delivery_content(
     Ok((escape_markup(&object(&fields)), channel_meta(ev)))
 }
 
+/// What a repeat pushes (slice 21): the event's own fields, unchanged, then `repeat: true`,
+/// then its thread as it is now ([`repeat_context`]). The metadata gains `repeat: "true"`.
+pub fn repeat_content(
+    conn: &Connection,
+    state: &Path,
+    ev: &Event,
+) -> Result<(String, Map<String, Value>)> {
+    let mut fields = content_fields(ev, state);
+    fields.push(("repeat", "true".to_string()));
+    if let Some(ctx) = repeat_context(conn, ev)? {
+        fields.push(("context", ctx));
+    }
+    let mut meta = channel_meta(ev);
+    meta.insert("repeat".into(), json!("true"));
+    Ok((escape_markup(&object(&fields)), meta))
+}
+
 /// A send recorded: its number, the content and the metadata to push.
 pub type Prepared = (i64, String, Map<String, Value>);
 
@@ -290,6 +311,11 @@ pub type Prepared = (i64, String, Map<String, Value>);
 /// deferrals released (as the commit would release them), then the content read from the store
 /// as it will commit. `previous` is the event the connection delivered last
 /// ([`brief_context`]). `None` if the event has been started or closed meanwhile.
+///
+/// An event marked by [`again`] that was sent before goes as its repeat ([`repeat_content`]),
+/// and its mark is cleared here, in the same transaction. The send number is then
+/// [`REPEAT_SEND`] and `send_count` stays: a repeat is not one of the [`MAX_SENDS`]. If the
+/// user has undone or replaced it meanwhile, the mark is cleared and nothing is sent.
 pub fn prepare_send(
     conn: &Connection,
     state: &Path,
@@ -297,6 +323,30 @@ pub fn prepare_send(
     ev: &Event,
     previous: Option<&Previous>,
 ) -> Result<Option<Prepared>> {
+    if repeat_marks(conn)?.contains_key(&ev.id)
+        && let Some(cur) = event(conn, &ev.id)?
+    {
+        // A started event is never sent as itself, so one started before its first send goes
+        // as a repeat too. Any other event not sent yet goes now as itself, in its order, and
+        // keeps its mark unless it may no longer repeat.
+        let first = cur.send_count == 0 && cur.status != EventStatus::Started;
+        let dropped = no_repeat(conn, &cur)?.is_some();
+        if dropped || !first {
+            unmark(conn, &ev.id)?;
+        }
+        if dropped && !first {
+            return Ok(None);
+        }
+        if !first {
+            conn.execute(
+                "UPDATE events SET last_sent_at = ?1 WHERE id = ?2",
+                params![now, ev.id],
+            )?;
+            store::release_due_deferrals(conn, now)?;
+            let (content, meta) = repeat_content(conn, state, &cur)?;
+            return Ok(Some((REPEAT_SEND, content, meta)));
+        }
+    }
     let Some(n) = record_send(conn, now, &ev.id)? else {
         return Ok(None);
     };
@@ -421,19 +471,44 @@ pub fn thread_context(conn: &Connection, ev: &Event, brief: bool) -> Result<Opti
         params![ev.id, item_id, ev.at],
         |r| r.get(0),
     )?;
+    said_context(conn, ev, Some(item.state), cut).map(Some)
+}
+
+/// The `context` of a repeat: the thread as it is at the send, so what was said after the
+/// event is in it. The last [`CONTEXT_MESSAGES`] messages, the event's own left out, in the
+/// same form and size as [`thread_context`]. Every type carries it, a Decide too, and an event
+/// in the general thread, which has no `state`.
+pub fn repeat_context(conn: &Connection, ev: &Event) -> Result<Option<String>> {
+    let state = match ev.item_id.as_deref() {
+        Some(id) => match store::item(conn, id)? {
+            Some(it) => Some(it.state),
+            None => return Ok(None),
+        },
+        None => None,
+    };
+    said_context(conn, ev, state, i64::MAX).map(Some)
+}
+
+/// The context with the messages of `ev`'s thread saved before rowid `cut`, `ev`'s own left out.
+fn said_context(
+    conn: &Connection,
+    ev: &Event,
+    item_state: Option<crate::model::State>,
+    cut: i64,
+) -> Result<String> {
     let before = conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE item_id = ?1 AND rowid < ?2",
-        params![item_id, cut],
+        "SELECT COUNT(*) FROM messages WHERE item_id IS ?1 AND rowid < ?2 AND event_id IS NOT ?3",
+        params![ev.item_id, cut, ev.id],
         |r| r.get::<_, i64>(0),
     )? as usize;
     let sql = format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE item_id = ?1 AND rowid < ?2 \
-         ORDER BY rowid DESC LIMIT ?3"
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE item_id IS ?1 AND rowid < ?2 \
+         AND event_id IS NOT ?3 ORDER BY rowid DESC LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
     let recent = stmt
         .query_map(
-            params![item_id, cut, CONTEXT_MESSAGES as i64],
+            params![ev.item_id, cut, ev.id, CONTEXT_MESSAGES as i64],
             Message::from_row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -443,7 +518,6 @@ pub fn thread_context(conn: &Connection, ev: &Event, brief: bool) -> Result<Opti
         .map(|m| Entry::of(conn, m))
         .collect::<Result<Vec<_>>>()?;
 
-    let state = json!(item.state).to_string();
     let build = |kept: &[Entry], keep_newest: Option<usize>| -> String {
         let msgs: Vec<String> = kept
             .iter()
@@ -451,11 +525,13 @@ pub fn thread_context(conn: &Connection, ev: &Event, brief: bool) -> Result<Opti
             .rev()
             .map(|(i, e)| e.json(if i == 0 { keep_newest } else { None }))
             .collect();
-        object(&[
-            ("state", state.clone()),
-            ("earlier", (before - kept.len()).to_string()),
-            ("messages", format!("[{}]", msgs.join(","))),
-        ])
+        let mut f = Vec::new();
+        if let Some(s) = item_state {
+            f.push(("state", json!(s).to_string()));
+        }
+        f.push(("earlier", (before - kept.len()).to_string()));
+        f.push(("messages", format!("[{}]", msgs.join(","))));
+        object(&f)
     };
     let size = |s: &str| escape_markup(s).chars().count();
     let mut n = entries.len();
@@ -483,17 +559,19 @@ pub fn thread_context(conn: &Connection, ev: &Event, brief: bool) -> Result<Opti
         }
         ctx = build(&entries[..n], Some(lo));
     }
-    Ok(Some(ctx))
+    Ok(ctx)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Delivery
 
-/// The delivery timings (impl-notes): quiet period for burst actions, the idle re-send.
+/// The delivery timings (impl-notes): quiet period for burst actions, the idle re-send, and how
+/// long a marked event waits for the agent to be seen idle ([`due_repeats`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub quiet: Duration,
     pub resend: Duration,
+    pub repeat: Duration,
 }
 
 impl Default for Timing {
@@ -501,6 +579,7 @@ impl Default for Timing {
         Timing {
             quiet: Duration::seconds(3),
             resend: Duration::minutes(2),
+            repeat: Duration::seconds(30),
         }
     }
 }
@@ -540,6 +619,7 @@ pub fn replay(conn: &Connection) -> Result<Vec<Event>> {
 /// - never-sent message and decide events, at once;
 /// - never-sent burst actions, all together once the newest is `quiet` old;
 /// - sent but not started or closed, not stuck, last sent `resend` ago, while the agent is idle.
+///   One marked to be sent again goes as its repeat instead ([`due_repeats`]).
 pub fn due(conn: &Connection, now: Timestamp, t: Timing, agent_idle: bool) -> Result<Vec<Event>> {
     // One query, in saved order, so the three kinds interleave as they were saved.
     let open = events_where(conn, "status IN ('new', 'delivered') AND type <> 'ping'")?;
@@ -551,6 +631,7 @@ pub fn due(conn: &Connection, now: Timestamp, t: Timing, agent_idle: bool) -> Re
         .max()
         .is_some_and(|newest| newest <= now.minus(t.quiet));
     let cutoff = now.minus(t.resend);
+    let marks = repeat_marks(conn)?;
     Ok(open
         .into_iter()
         .filter(|e| {
@@ -558,12 +639,141 @@ pub fn due(conn: &Connection, now: Timestamp, t: Timing, agent_idle: bool) -> Re
                 !is_burst(e.event_type) || burst_ready
             } else {
                 agent_idle
+                    && !marks.contains_key(&e.id)
                     && e.send_count >= 1
                     && !e.stuck
                     && e.last_sent_at.is_none_or(|l| l <= cutoff)
             }
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sent again on the agent's mark (slice 21)
+
+/// The send number of a repeat. Ordinary sends count from 1.
+pub const REPEAT_SEND: i64 = 0;
+
+/// The marked events and when each was marked.
+fn repeat_marks(conn: &Connection) -> Result<BTreeMap<String, Timestamp>> {
+    Ok(match store::get_setting(conn, keys::REPEATS)? {
+        Some(v) => serde_json::from_value(v)?,
+        None => BTreeMap::new(),
+    })
+}
+
+/// While it is marked an event is not stuck: it is about to be sent.
+fn mark(conn: &Connection, now: Timestamp, id: &str) -> Result<()> {
+    let mut m = repeat_marks(conn)?;
+    m.insert(id.to_string(), now);
+    store::set_setting(conn, keys::REPEATS, &json!(m))?;
+    conn.execute("UPDATE events SET stuck = 0 WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+/// Clears the mark. An event out of ordinary sends is stuck again until it is started or
+/// closed, so a mark never earns it one more ([`due`]).
+fn unmark(conn: &Connection, id: &str) -> Result<()> {
+    let mut m = repeat_marks(conn)?;
+    if m.remove(id).is_some() {
+        store::set_setting(conn, keys::REPEATS, &json!(m))?;
+        conn.execute(
+            "UPDATE events SET stuck = 1 \
+             WHERE id = ?1 AND status IN ('new', 'delivered') AND send_count >= ?2",
+            params![id, MAX_SENDS],
+        )?;
+    }
+    Ok(())
+}
+
+/// Why `ev` may not be sent again, or `None` if it may: the hub's own events (a ping, a focus
+/// event), a closed one, one the user has undone, and a decide or done something newer has
+/// replaced ([`crate::ops::superseded`]), which the user no longer stands by.
+fn no_repeat(conn: &Connection, ev: &Event) -> Result<Option<String>> {
+    let id = &ev.id;
+    if ev.event_type.device_optional() || ev.device.is_none() {
+        return Ok(Some(format!(
+            "event {id} is the hub's own {}, not something the user sent",
+            ev.event_type
+        )));
+    }
+    if ev.status == EventStatus::Closed {
+        return Ok(Some(format!("event {id} is closed")));
+    }
+    let undone: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE json_extract(payload, '$.undoes') = ?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if undone {
+        return Ok(Some(format!("the user has undone event {id}")));
+    }
+    if let Some(item_id) = &ev.item_id
+        && let Some(it) = store::item(conn, item_id)?
+        && crate::ops::superseded(&it, ev)
+    {
+        return Ok(Some(format!(
+            "superseded: a newer change to {item_id} replaced this {}",
+            ev.event_type
+        )));
+    }
+    Ok(None)
+}
+
+/// `mc inbox again`: marks one event the user sent, to be sent to the agent once more when it
+/// is free ([`due_repeats`]). Marking it again before that only moves the mark's time. A
+/// started event can be marked and stays started. A stuck one is not stuck while it is
+/// marked. Refused (exit 2, field `eventId`): see [`no_repeat`], and an unknown id.
+pub fn again(conn: &Connection, now: Timestamp, id: &str) -> Result<Event> {
+    let ev = load_event(conn, id, "eventId")?;
+    if let Some(why) = no_repeat(conn, &ev)? {
+        return Err(Error::rejected(why, "eventId"));
+    }
+    mark(conn, now, id)?;
+    Ok(event(conn, id)?.expect("event exists"))
+}
+
+/// The agent's state as the status poller last read it, and when that reading began.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading {
+    pub state: AgentState,
+    pub began: Timestamp,
+}
+
+/// The marked events to send now, oldest first: on an idle reading that began after the mark
+/// (an older one says nothing about the turn the mark was made in), or `repeat` after the mark
+/// whatever the reading says, because Claude Code can report a session busy for an hour while
+/// it sits between turns. A session waiting for the user (a dialog) holds them. An event never
+/// sent yet goes first as itself ([`due`]).
+pub fn due_repeats(conn: &Connection, now: Timestamp, t: Timing, r: Reading) -> Result<Vec<Event>> {
+    let marks = repeat_marks(conn)?;
+    if marks.is_empty() || r.state == AgentState::Waiting {
+        return Ok(Vec::new());
+    }
+    let cutoff = now.minus(t.repeat);
+    let ready = |id: &str| {
+        marks
+            .get(id)
+            .is_some_and(|at| *at <= cutoff || (r.state == AgentState::Idle && r.began > *at))
+    };
+    Ok(events_where(
+        conn,
+        "status = 'started' OR (status <> 'closed' AND send_count >= 1)",
+    )?
+    .into_iter()
+    .filter(|e| ready(&e.id))
+    .collect())
+}
+
+/// A repeat whose frame never reached the connection: marked again, unless it is closed or the
+/// agent has marked it anew meanwhile.
+pub fn unsend_repeat(conn: &Connection, now: Timestamp, id: &str) -> Result<()> {
+    match event(conn, id)? {
+        Some(ev) if ev.status != EventStatus::Closed && !repeat_marks(conn)?.contains_key(id) => {
+            mark(conn, now, id)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Records one send: `send_count` + 1, `last_sent_at`, and `stuck` once it reaches
@@ -866,6 +1076,7 @@ fn already(ev: &Event) -> Error {
 /// paths in `<state>/uploads/` ([`picture_paths`]).
 pub fn inbox(conn: &Connection, state: &Path) -> Result<Value> {
     let mut out = Vec::new();
+    let marks = repeat_marks(conn)?;
     for mut e in store::open_events(conn)? {
         if e.payload.get("images").is_some() {
             e.payload["images"] = json!(picture_paths(state, &e.payload));
@@ -888,6 +1099,7 @@ pub fn inbox(conn: &Connection, state: &Path) -> Result<Value> {
             "lastSentAt": e.last_sent_at,
             "stuck": e.stuck,
             "startedAt": e.started_at,
+            "again": marks.get(&e.id),
         }));
     }
     Ok(json!({ "events": out }))
@@ -923,7 +1135,7 @@ pub fn start(conn: &Connection, now: Timestamp, id: &str) -> Result<Event> {
 
 /// The one way an event closes, whoever closes it (`mc inbox close`, a `--answers` write, a
 /// reply, a superseded ping): status closed with the outcome, and the delivery bookkeeping
-/// cleared (`stuck`). Returns false, changing nothing, if it was already closed.
+/// cleared (`stuck`, the mark to send it again). Returns false, changing nothing, if it was already closed.
 pub fn finish(
     conn: &Connection,
     now: Timestamp,
@@ -931,6 +1143,7 @@ pub fn finish(
     outcome: OutcomeKind,
     note: Option<&str>,
 ) -> Result<bool> {
+    unmark(conn, id)?;
     Ok(conn.execute(
         "UPDATE events SET status = 'closed', outcome_kind = ?1, outcome_note = ?2, \
          outcome_at = ?3, closed_at = ?3, stuck = 0 WHERE id = ?4 AND status <> 'closed'",

@@ -398,7 +398,7 @@ pub(crate) struct Hub {
     /// the connections in order.
     delivery: tokio::sync::Mutex<()>,
     /// The agent's state from the last status run.
-    agent: Mutex<channel::AgentState>,
+    agent: Mutex<channel::Reading>,
     session: String,
     timing: channel::Timing,
     delivery_tick: Option<Duration>,
@@ -632,7 +632,10 @@ pub async fn serve_locked(
         adapters: Mutex::new(adapter::Adapters::default()),
         wake: tokio::sync::Notify::new(),
         delivery: tokio::sync::Mutex::new(()),
-        agent: Mutex::new(channel::AgentState::Down),
+        agent: Mutex::new(channel::Reading {
+            state: channel::AgentState::Down,
+            began: (cfg.clock)(),
+        }),
         session: cfg.session.clone(),
         timing: cfg.delivery,
         delivery_tick: cfg.delivery_tick,
