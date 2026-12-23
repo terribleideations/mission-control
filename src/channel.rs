@@ -330,7 +330,9 @@ pub fn prepare_send(
             unmark(conn, &ev.id)?;
             return Ok(None);
         }
-        if cur.send_count >= 1 {
+        // A started event is never sent as itself, so one started before its first send goes
+        // as a repeat too.
+        if cur.send_count >= 1 || cur.status == EventStatus::Started {
             unmark(conn, &ev.id)?;
             conn.execute(
                 "UPDATE events SET last_sent_at = ?1 WHERE id = ?2",
@@ -741,18 +743,22 @@ pub fn due_repeats(conn: &Connection, now: Timestamp, t: Timing, r: Reading) -> 
             .get(id)
             .is_some_and(|at| *at <= cutoff || (r.state == AgentState::Idle && r.began > *at))
     };
-    Ok(
-        events_where(conn, "status <> 'closed' AND send_count >= 1")?
-            .into_iter()
-            .filter(|e| ready(&e.id))
-            .collect(),
-    )
+    Ok(events_where(
+        conn,
+        "status = 'started' OR (status <> 'closed' AND send_count >= 1)",
+    )?
+    .into_iter()
+    .filter(|e| ready(&e.id))
+    .collect())
 }
 
-/// A repeat whose frame never reached the connection: marked again, unless closed meanwhile.
+/// A repeat whose frame never reached the connection: marked again, unless it is closed or the
+/// agent has marked it anew meanwhile.
 pub fn unsend_repeat(conn: &Connection, now: Timestamp, id: &str) -> Result<()> {
     match event(conn, id)? {
-        Some(ev) if ev.status != EventStatus::Closed => mark(conn, now, id),
+        Some(ev) if ev.status != EventStatus::Closed && !repeat_marks(conn)?.contains_key(id) => {
+            mark(conn, now, id)
+        }
         _ => Ok(()),
     }
 }

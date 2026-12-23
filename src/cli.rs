@@ -978,8 +978,11 @@ fn run_inbox(cmd: InboxCommand, dir: PathBuf, env: &Env) -> Result<Output> {
             Ok(Output::ok(json!({ "event": ev })))
         }
         InboxCommand::Again(a) => {
-            let (ev, at) =
-                store.write(|tx, now| Ok((channel::again(tx, now, &a.event_id)?, now)))?;
+            // The time once the write lock is held: an idle reading that began while this
+            // waited for the lock is older than the mark.
+            let (ev, at) = store.write_with(&Timestamp::now, |tx, now| {
+                Ok(((channel::again(tx, now, &a.event_id)?, now), true))
+            })?;
             Ok(Output::ok(json!({ "event": ev, "again": at })))
         }
     }

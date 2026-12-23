@@ -3111,9 +3111,50 @@ fn a_marked_event_is_not_stuck_and_an_older_idle_reading_does_not_send_it() {
     let idle = AgentState::Idle;
     assert!(ids(idle, at.minus(sec(1)), at.plus(sec(5))).is_empty());
     assert!(ids(idle, at, at.plus(sec(5))).is_empty());
-    assert_eq!(ids(idle, at.plus(sec(1)), at.plus(sec(5))), [id.clone()]);
+    assert_eq!(
+        ids(idle, at.plus(sec(1)), at.plus(sec(5))),
+        std::slice::from_ref(&id)
+    );
     for s in [idle, AgentState::Working, AgentState::Down] {
-        assert_eq!(ids(s, at.minus(sec(1)), at.plus(sec(30))), [id.clone()]);
+        assert_eq!(
+            ids(s, at.minus(sec(1)), at.plus(sec(30))),
+            std::slice::from_ref(&id)
+        );
     }
     assert!(ids(AgentState::Waiting, at.plus(sec(1)), at.plus(sec(90))).is_empty());
+}
+
+#[test]
+fn an_event_started_before_its_first_send_repeats_and_a_lost_repeat_is_marked_again() {
+    use mc::channel::{AgentState, Reading, Timing, due_repeats, prepare_send, unsend_repeat};
+    let (_t, dir) = fresh();
+    let id = stored_message(&dir, None, "ship it");
+    for cmd in ["start", "again"] {
+        let (code, out) = mc(&dir, &["inbox", cmd, &id]);
+        assert_eq!(code, 0, "{cmd}: {out}");
+    }
+    let at = ts(mark_of(&dir, &id).as_str().unwrap());
+    let later = at.plus(time::Duration::seconds(31));
+    let reading = Reading {
+        state: AgentState::Working,
+        began: at,
+    };
+    let mut store = Store::open(&dir).unwrap();
+    let due = due_repeats(store.conn(), later, Timing::default(), reading).unwrap();
+    assert_eq!(due.iter().map(|e| &e.id).collect::<Vec<_>>(), [&id]);
+    let sent = store
+        .write_at(later, |tx, now| prepare_send(tx, &dir, now, &due[0], None))
+        .unwrap()
+        .expect("sent");
+    assert_eq!(parsed(&sent.1)["repeat"], json!(true));
+    assert_eq!(mark_of(&dir, &id), Value::Null);
+
+    // Its frame never left: marked again. A newer mark is not overwritten.
+    let much_later = later.plus(time::Duration::seconds(60));
+    for now in [later, much_later] {
+        store
+            .write_at(now, |tx, now| unsend_repeat(tx, now, &id))
+            .unwrap();
+        assert_eq!(mark_of(&dir, &id), json!(later));
+    }
 }
