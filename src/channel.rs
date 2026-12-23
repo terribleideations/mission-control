@@ -326,14 +326,18 @@ pub fn prepare_send(
     if repeat_marks(conn)?.contains_key(&ev.id)
         && let Some(cur) = event(conn, &ev.id)?
     {
-        if no_repeat(conn, &cur)?.is_some() {
+        // A started event is never sent as itself, so one started before its first send goes
+        // as a repeat too. Any other event not sent yet goes now as itself, in its order, and
+        // keeps its mark unless it may no longer repeat.
+        let first = cur.send_count == 0 && cur.status != EventStatus::Started;
+        let dropped = no_repeat(conn, &cur)?.is_some();
+        if dropped || !first {
             unmark(conn, &ev.id)?;
+        }
+        if dropped && !first {
             return Ok(None);
         }
-        // A started event is never sent as itself, so one started before its first send goes
-        // as a repeat too.
-        if cur.send_count >= 1 || cur.status == EventStatus::Started {
-            unmark(conn, &ev.id)?;
+        if !first {
             conn.execute(
                 "UPDATE events SET last_sent_at = ?1 WHERE id = ?2",
                 params![now, ev.id],
@@ -658,16 +662,26 @@ fn repeat_marks(conn: &Connection) -> Result<BTreeMap<String, Timestamp>> {
     })
 }
 
+/// While it is marked an event is not stuck: it is about to be sent.
 fn mark(conn: &Connection, now: Timestamp, id: &str) -> Result<()> {
     let mut m = repeat_marks(conn)?;
     m.insert(id.to_string(), now);
-    store::set_setting(conn, keys::REPEATS, &json!(m))
+    store::set_setting(conn, keys::REPEATS, &json!(m))?;
+    conn.execute("UPDATE events SET stuck = 0 WHERE id = ?1", [id])?;
+    Ok(())
 }
 
+/// Clears the mark. An event out of ordinary sends is stuck again until it is started or
+/// closed, so a mark never earns it one more ([`due`]).
 fn unmark(conn: &Connection, id: &str) -> Result<()> {
     let mut m = repeat_marks(conn)?;
     if m.remove(id).is_some() {
         store::set_setting(conn, keys::REPEATS, &json!(m))?;
+        conn.execute(
+            "UPDATE events SET stuck = 1 \
+             WHERE id = ?1 AND status IN ('new', 'delivered') AND send_count >= ?2",
+            params![id, MAX_SENDS],
+        )?;
     }
     Ok(())
 }
@@ -708,15 +722,14 @@ fn no_repeat(conn: &Connection, ev: &Event) -> Result<Option<String>> {
 
 /// `mc inbox again`: marks one event the user sent, to be sent to the agent once more when it
 /// is free ([`due_repeats`]). Marking it again before that only moves the mark's time. A
-/// started event can be marked and stays started. A stuck one is no longer stuck: it is about
-/// to be sent. Refused (exit 2, field `eventId`): see [`no_repeat`], and an unknown id.
+/// started event can be marked and stays started. A stuck one is not stuck while it is
+/// marked. Refused (exit 2, field `eventId`): see [`no_repeat`], and an unknown id.
 pub fn again(conn: &Connection, now: Timestamp, id: &str) -> Result<Event> {
     let ev = load_event(conn, id, "eventId")?;
     if let Some(why) = no_repeat(conn, &ev)? {
         return Err(Error::rejected(why, "eventId"));
     }
     mark(conn, now, id)?;
-    conn.execute("UPDATE events SET stuck = 0 WHERE id = ?1", [id])?;
     Ok(event(conn, id)?.expect("event exists"))
 }
 

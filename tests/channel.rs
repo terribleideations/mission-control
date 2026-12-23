@@ -192,9 +192,10 @@ impl Adapter {
     /// nothing is waiting on the adapter's stdout. Replay on a connect is not a delivery round:
     /// wait for the setup to end first ([`Loop::Setups`]).
     async fn nothing_more(&mut self, hub: &TestHub, what: &str) {
-        let before = sends(&hub.dir);
+        let before = (sends(&hub.dir), last_sent(&hub.dir));
         hub.after_passes(Loop::Delivery, 2).await;
-        assert_eq!(sends(&hub.dir), before, "a send was recorded: {what}");
+        let after = (sends(&hub.dir), last_sent(&hub.dir));
+        assert_eq!(after, before, "a send was recorded: {what}");
         let late = self.queued().await;
         assert!(late.is_empty(), "{what}: {late:#?}");
     }
@@ -341,6 +342,16 @@ fn sends(dir: &Path) -> i64 {
         .iter()
         .map(|e| e["sendCount"].as_i64().unwrap_or(0))
         .sum()
+}
+
+/// When each event was last sent: a repeat changes this and no send count.
+fn last_sent(dir: &Path) -> Vec<Value> {
+    export(dir)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| json!([e["id"], e["lastSentAt"]]))
+        .collect()
 }
 
 /// Moves the hub's clock past the quiet period, so a burst action is due on the next round.
@@ -2977,6 +2988,7 @@ async fn a_marked_event_goes_after_thirty_seconds_with_the_reading_stuck_at_work
     assert_eq!(again(&hub, &e).0, 0);
     hub.advance(Duration::from_secs(20));
     a.nothing_more(&hub, "not before 30 s").await;
+    assert!(mark_of(&hub.dir, &e).is_string());
     hub.advance(Duration::from_secs(11));
     let n = a.note(PATIENT).await.expect("sent again at 30 s");
     assert_eq!(event_id(&n), e);
@@ -2996,6 +3008,7 @@ async fn a_marked_event_waits_while_the_agent_waits_for_the_user() {
     assert_eq!(again(&hub, &e).0, 0);
     hub.advance(Duration::from_secs(600));
     a.nothing_more(&hub, "a dialog holds it").await;
+    assert!(mark_of(&hub.dir, &e).is_string());
     agents.ada("busy");
     let n = a.note(PATIENT).await.expect("sent once the dialog is gone");
     assert_eq!(event_id(&n), e);
@@ -3038,6 +3051,7 @@ async fn a_marked_event_undone_closed_or_replaced_before_the_repeat_is_dropped()
         assert_eq!(code, 0, "{out}");
     }
 
+    let sent_before = event_row(&hub.dir, &done)["lastSentAt"].clone();
     // The user undoes the first and reopens the third; the agent closes the second.
     act(
         &hub,
@@ -3057,6 +3071,7 @@ async fn a_marked_event_undone_closed_or_replaced_before_the_repeat_is_dropped()
     a.nothing_more(&hub, "dropped").await;
     let marks = mc::store::get_setting(hub.store().conn(), mc::schema::keys::REPEAT_MARKS).unwrap();
     assert_eq!(marks, Some(json!({})), "no mark is left behind");
+    assert_eq!(event_row(&hub.dir, &done)["lastSentAt"], sent_before);
 
     // And each is refused from now on.
     for (id, why) in [
@@ -3157,4 +3172,52 @@ fn an_event_started_before_its_first_send_repeats_and_a_lost_repeat_is_marked_ag
             .unwrap();
         assert_eq!(mark_of(&dir, &id), json!(later));
     }
+}
+
+/// Marks an event in a store no hub serves; returns a time when its repeat is due.
+fn marked(dir: &Path, id: &str) -> Timestamp {
+    let (code, out) = mc(dir, &["inbox", "again", id]);
+    assert_eq!(code, 0, "{out}");
+    ts(out["again"].as_str().unwrap()).plus(time::Duration::seconds(31))
+}
+
+/// Prepares one send of an event at `at`; returns its send number.
+fn send_at(dir: &Path, id: &str, at: Timestamp) -> Option<i64> {
+    let mut store = Store::open(dir).unwrap();
+    let ev = mc::channel::load_event(store.conn(), id, "id").unwrap();
+    store
+        .write_at(at, |tx, now| {
+            mc::channel::prepare_send(tx, dir, now, &ev, None)
+        })
+        .unwrap()
+        .map(|s| s.0)
+}
+
+#[test]
+fn a_mark_earns_a_stuck_event_no_ordinary_send() {
+    let (_t, dir) = fresh();
+    let id = stored_message(&dir, None, "ship it");
+    make_stuck(&dir, &id);
+    let at = marked(&dir, &id);
+    assert_eq!(event_row(&dir, &id)["stuck"], json!(false));
+    assert_eq!(send_at(&dir, &id, at), Some(mc::channel::REPEAT_SEND));
+    // The repeat has gone: out of ordinary sends, as before the mark.
+    assert_eq!(event_row(&dir, &id)["stuck"], json!(true));
+    let later = at.plus(time::Duration::minutes(10));
+    let store = Store::open(&dir).unwrap();
+    let due = mc::channel::due(store.conn(), later, Default::default(), true).unwrap();
+    assert!(due.is_empty(), "{due:?}");
+}
+
+#[test]
+fn a_marked_event_undone_before_its_first_send_still_goes_in_its_turn_as_itself() {
+    let (_t, dir) = fresh();
+    seed(&dir, &[("D-1", Kind::Do, State::Open)]);
+    let rev = show(&dir, "D-1")["contentRev"].as_i64();
+    let done = stored_event(&dir, EventType::Done, "D-1", json!({}), rev);
+    let at = marked(&dir, &done);
+    let undo = json!({ "undoes": done });
+    stored_event(&dir, EventType::Reopen, "D-1", undo, None);
+    assert_eq!(send_at(&dir, &done, at), Some(1));
+    assert_eq!(mark_of(&dir, &done), Value::Null);
 }
