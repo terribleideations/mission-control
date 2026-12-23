@@ -2833,3 +2833,287 @@ async fn an_unclosed_focus_start_is_replayed_to_a_restarted_agent() {
     b.nothing_more(&hub, "once per connection").await;
     b.kill().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Sent again on the agent's mark (`mc inbox again`, slice 21)
+
+/// Runs `mc inbox again`; returns the exit code and the output.
+fn again(hub: &TestHub, id: &str) -> (i32, Value) {
+    mc_with_port(&hub.dir, hub.port, &["inbox", "again", id])
+}
+
+/// The mark on an open event, as `mc inbox read` shows it (null: none).
+fn mark_of(dir: &Path, id: &str) -> Value {
+    let (code, inbox) = mc(dir, &["inbox", "read"]);
+    assert_eq!(code, 0, "{inbox}");
+    inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(id))
+        .unwrap_or_else(|| panic!("{id} is not open"))["again"]
+        .clone()
+}
+
+/// A hub on `items`, its agent reading `status`, and the connected adapter.
+async fn hub_reading(
+    items: &[(&str, Kind, State)],
+    status_now: &str,
+) -> (TestHub, String, Agents, Adapter) {
+    let agents = Agents::new();
+    agents.ada(status_now);
+    let (hub, token) = hub_with(
+        items,
+        Opts {
+            status_cmd: agents.cmd(),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (a, ping) = ada(&hub).await;
+    answered(&hub, &ping);
+    (hub, token, agents, a)
+}
+
+async fn reads(hub: &TestHub, state: &str) {
+    eventually(PATIENT, state, || {
+        status(hub)["agent"]["state"] == json!(state)
+    })
+    .await;
+}
+
+/// The next notification is `id`, and the hub has its ack.
+async fn delivered(hub: &TestHub, a: &mut Adapter, id: &str) -> Value {
+    let n = a.note(PATIENT).await.expect("a delivery");
+    assert_eq!(event_id(&n), id, "{n}");
+    eventually(PATIENT, "delivered", || {
+        event_row(&hub.dir, id)["status"] != json!("new")
+    })
+    .await;
+    n
+}
+
+/// `n` is the repeat of the event first sent as `first`: every field of it unchanged, plus the
+/// flag, and the thread. Returns the context.
+fn is_repeat_of(n: &Value, first: &Value) -> Value {
+    let mut meta = n["meta"].as_object().unwrap().clone();
+    assert_eq!(meta.remove("repeat"), Some(json!("true")), "{n}");
+    assert_eq!(json!(meta), first["meta"]);
+    let mut again = parsed(n["content"].as_str().unwrap());
+    let mut once = parsed(first["content"].as_str().unwrap());
+    let again = again.as_object_mut().unwrap();
+    let once = once.as_object_mut().unwrap();
+    assert_eq!(once.get("repeat"), None, "the first send has no flag");
+    assert_eq!(again.remove("repeat"), Some(json!(true)));
+    once.remove("context");
+    let ctx = again.remove("context").expect("a repeat has its thread");
+    assert_eq!(again, once);
+    ctx
+}
+
+const TWO: &[(&str, Kind, State)] = &[
+    ("D-1", Kind::Do, State::Open),
+    ("D-2", Kind::Do, State::Open),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_event_goes_once_more_when_the_agent_turns_idle_and_the_others_do_not() {
+    let (hub, token, agents, mut a) = hub_reading(TWO, "busy").await;
+    reads(&hub, "working").await;
+    let other = message(&hub, &token, Some("D-2"), "leave me").await;
+    delivered(&hub, &mut a, &other).await;
+    let e = message(&hub, &token, Some("D-1"), "ship it").await;
+    let first = delivered(&hub, &mut a, &e).await;
+    let newer = message(&hub, &token, Some("D-1"), "after lunch").await;
+    delivered(&hub, &mut a, &newer).await;
+
+    let (code, out) = again(&hub, &e);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["event"]["id"], json!(e));
+    assert_eq!(out["again"], mark_of(&hub.dir, &e));
+    // Marked twice before it goes: still one repeat.
+    assert_eq!(again(&hub, &e).0, 0);
+    a.nothing_more(&hub, "not while working").await;
+    assert!(mark_of(&hub.dir, &e).is_string());
+
+    agents.ada("idle");
+    let n = a.note(PATIENT).await.expect("sent again once idle");
+    assert_eq!(event_id(&n), e);
+    let ctx = is_repeat_of(&n, &first);
+    assert_eq!(ctx["state"], json!("open"));
+    let said: Vec<&Value> = ctx["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["text"])
+        .collect();
+    assert_eq!(
+        said,
+        [&json!("after lunch")],
+        "the newer message, not its own"
+    );
+    // One mark, one repeat; it is not one of the three sends.
+    assert_eq!(mark_of(&hub.dir, &e), Value::Null);
+    assert_eq!(event_row(&hub.dir, &e)["sendCount"], json!(1));
+    a.nothing_more(&hub, "once, and only the marked one").await;
+
+    // A new mark: a second repeat.
+    assert_eq!(again(&hub, &e).0, 0);
+    let n = a.note(PATIENT).await.expect("a second repeat");
+    assert_eq!(event_id(&n), e);
+    is_repeat_of(&n, &first);
+    for id in [&other, &newer] {
+        assert_eq!(event_row(&hub.dir, id)["sendCount"], json!(1));
+    }
+    a.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_event_goes_after_thirty_seconds_with_the_reading_stuck_at_working() {
+    let (hub, token, _agents, mut a) = hub_reading(TWO, "busy").await;
+    reads(&hub, "working").await;
+    let e = message(&hub, &token, None, "ship it").await;
+    let first = delivered(&hub, &mut a, &e).await;
+    assert_eq!(again(&hub, &e).0, 0);
+    hub.advance(Duration::from_secs(20));
+    a.nothing_more(&hub, "not before 30 s").await;
+    hub.advance(Duration::from_secs(11));
+    let n = a.note(PATIENT).await.expect("sent again at 30 s");
+    assert_eq!(event_id(&n), e);
+    // A general message carries its thread too, with no item state.
+    let ctx = is_repeat_of(&n, &first);
+    assert_eq!(ctx, json!({ "earlier": 0, "messages": [] }));
+    a.nothing_more(&hub, "once").await;
+    a.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_event_waits_while_the_agent_waits_for_the_user() {
+    let (hub, token, agents, mut a) = hub_reading(TWO, "waiting").await;
+    reads(&hub, "waiting").await;
+    let e = message(&hub, &token, Some("D-1"), "ship it").await;
+    delivered(&hub, &mut a, &e).await;
+    assert_eq!(again(&hub, &e).0, 0);
+    hub.advance(Duration::from_secs(600));
+    a.nothing_more(&hub, "a dialog holds it").await;
+    agents.ada("busy");
+    let n = a.note(PATIENT).await.expect("sent once the dialog is gone");
+    assert_eq!(event_id(&n), e);
+    a.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_started_event_marked_goes_again_and_stays_started() {
+    let (hub, token, _agents, mut a) = hub_reading(TWO, "idle").await;
+    let e = message(&hub, &token, Some("D-1"), "ship it").await;
+    let first = delivered(&hub, &mut a, &e).await;
+    let (code, out) = mc_with_port(&hub.dir, hub.port, &["inbox", "start", &e]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(again(&hub, &e).0, 0);
+    let n = a.note(PATIENT).await.expect("sent again");
+    is_repeat_of(&n, &first);
+    hub.after_passes(Loop::Delivery, 2).await;
+    assert_eq!(event_row(&hub.dir, &e)["status"], json!("started"));
+    a.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_event_undone_closed_or_replaced_before_the_repeat_is_dropped() {
+    let items = &[
+        ("D-1", Kind::Do, State::Open),
+        ("D-2", Kind::Do, State::Open),
+        ("Q-3", Kind::Question, State::Open),
+    ];
+    let (hub, token, _agents, mut a) = hub_reading(items, "busy").await;
+    reads(&hub, "working").await;
+    let done = act(&hub, &token, "done", Some("D-1"), json!({})).await;
+    past_quiet(&hub);
+    delivered(&hub, &mut a, &done).await;
+    let closed = message(&hub, &token, Some("D-2"), "never mind").await;
+    delivered(&hub, &mut a, &closed).await;
+    let decided = decide(&hub, &token, "Q-3", json!({ "text": "yes" })).await;
+    delivered(&hub, &mut a, &decided).await;
+    for id in [&done, &closed, &decided] {
+        let (code, out) = again(&hub, id);
+        assert_eq!(code, 0, "{out}");
+    }
+
+    // The user undoes the first and reopens the third; the agent closes the second.
+    act(
+        &hub,
+        &token,
+        "reopen",
+        Some("D-1"),
+        json!({ "undoes": done }),
+    )
+    .await;
+    act(&hub, &token, "reopen", Some("Q-3"), json!({})).await;
+    answered(&hub, &closed);
+    hub.advance(Duration::from_secs(60));
+    // The two reopens arrive; none of the three comes again.
+    for n in a.notes(2).await {
+        assert_eq!(n["meta"]["type"], json!("reopen"), "{n}");
+    }
+    a.nothing_more(&hub, "dropped").await;
+    let marks = mc::store::get_setting(hub.store().conn(), mc::schema::keys::REPEAT_MARKS).unwrap();
+    assert_eq!(marks, Some(json!({})), "no mark is left behind");
+
+    // And each is refused from now on.
+    for (id, why) in [
+        (&done, "undone"),
+        (&closed, "closed"),
+        (&decided, "superseded"),
+    ] {
+        let (code, out) = again(&hub, id);
+        assert_eq!((code, &out["field"]), (2, &json!("eventId")), "{out}");
+        assert!(out["error"].as_str().unwrap().contains(why), "{out}");
+    }
+    a.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn again_refuses_an_unknown_event_and_the_hubs_own() {
+    let (hub, _token) = hub_with(TWO, Opts::default()).await;
+    let (a, ping) = ada(&hub).await;
+    for (id, why) in [(uuid(), "no event"), (ping, "the hub's own")] {
+        let (code, out) = again(&hub, &id);
+        assert_eq!((code, &out["field"]), (2, &json!("eventId")), "{out}");
+        assert!(out["error"].as_str().unwrap().contains(why), "{out}");
+    }
+    a.kill().await;
+}
+
+#[test]
+fn a_marked_event_is_not_stuck_and_an_older_idle_reading_does_not_send_it() {
+    use mc::channel::{AgentState, Reading, Timing, due_repeats};
+    let (_t, dir) = fresh();
+    let id = stored_message(&dir, None, "ship it");
+    make_stuck(&dir, &id);
+    let (code, out) = mc(&dir, &["inbox", "again", &id]);
+    assert_eq!((code, &out["event"]["stuck"]), (0, &json!(false)), "{out}");
+    let store = Store::open(&dir).unwrap();
+    assert!(mc::channel::stuck_events(store.conn()).unwrap().is_empty());
+
+    let at = ts(out["again"].as_str().unwrap());
+    let sec = time::Duration::seconds;
+    let ids = |state, began, now| -> Vec<String> {
+        due_repeats(
+            store.conn(),
+            now,
+            Timing::default(),
+            Reading { state, began },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
+    };
+    let idle = AgentState::Idle;
+    assert!(ids(idle, at.minus(sec(1)), at.plus(sec(5))).is_empty());
+    assert!(ids(idle, at, at.plus(sec(5))).is_empty());
+    assert_eq!(ids(idle, at.plus(sec(1)), at.plus(sec(5))), [id.clone()]);
+    for s in [idle, AgentState::Working, AgentState::Down] {
+        assert_eq!(ids(s, at.minus(sec(1)), at.plus(sec(30))), [id.clone()]);
+    }
+    assert!(ids(AgentState::Waiting, at.plus(sec(1)), at.plus(sec(90))).is_empty());
+}

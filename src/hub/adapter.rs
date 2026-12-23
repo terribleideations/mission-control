@@ -231,7 +231,14 @@ async fn send_all(
 /// Undoes the recording of send `n` of an event whose frame never reached the connection.
 async fn unsend(hub: &Arc<Hub>, id: String, n: i64) {
     let r = hub
-        .write(move |t, _| Ok((channel::unsend(t, &id, n)?, true)))
+        .write(move |t, now| {
+            if n == channel::REPEAT_SEND {
+                channel::unsend_repeat(t, now, &id)?;
+            } else {
+                channel::unsend(t, &id, n)?;
+            }
+            Ok(((), true))
+        })
         .await;
     if let Err(e) = r {
         eprintln!("{}", json!({ "error": format!("delivery: {e}") }));
@@ -277,13 +284,18 @@ async fn delivery_round(hub: &Arc<Hub>, t: channel::Timing) {
         return;
     };
     // Only an explicit idle allows re-sends; waiting (a dialog, a question) does not.
-    let idle = hub
-        .agent
-        .lock()
-        .map(|a| *a == AgentState::Idle)
-        .unwrap_or(false);
+    let Ok(reading) = hub.agent.lock().map(|a| *a) else {
+        return;
+    };
+    let idle = reading.state == AgentState::Idle;
     let due = hub
-        .db(move |s, now| s.read(|c| channel::due(c, now, t, idle)))
+        .db(move |s, now| {
+            s.read(|c| {
+                let mut events = channel::due(c, now, t, idle)?;
+                events.extend(channel::due_repeats(c, now, t, reading)?);
+                Ok(events)
+            })
+        })
         .await;
     match due {
         Ok(events) if !events.is_empty() => {
@@ -606,6 +618,7 @@ pub(crate) async fn heartbeat(State(hub): State<Arc<Hub>>, body: Bytes) -> Respo
 /// failing command, or output that is not the expected JSON, is "down" and not known.
 pub(crate) async fn status_loop(hub: Arc<Hub>, cmd: String, every: Duration) {
     loop {
+        let began = hub.now();
         let (state, known) = match run_status(&cmd).await {
             Some(text) => match channel::parse_agents(&text, &hub.session) {
                 Some(s) => (s, true),
@@ -616,7 +629,10 @@ pub(crate) async fn status_loop(hub: Arc<Hub>, cmd: String, every: Duration) {
         let was_idle = hub
             .agent
             .lock()
-            .map(|mut a| std::mem::replace(&mut *a, state) == AgentState::Idle)
+            .map(|mut a| {
+                std::mem::replace(&mut *a, channel::Reading { state, began }).state
+                    == AgentState::Idle
+            })
             .unwrap_or(false);
         let r = hub
             .db(move |s, now| {

@@ -16,6 +16,8 @@ pub mod keys {
     pub const CHANNEL_STATE: &str = "channel_state";
     /// The agent's process as the status poller last saw it (`gilfoyle_state` before v6).
     pub const AGENT_STATE: &str = "agent_state";
+    /// The events the agent asked to be sent again: `{<event id>: <when marked>}` (slice 21).
+    pub const REPEAT_MARKS: &str = "repeat_marks";
 }
 
 /// v1 and v2: the item columns whose change bumps `content_rev`. Frozen: v1 is never changed.
