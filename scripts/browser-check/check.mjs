@@ -6087,6 +6087,118 @@ try {
     await sleep(300);
   }
 
+  // --- BK: coming back to the page asks the hub for the state again, once for a focus and a
+  // visibility change together, with the draft, the caret, the scroll and the open card kept;
+  // and a stream with nothing on it for 45 s, not even a heartbeat, is dropped and opened again.
+  // The stream is made silent by the check's own hold (its frames are kept from the page). The
+  // page's 45 s timer, and only a timer of exactly 45 s, runs as 20 s here (longer than the
+  // hub's real 15 s heartbeat), so the case takes under a minute. ------------------------------
+  {
+    const bkAdd = (t) => run(['item', 'add'], JSON.stringify({ kind: 'do', title: 'BK ' + t, why: 'coming back', urgency: { level: 'today' } })).item.id;
+    const bk = [];
+    for (let i = 1; i <= 24; i++) bk.push(bkAdd('row ' + i));
+    const listed = (id) => js(`[...document.querySelectorAll('#upnext .row-id')].some((x) => x.innerText === ${JSON.stringify(id)})`);
+    await typeInto('#search', 'BK');
+    await waitFor('row ' + bk[23], async () => listed(bk[23]));
+    await rowClick(bk[11]);
+    await waitFor('card ' + bk[11], async () => (await card()) === bk[11]);
+    await typeInto('#card .card-composer textarea', 'BK half a sentence');
+    // The list's own scroller, halfway down, and the caret in the middle of the draft. The
+    // page's GET /state and POST /stream are counted; __hangStream: the next one never answers.
+    await js(`(() => {
+      const t = document.querySelector('#card .card-composer textarea');
+      t.focus();
+      t.setSelectionRange(5, 5);
+      let p = document.getElementById('upnext');
+      while (p && !(p.scrollHeight > p.clientHeight + 100 && /auto|scroll/.test(getComputedStyle(p).overflowY))) p = p.parentElement;
+      window.__bkScroller = p || document.scrollingElement;
+      window.__bkScroller.scrollTop = 200;
+      window.__bkStates = 0;
+      window.__bkStreams = 0;
+      window.__bkFetch = window.fetch;
+      window.fetch = function (input, init) {
+        if (input === '/state') window.__bkStates++;
+        if (input === '/stream') {
+          window.__bkStreams++;
+          window.__bkStreamAt = performance.now();
+          window.__holdStream = false;
+          if (window.__hangStream) {
+            window.__hangStream = false;
+            return new Promise((_, no) => init.signal.addEventListener('abort', () => no(init.signal.reason)));
+          }
+        }
+        return window.__bkFetch.call(window, input, init);
+      };
+      return true;
+    })()`);
+    const place = () => js(`(() => { const t = document.querySelector('#card .card-composer textarea'); return { card: document.getElementById('card').dataset.item, draft: t.value, caret: t.selectionStart, focused: document.activeElement === t, scroll: Math.round(window.__bkScroller.scrollTop) }; })()`);
+    const states = () => js('window.__bkStates');
+    const streams = () => js('window.__bkStreams');
+    const leave = () => js(`window.__focused = false; Object.defineProperty(document, 'visibilityState', { get: () => 'hidden', configurable: true }); window.dispatchEvent(new Event('blur')); document.dispatchEvent(new Event('visibilitychange')); true`);
+    const comeBack = () => js(`window.__focused = true; delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new Event('focus')); true`);
+    const p0 = await place();
+    ok('BK (setup) a draft with the caret inside it, and the list scrolled', p0.card === bk[11] && p0.draft === 'BK half a sentence' && p0.caret === 5 && p0.focused && p0.scroll === 200, p0);
+
+    // Away, with a stream that brings nothing: the page has the old list.
+    await js('window.__holdStream = true');
+    await leave();
+    const b1 = bkAdd('while away');
+    run(['say'], JSON.stringify({ itemId: bk[11], text: 'BK said while away' }));
+    await sleep(1500);
+    ok('BK (setup) away on a dead stream: the new item is not shown, and nothing is asked', !(await listed(b1)) && (await states()) === 0, await states());
+    await js(`window.dispatchEvent(new Event('focus'))`);
+    await sleep(300);
+    ok('BK a focus while still hidden asks nothing', (await states()) === 0, await states());
+    await comeBack();
+    await waitFor('BK the new item on coming back', async () => listed(b1));
+    await waitFor('BK the message on coming back', async () => /BK said while away/.test((await text('#card .card-thread')) || ''));
+    await sleep(300);
+    ok('BK coming back fetches the state: the new item and the open thread\'s message show', (await listed(b1)) && /BK said while away/.test((await text('#card .card-thread')) || ''), null);
+    ok('BK one request for the visibility change and the focus together', (await states()) === 1 && (await streams()) === 0, { states: await states(), streams: await streams() });
+    const p1 = await place();
+    ok('BK the open card, the draft, the caret, the focus and the scroll are kept', JSON.stringify(p1) === JSON.stringify(p0), { p0, p1 });
+    await leave();
+    const b2 = bkAdd('away again');
+    await sleep(700);
+    await comeBack();
+    await waitFor('BK the second item', async () => listed(b2));
+    ok('BK left and back again at once: asked again', (await listed(b2)) && (await states()) === 2, await states());
+
+    // A quiet hub's heartbeats alone keep the stream: nothing is dropped past the limit. An old
+    // frame, which the page ignores, starts the silence over with the scaled timer.
+    await js(`(() => { const real = window.setTimeout; window.__bkTimeout = real; window.__bkLimit = 20000; window.setTimeout = (f, ms, ...a) => real(f, ms === 45000 ? window.__bkLimit : ms, ...a); window.__holdStream = false; window.__injectFrame({ seq: 1 }); return true; })()`);
+    await sleep(24000);
+    ok('BK past the limit with only heartbeats: the same stream, still live', (await streams()) === 0 && (await connTone()) === 'ok', { streams: await streams(), conn: await connTone() });
+
+    // Nothing at all, from a last frame now: dropped at the limit.
+    await js(`window.__injectFrame({ seq: 1 }); window.__holdStream = true; window.__bkQuiet = performance.now(); true`);
+    const b3 = bkAdd('on the dead stream');
+    await sleep(17000);
+    ok('BK silence short of the limit: not dropped yet, and the list is old', (await streams()) === 0 && !(await listed(b3)), { streams: await streams() });
+    await waitFor('BK a new stream', async () => (await streams()) === 1, 10000);
+    const quietFor = await js('Math.round(window.__bkStreamAt - window.__bkQuiet)');
+    // The limit, then the reconnect's first wait of 1 s.
+    ok('BK silence to the limit (45 s) drops the stream and opens another', quietFor >= 20000 && quietFor < 24000, quietFor);
+    await waitFor('BK live again', async () => (await connTone()) === 'ok' && (await listed(b3)));
+    const p2 = await place();
+    ok('BK the new stream brings the list up to date, with the same card, draft, caret, focus and scroll', (await listed(b3)) && (await streams()) === 1 && JSON.stringify(p2) === JSON.stringify(p0), { p0, p2, streams: await streams() });
+
+    // A new stream the hub never answers is dropped the same way (the limit is 2 s here).
+    await js('window.__bkLimit = 2000; window.__hangStream = true; window.__dropStream(); true');
+    await waitFor('BK the stream after the hung one', async () => (await streams()) === 3, 10000);
+    await js('window.setTimeout = window.__bkTimeout; true');
+    await waitFor('BK live after the hung one', async () => (await connTone()) === 'ok', 10000);
+    const b4 = bkAdd('after the hung one');
+    await waitFor('BK the item after the hung one', async () => listed(b4));
+    ok('BK a stream that is never answered is given up too, and the next one is live', (await connTone()) === 'ok' && (await listed(b4)), { streams: await streams(), conn: await connTone() });
+
+    await js('window.fetch = window.__bkFetch; true');
+    await typeInto('#card .card-composer textarea', '');
+    for (const id of bk.concat([b1, b2, b3, b4])) run(['item', 'close', id], JSON.stringify({ state: 'done', receipt: 'coming back check' }));
+    await typeInto('#search', '');
+    await sleep(700);
+  }
+
   // --- 5: a damaged store: the header says so ---------------------------------------------------
   execFileSync('sqlite3', [state + '/mc.db', "PRAGMA ignore_check_constraints = ON; UPDATE items SET kind = 'task' WHERE id = 'Q-5';"]);
   await waitFor('degraded', async () => (await text('#degraded')) !== null, 8000);

@@ -109,6 +109,8 @@ Allowed:
 - **Pairing**: `mc open` writes a pair code (16 random bytes, hex; hash stored; expires 60 s; single use) and opens `http://127.0.0.1:<port>/#pair=<code>`. `mc open --print` prints the URL and opens nothing (tests and headless use). The page posts the code to `POST /pair` and stores the returned token in `localStorage`, then removes the fragment with `history.replaceState`. A used, expired or unknown code: 401, same body for all three.
 - **`/state`**: the queue in rank order (open, doing; deferred items listed separately with their deferUntil), recently closed (closed_at within 7 days), header counts, Gilfoyle and channel state (null until step 5), thread summaries (step 6). One read transaction.
 - **`/stream`** (built as `POST /stream`, body `{}`): server-sent events read with a streaming `fetch` (token in the header). The hub polls `PRAGMA data_version` every 500 ms on its own connection; on a change it sends `event: state` with the full `/state` body. It also sends a comment heartbeat every 15 s. The page reconnects with backoff and shows "reconnecting".
+  - **A silent stream**: the page drops it when nothing at all has arrived for 45 s (three heartbeats; `SILENCE_MS`), counted also while the request waits for its answer, and reconnects; the new stream's first frame is the whole state. In the Mac window the same abort ends the app's stream (`stream_close`), so mac/ needs no timeout of its own.
+  - **Coming back** (`comeBack`): when the page becomes visible or gets focus it gets `/state` again and the threads on screen, once for the two events together (within 1 s, unless the page was left in between).
 - The hub runs `release_due_deferrals` on a 30 s timer.
 - Hub writes use the same validation and transaction path as `mc`.
 
