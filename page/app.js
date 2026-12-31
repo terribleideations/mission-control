@@ -465,20 +465,33 @@
   // ---------------------------------------------------------------------------------------
   // live
 
+  // The hub sends a heartbeat every 15 s. With nothing at all for three of them, the connection
+  // is taken as dead: dropped, and opened again (its first frame is the whole state).
+  const SILENCE_MS = 45000;
+
   const live = {
     backoff: 1000,
+    silence: 0, // the timer that drops a silent stream
+    // Starts the silence over: the request was just sent, or something just arrived.
+    heard(ctl) {
+      clearTimeout(live.silence);
+      live.silence = setTimeout(() => ctl.abort(), SILENCE_MS);
+    },
     async run() {
       for (;;) {
         if (!api.paired()) {
           setConn('unpaired');
           return;
         }
+        const ctl = new AbortController();
         let res;
+        live.heard(ctl);
         try {
-          res = await api.stream();
+          res = await api.stream(ctl.signal);
         } catch (e) {
           res = null;
         }
+        clearTimeout(live.silence);
         if (res && res.status === 401) {
           unpaired();
           return;
@@ -489,10 +502,11 @@
         }
         if (res && res.ok && res.body) {
           try {
-            await live.read(res.body);
+            await live.read(res.body, ctl);
           } catch (e) {
-            /* dropped: reconnect below */
+            /* dropped, or silent too long: reconnect below */
           }
+          clearTimeout(live.silence);
         }
         if (locked()) return;
         setConn('reconnecting');
@@ -500,11 +514,12 @@
         live.backoff = Math.min(live.backoff * 2, 30000);
       }
     },
-    async read(body) {
+    async read(body, ctl) {
       const reader = body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
       for (;;) {
+        live.heard(ctl);
         const { value, done } = await reader.read();
         if (done) return;
         buf += decoder.decode(value, { stream: true });
@@ -3433,7 +3448,8 @@
 
 
   // The hub's /state now, through the same path as the stream's: a move whose answer has no
-  // state (not a 200 or 409 from the hub: a rejected body, or no answer).
+  // state (not a 200 or 409 from the hub: a rejected body, or no answer), and coming back to
+  // the page (comeBack).
   async function reloadState() {
     try {
       const r = await api.get('/state');
@@ -3442,6 +3458,24 @@
       // The stream brings the next one.
     }
   }
+
+  // Coming back to the page asks the hub for the state again: a stream that died while the page
+  // was away may not have shown it yet. Becoming visible and getting focus often come together:
+  // one request for both, unless the page was left in between.
+  const comeBack = {
+    at: -Infinity,
+    left() {
+      comeBack.at = -Infinity;
+    },
+    async back() {
+      const now = performance.now();
+      // Before the first state the stream brings it.
+      if (!app.state || locked() || document.visibilityState !== 'visible' || now - comeBack.at < 1000) return;
+      comeBack.at = now;
+      await reloadState();
+      threads.refresh();
+    },
+  };
 
   // The row `it` would go next to, one place up (step -1) or down (step 1) among the rows the
   // user sees, as a function to run, or null where there is none. Inside its group, up is
@@ -6239,9 +6273,19 @@
       render();
     });
     // Coming back to the window counts as seeing the thread on screen; leaving it stops that.
-    window.addEventListener('focus', () => render());
-    window.addEventListener('blur', () => render());
-    document.addEventListener('visibilitychange', () => render());
+    window.addEventListener('focus', () => {
+      render();
+      comeBack.back();
+    });
+    window.addEventListener('blur', () => {
+      comeBack.left();
+      render();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') comeBack.left();
+      render();
+      comeBack.back();
+    });
     for (const b of byId('filters').querySelectorAll('button')) {
       b.addEventListener('click', () => {
         // The filter already chosen: nothing changes (the card on screen stays).
